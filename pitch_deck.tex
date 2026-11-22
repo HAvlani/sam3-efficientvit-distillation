@@ -95,61 +95,52 @@
 \end{frame}
 
 % =============================================================================
-% SLIDE 4: PIPELINE OVERVIEW (3-STAGE DIAGRAM ON ITS OWN SLIDE)
+% SLIDE 4: PIPELINE OVERVIEW (2-STEP DISTILLATION DIAGRAM)
 % =============================================================================
 \begin{frame}{Pipeline Overview}
   \vfill
   \begin{center}
-    \resizebox{0.98\textwidth}{!}{%
+    \resizebox{0.97\textwidth}{!}{%
     \begin{tikzpicture}[
         font=\small,
-        box/.style={draw, rounded corners=2.5pt, minimum height=0.72cm, align=center, inner sep=4pt, line width=0.65pt},
+        box/.style={draw, rounded corners=2.5pt, minimum height=0.78cm, align=center, inner sep=4.5pt, line width=0.65pt},
         teacher/.style={box, fill=AcadSienna!12, draw=AcadSienna!80!black},
         student/.style={box, fill=AcadBlue!10, draw=AcadBlue!80!black},
-        tinybox/.style={box, fill=AcadTeal!11, draw=AcadTeal!80!black},
         input/.style={box, fill=gray!8, draw=black!55},
-        loss/.style={box, fill=AcadCrimson!9, draw=AcadCrimson!75!black, inner sep=3.5pt},
-        panel/.style={draw=AcadRule, rounded corners=3.5pt, dashed, inner sep=5.5pt, line width=0.7pt},
-        arr/.style={-{Stealth[length=4.5pt]}, line width=0.6pt, draw=black!75},
-        darr/.style={-{Stealth[length=4.5pt]}, line width=0.6pt, densely dashed, draw=AcadCrimson!80!black}
+        loss/.style={box, fill=AcadCrimson!9, draw=AcadCrimson!75!black, inner sep=4pt},
+        panel/.style={draw=AcadRule, rounded corners=3.5pt, dashed, inner sep=6pt, line width=0.7pt},
+        arr/.style={-{Stealth[length=5pt]}, line width=0.65pt, draw=black!75},
+        darr/.style={-{Stealth[length=5pt]}, line width=0.65pt, densely dashed, draw=AcadCrimson!80!black}
     ]
       % Stage 1
-      \node[font=\small\bfseries\color{AcadNavy}] (t_s1) at (2.55, 1.38) {Step 1: Feature Alignment};
-      \node[input, minimum height=1.42cm] (im1) at (0.0, 0.0) {Image $I$\\{\footnotesize 50K subset}};
-      \node[teacher, minimum width=2.6cm] (tea1) at (2.45, 0.49) {SAM~3 Encoder\\{\footnotesize Cached $\tilde{Z}_T$ (FP16)}};
-      \node[student, minimum width=2.6cm] (stu1) at (2.45, -0.49) {EfficientViT $f_\theta$\\{\footnotesize $256\times 64\times 64$}};
-      \node[loss, minimum width=1.48cm] (l1) at (5.2, 0.0) {$\mathcal{L}_{\mathrm{feat}}$\\{\footnotesize LN-MSE}};
+      \node[font=\small\bfseries\color{AcadNavy}] (t_s1) at (3.0, 1.45) {Step 1: Feature Alignment};
+      \node[input, minimum height=1.50cm] (im1) at (0.0, 0.0) {Image $I$\\{\footnotesize 50K subset}};
+      \node[teacher, minimum width=2.85cm] (tea1) at (2.6, 0.52) {SAM~3 Encoder\\{\footnotesize Frozen, Cached FP16}};
+      \node[student, minimum width=2.85cm] (stu1) at (2.6, -0.52) {EfficientViT $f_\theta$\\{\footnotesize $256\times 64\times 64$}};
+      \node[loss, minimum width=1.65cm] (l1) at (6.05, 0.0) {$\mathcal{L}_{\mathrm{feat}}$\\{\footnotesize LN-MSE}};
       \draw[arr] (im1.east) |- (tea1.west);
       \draw[arr] (im1.east) |- (stu1.west);
-      \draw[darr] (tea1.east) -| (l1.north);
-      \draw[darr] (stu1.east) -| (l1.south);
+      \draw[darr] (tea1.east) -| node[above, pos=0.28, font=\footnotesize, black]{$\tilde{Z}_T$} (l1.north);
+      \draw[darr] (stu1.east) -| node[below, pos=0.28, font=\footnotesize, black]{$Z_S$} (l1.south);
       \begin{scope}[on background layer]
         \node[panel, fit=(t_s1)(im1)(tea1)(stu1)(l1)] (p1) {};
       \end{scope}
 
       % Stage 2
-      \node[font=\small\bfseries\color{AcadNavy}] (t_s2) at (10.55, 1.38) {Step 2: Filtered Mask Distillation};
-      \node[input, minimum height=1.42cm] (im2) at (7.8, 0.0) {Image $I$\\+ Prompt $P$};
-      \node[teacher, minimum width=2.75cm] (tea2) at (10.35, 0.49) {SAM~3 Predictor\\{\footnotesize Filtered ($\mathrm{IoU}\ge 0.80$)}};
-      \node[student, minimum width=2.75cm] (stu2) at (10.35, -0.49) {Student $(f_\theta, p_\phi, d_\phi)$\\{\footnotesize Unchanged Arch.}};
-      \node[loss, minimum width=1.85cm] (l2) at (13.35, 0.0) {$\mathcal{L}_{\mathrm{out}} + \mathcal{L}_{\mathrm{crop}}$\\{\footnotesize Mask+Logit+IoU}};
+      \node[font=\small\bfseries\color{AcadNavy}] (t_s2) at (11.75, 1.45) {Step 2: Filtered Mask Distillation};
+      \node[input, minimum height=1.50cm] (im2) at (8.45, 0.0) {Image $I$\\+ Prompt $P$};
+      \node[teacher, minimum width=2.95cm] (tea2) at (11.3, 0.52) {SAM~3 Predictor\\{\footnotesize Filtered ($\mathrm{IoU}\ge 0.80$)}};
+      \node[student, minimum width=2.95cm] (stu2) at (11.3, -0.52) {Student $(f_\theta, p_\phi, d_\phi)$\\{\footnotesize Unchanged Arch.}};
+      \node[loss, minimum width=2.0cm] (l2) at (14.85, 0.0) {$\mathcal{L}_{\mathrm{out}} + \mathcal{L}_{\mathrm{crop}}$\\{\footnotesize Mask+Logit+IoU}};
       \draw[arr] (im2.east) |- (tea2.west);
       \draw[arr] (im2.east) |- (stu2.west);
-      \draw[darr] (tea2.east) -| (l2.north);
-      \draw[darr] (stu2.east) -| (l2.south);
+      \draw[darr] (tea2.east) -| node[above, pos=0.28, font=\footnotesize, black]{$\hat{Y}_T, M_T, u_T$} (l2.north);
+      \draw[darr] (stu2.east) -| node[below, pos=0.28, font=\footnotesize, black]{$M_S, \hat{u}_S$} (l2.south);
       \begin{scope}[on background layer]
         \node[panel, fit=(t_s2)(im2)(tea2)(stu2)(l2)] (p2) {};
       \end{scope}
 
-      % Stage 3: TinyML Edge
-      \node[font=\small\bfseries\color{AcadNavy}] (t_s3) at (17.25, 1.38) {Step 3: Edge Compression};
-      \node[tinybox, minimum width=2.95cm, minimum height=1.42cm] (q3) at (17.25, 0.0) {\textbf{4-Min STE QAT}\\[1pt]{\footnotesize L0 4-bit: \textbf{20.9 MB} (747 img/s)}\\{\footnotesize B0 4-bit: \textbf{4.7 MB} (2,114 img/s)}};
-      \begin{scope}[on background layer]
-        \node[panel, fit=(t_s3)(q3)] (p3) {};
-      \end{scope}
-
-      \draw[-{Stealth[length=5.2pt]}, line width=0.9pt, draw=AcadNavy] (p1.east) -- (p2.west);
-      \draw[-{Stealth[length=5.2pt]}, line width=0.9pt, draw=AcadNavy] (p2.east) -- (p3.west);
+      \draw[-{Stealth[length=5.5pt]}, line width=0.95pt, draw=AcadNavy] (p1.east) -- (p2.west);
     \end{tikzpicture}%
     }
   \end{center}
@@ -347,62 +338,19 @@
 \end{frame}
 
 % =============================================================================
-% SLIDE 16: WHY NAIVE 4-BIT PTQ FAILS (SINGLE CHART)
-% =============================================================================
-\begin{frame}{Why Naive 4-Bit PTQ Fails}
-  \begin{center}
-    \includegraphics[width=0.84\textwidth, height=0.66\textheight, keepaspectratio]{\figpath/fig_s_qat_mse.pdf}
-  \end{center}
-  \vspace{1mm}
-  \begin{center}
-    \normalsize\color{AcadSlate}
-    Naive 4-bit quantization distorts ReLU linear attention ($\text{MSE} = 1.813$); 1,000 steps ($\sim$4 min) of STE QAT cuts MSE \textbf{111$\times$}.
-  \end{center}
-\end{frame}
-
-% =============================================================================
-% SLIDE 17: 4-BIT QAT ACCURACY RECOVERY (SINGLE CHART)
-% =============================================================================
-\begin{frame}{Quantization Accuracy Recovery}
-  \begin{center}
-    \includegraphics[width=0.86\textwidth, height=0.66\textheight, keepaspectratio]{\figpath/fig_s_qat_acc.pdf}
-  \end{center}
-  \vspace{1mm}
-  \begin{center}
-    \normalsize\color{AcadSlate}
-    4-minute STE QAT recovers \textbf{69.9\%} HQSeg mIoU at INT8 (\textbf{33.6 MB}) and \textbf{69.6\%} at 4-bit (\textbf{20.9 MB}).
-  \end{center}
-\end{frame}
-
-% =============================================================================
-% SLIDE 18: VISUALIZING 4-BIT COMPRESSION
-% =============================================================================
-\begin{frame}{Visualizing Edge Compression}
-  \vspace{1mm}
-  \begin{center}
-    \includegraphics[width=0.99\textwidth, height=0.67\textheight, keepaspectratio]{\figpath/fig_quantization_visual.pdf}
-  \end{center}
-  \vspace{1mm}
-  \begin{center}
-    \normalsize\color{AcadSlate}
-    4-bit QAT L0 (\textbf{20.9 MB}) matches 133 MB float masks; \textbf{Ours-Tiny B0} (\textbf{4.7 MB}) runs at \textbf{2,114 img/s}.
-  \end{center}
-\end{frame}
-
-% =============================================================================
-% SLIDE 19: TAKEAWAYS (CLEAN & UNCROWDED)
+% SLIDE 16: TAKEAWAYS (CLEAN & UNCROWDED)
 % =============================================================================
 \begin{frame}{Takeaways}
   \vspace{6mm}
   \begin{itemize}\setlength{\itemsep}{12pt}
     \item \large \textbf{Zero-Overhead Distillation:}\\[1.5mm]
-    {\normalsize\color{AcadSlate} Distilling SAM~3 boosts HQSeg 1-click mIoU by \textbf{+12.7} and COCO Large by \textbf{+11.9} at \textbf{762 img/s}.}
+    {\normalsize\color{AcadSlate} Distilling SAM~3 boosts HQSeg 1-click mIoU by \textbf{+12.7} (\textbf{+10.3} BIoU) and COCO Large by \textbf{+11.9} at identical \textbf{762 img/s} speed.}
 
-    \item \large \textbf{Two-Step Alignment \& Filtering:}\\[1.5mm]
-    {\normalsize\color{AcadSlate} Step 2 realigns the decoder, soft logits sharpen thin edges, and confidence filtering avoids teacher failures (\textbf{+22.6} on DIS-VD).}
+    \item \large \textbf{Two-Step Alignment \& Teacher Filtering:}\\[1.5mm]
+    {\normalsize\color{AcadSlate} Step 2 realigns the decoder, soft logits ($\tau=2$) sharpen thin edges, and confidence filtering avoids teacher errors (\textbf{+22.6} on DIS-VD).}
 
-    \item \large \textbf{4-Minute Edge Compression:}\\[1.5mm]
-    {\normalsize\color{AcadSlate} Feature-guided STE QAT compresses L0 to \textbf{20.9 MB} ($165\times$ smaller than SAM~3) and B0 to \textbf{4.7 MB} at \textbf{2,114 img/s}.}
+    \item \large \textbf{Clear Scale Trade-Off \& Next Step:}\\[1.5mm]
+    {\normalsize\color{AcadSlate} Tiny $<32^2$ px boxes are limited by $512^2$ stride-8 token density and our 50K corpus; $1024^2$ fine-tuning or local box zoom is a direct next step.}
   \end{itemize}
 \end{frame}
 
