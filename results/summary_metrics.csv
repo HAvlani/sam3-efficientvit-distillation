@@ -1,0 +1,9 @@
+tag,Method,Params_M,GMACs,Latency_ms,Throughput_img_s,COCO_Box_AP,COCO_GTBox_mIoU,COCO_1Click_mIoU,COCO_1Click_Large_mIoU,COCO_3Click_mIoU,COCO_1Click_BIoU,HQSeg_Box_mIoU,HQSeg_Box_BIoU,HQSeg_1Click_mIoU,HQSeg_1Click_BIoU,HQSeg_3Click_mIoU,HQSeg_3Click_BIoU
+baseline_l0,EfficientViT-SAM-L0 (SAM 1 Pretrained),34.79,34.82,9.41,760.1,45.68,79.27,55.64,62.31,73.48,50.36,78.15,70.02,57.4,48.69,80.6,71.77
+feat_kd_l0,EfficientViT-SAM-L0 + Feature KD ($\mathcal{L}_{\text{feat}}$),34.79,34.82,9.41,760.1,0.04,5.54,8.02,7.87,14.37,6.32,11.49,6.14,5.94,2.81,17.95,9.02
+hard_mask_kd_l0,EfficientViT-SAM-L0 + Hard Mask KD ($\mathcal{L}_{\text{feat}} + \mathcal{L}_{\text{seg}}$),34.79,34.82,9.41,760.1,38.69,71.73,59.22,74.54,70.1,52.6,73.29,62.95,67.26,56.1,73.01,61.43
+full_kd_l0,EfficientViT-SAM-L0 + Full SAM 3 KD (Ours),34.79,34.82,9.41,760.1,39.18,72.11,59.43,75.15,70.37,52.93,74.77,64.57,68.36,57.4,73.99,62.43
+baseline_l1,EfficientViT-SAM-L1 (SAM 1 Pretrained),47.65,49.03,15.4,635.4,46.17,79.58,56.95,64.23,74.29,51.71,78.94,71.08,58.07,49.93,81.32,72.83
+feat_kd_l1,EfficientViT-SAM-L1 + Feature KD ($\mathcal{L}_{\text{feat}}$),47.65,49.03,15.4,635.4,0.12,6.42,8.96,9.35,15.32,6.96,12.21,6.41,6.1,2.83,17.55,8.94
+full_kd_l1,EfficientViT-SAM-L1 + Full SAM 3 KD (Ours),47.65,49.03,15.4,635.4,37.36,70.76,58.78,74.78,69.11,52.22,71.68,61.13,66.4,55.05,73.77,61.84
+sam3_teacher,SAM 3 Interactive Teacher (Upper Bound),860.06,--,33.81,34.1,46.89,78.7,67.1,67.63,75.02,61.68,79.52,71.1,56.41,49.6,76.03,65.89

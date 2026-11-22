@@ -1,0 +1,81 @@
+{
+  "gpu_name": "NVIDIA H100 80GB HBM3",
+  "models": {
+    "efficientvit_sam_b0": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "total_params_M": 5.14,
+      "image_encoder_params_M": 1.07,
+      "image_encoder_GMACs": 2.0,
+      "end_to_end_latency_ms": 8.93,
+      "encoder_throughput_img_per_s": 2068.1
+    },
+    "efficientvit_sam_b0_bn_fused": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "total_params_M": 5.14,
+      "image_encoder_params_M": 1.07,
+      "image_encoder_GMACs": 1.98,
+      "end_to_end_latency_ms": 8.35,
+      "encoder_throughput_img_per_s": 2114.3,
+      "fused_bn_layers": 32
+    },
+    "efficientvit_sam_b1": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "total_params_M": 9.95,
+      "image_encoder_params_M": 5.89,
+      "image_encoder_GMACs": 7.44,
+      "end_to_end_latency_ms": 10.23,
+      "encoder_throughput_img_per_s": 1141.4
+    },
+    "efficientvit_sam_b1_bn_fused": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "total_params_M": 9.95,
+      "image_encoder_params_M": 5.88,
+      "image_encoder_GMACs": 7.41,
+      "end_to_end_latency_ms": 10.08,
+      "encoder_throughput_img_per_s": 1146.2,
+      "fused_bn_layers": 43
+    },
+    "efficientvit_sam_l0": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "total_params_M": 34.79,
+      "image_encoder_params_M": 30.73,
+      "image_encoder_GMACs": 34.82,
+      "end_to_end_latency_ms": 8.82,
+      "encoder_throughput_img_per_s": 761.6
+    },
+    "efficientvit_sam_l0_bn_fused": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "total_params_M": 34.78,
+      "image_encoder_params_M": 30.72,
+      "image_encoder_GMACs": 34.78,
+      "end_to_end_latency_ms": 8.24,
+      "encoder_throughput_img_per_s": 747.3,
+      "fused_bn_layers": 36
+    },
+    "efficientvit_sam_l1": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "total_params_M": 47.65,
+      "image_encoder_params_M": 43.59,
+      "image_encoder_GMACs": 49.03,
+      "end_to_end_latency_ms": 10.44,
+      "encoder_throughput_img_per_s": 626.6
+    },
+    "efficientvit_sam_l1_bn_fused": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "total_params_M": 47.63,
+      "image_encoder_params_M": 43.57,
+      "image_encoder_GMACs": 48.98,
+      "end_to_end_latency_ms": 9.81,
+      "encoder_throughput_img_per_s": 616.8,
+      "fused_bn_layers": 50
+    },
+    "sam3_teacher": {
+      "gpu_name": "NVIDIA H100 80GB HBM3",
+      "total_params_M": 860.06,
+      "image_encoder_params_M": 461.84,
+      "image_encoder_GMACs": null,
+      "end_to_end_latency_ms": 29.53,
+      "encoder_throughput_img_per_s": 47.9
+    }
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "tag": "sam3_teacher",
+  "model_type": "sam3",
+  "checkpoint": "/home/harshila/orcd/pool/tinyml_sam3/checkpoints/sam3.pt",
+  "efficiency": {
+    "gpu_name": "NVIDIA A100-SXM4-80GB",
+    "total_params_M": 860.06,
+    "image_encoder_params_M": 461.84,
+    "image_encoder_GMACs": null,
+    "end_to_end_latency_ms": 58.4,
+    "encoder_throughput_img_per_s": 25.0
+  },
+  "coco_vitdet_box": {
+    "AP": 46.89,
+    "AP50": 72.29,
+    "AP75": 50.66,
+    "APS": 29.41,
+    "APM": 51.98,
+    "APL": 63.56
+  },
+  "coco_interactive": {
+    "num_instances": 7117,
+    "gt_box_mIoU": 78.7,
+    "gt_box_BIoU": 72.87,
+    "1click_mIoU": 67.1,
+    "1click_BIoU": 61.68,
+    "1click_mIoU_S": 63.67,
+    "1click_mIoU_M": 70.81,
+    "1click_mIoU_L": 67.63,
+    "3click_mIoU": 75.02,
+    "3click_BIoU": 68.76
+  },
+  "hqseg": {
+    "COIFT": {
+      "count": 280,
+      "box_mIoU": 95.19,
+      "box_BIoU": 90.94,
+      "1click_mIoU": 93.87,
+      "1click_BIoU": 89.37,
+      "3click_mIoU": 90.18,
+      "3click_BIoU": 84.35
+    },
+    "ThinObject5K-TE": {
+      "count": 500,
+      "box_mIoU": 79.02,
+      "box_BIoU": 66.36,
+      "1click_mIoU": 53.15,
+      "1click_BIoU": 42.47,
+      "3click_mIoU": 82.71,
+      "3click_BIoU": 68.28
+    },
+    "DIS-VD": {
+      "count": 470,
+      "box_mIoU": 64.35,
+      "box_BIoU": 56.0,
+      "1click_mIoU": 22.21,
+      "1click_BIoU": 16.97,
+      "3click_mIoU": 55.2,
+      "3click_BIoU": 45.04
+    },
+    "HQSeg_MacroAvg": {
+      "box_mIoU": 79.52,
+      "box_BIoU": 71.1,
+      "1click_mIoU": 56.41,
+      "1click_BIoU": 49.6,
+      "3click_mIoU": 76.03,
+      "3click_BIoU": 65.89
+    }
+  },
+  "elapsed_sec": 1953.3
+}

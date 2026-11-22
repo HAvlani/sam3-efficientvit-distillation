@@ -1,0 +1,75 @@
+{
+  "tag": "quant_int8_l0",
+  "model_type": "efficientvit-sam-l0",
+  "checkpoint": "/home/harshila/orcd/pool/tinyml_sam3/checkpoints/compressed/quant_int8_l0.pt",
+  "quant_mode": "int8",
+  "efficiency": {
+    "gpu_name": "NVIDIA L40S",
+    "total_params_M": 34.78,
+    "image_encoder_params_M": 30.72,
+    "image_encoder_GMACs": 34.86,
+    "end_to_end_latency_ms": 13.02,
+    "encoder_throughput_img_per_s": 303.7,
+    "quant_mode": "int8",
+    "checkpoint_size_MB": 33.62,
+    "fused_bn_layers": 36
+  },
+  "coco_vitdet_box": {
+    "AP": 32.8,
+    "AP50": 60.66,
+    "AP75": 31.3,
+    "APS": 14.84,
+    "APM": 37.74,
+    "APL": 49.91
+  },
+  "coco_interactive": {
+    "num_instances": 7117,
+    "gt_box_mIoU": 67.91,
+    "gt_box_BIoU": 60.56,
+    "1click_mIoU": 48.82,
+    "1click_BIoU": 41.97,
+    "1click_mIoU_S": 34.8,
+    "1click_mIoU_M": 55.17,
+    "1click_mIoU_L": 63.24,
+    "3click_mIoU": 64.78,
+    "3click_BIoU": 57.0
+  },
+  "hqseg": {
+    "COIFT": {
+      "count": 280,
+      "box_mIoU": 80.73,
+      "box_BIoU": 69.34,
+      "1click_mIoU": 77.27,
+      "1click_BIoU": 65.32,
+      "3click_mIoU": 82.26,
+      "3click_BIoU": 70.17
+    },
+    "ThinObject5K-TE": {
+      "count": 500,
+      "box_mIoU": 72.17,
+      "box_BIoU": 55.53,
+      "1click_mIoU": 61.35,
+      "1click_BIoU": 44.98,
+      "3click_mIoU": 75.56,
+      "3click_BIoU": 57.11
+    },
+    "DIS-VD": {
+      "count": 470,
+      "box_mIoU": 53.74,
+      "box_BIoU": 42.5,
+      "1click_mIoU": 31.46,
+      "1click_BIoU": 22.37,
+      "3click_mIoU": 51.37,
+      "3click_BIoU": 38.82
+    },
+    "HQSeg_MacroAvg": {
+      "box_mIoU": 68.88,
+      "box_BIoU": 55.79,
+      "1click_mIoU": 56.69,
+      "1click_BIoU": 44.22,
+      "3click_mIoU": 69.73,
+      "3click_BIoU": 55.37
+    }
+  },
+  "elapsed_sec": 1111.6
+}

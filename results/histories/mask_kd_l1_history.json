@@ -1,0 +1,44 @@
+[
+  {
+    "epoch": 1,
+    "global_step": 6000,
+    "loss_total": 3.10068,
+    "loss_seg": 0.81754,
+    "loss_kd": 0.73392,
+    "loss_iou": 0.03072,
+    "loss_feat_reg": 0.78458,
+    "val": {
+      "val_combined": 73.69,
+      "hq_box_mIoU": 76.35,
+      "hq_1click_mIoU": 67.48,
+      "coco_box_mIoU": 81.45,
+      "coco_1click_mIoU": 69.47,
+      "coco_3click_mIoU": 76.51,
+      "mean_pred_u": 0.7489,
+      "fp16_nans": 0
+    },
+    "best_val_score": 80.47,
+    "elapsed_sec": 3797.4
+  },
+  {
+    "epoch": 2,
+    "global_step": 12000,
+    "loss_total": 2.19907,
+    "loss_seg": 0.48409,
+    "loss_kd": 0.61431,
+    "loss_iou": 0.02431,
+    "loss_feat_reg": 0.46205,
+    "val": {
+      "val_combined": 83.92,
+      "hq_box_mIoU": 89.53,
+      "hq_1click_mIoU": 81.46,
+      "coco_box_mIoU": 85.71,
+      "coco_1click_mIoU": 78.97,
+      "coco_3click_mIoU": 80.95,
+      "mean_pred_u": 0.9155,
+      "fp16_nans": 0
+    },
+    "best_val_score": 83.92,
+    "elapsed_sec": 3869.4
+  }
+]

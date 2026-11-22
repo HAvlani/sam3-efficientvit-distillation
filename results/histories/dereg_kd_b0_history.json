@@ -1,0 +1,27 @@
+[
+  {
+    "epoch": 1,
+    "global_step": 4500,
+    "loss_total": 1.45404,
+    "loss_seg": 1.03673,
+    "loss_kd": 1.56284,
+    "loss_iou": 0.02478,
+    "loss_feat_reg": 0.45173,
+    "teacher_selection_counts": {
+      "sam3": 60811,
+      "sam1": 9292,
+      "gt_guard": 42844
+    },
+    "val": {
+      "val_combined": 78.04,
+      "hq_box_mIoU": 87.25,
+      "hq_1click_mIoU": 81.12,
+      "coco_box_mIoU": 79.01,
+      "coco_small_box_mIoU": 59.13,
+      "coco_1click_mIoU": 64.79,
+      "fp16_nans": 0
+    },
+    "best_val_score": 78.04,
+    "elapsed_sec": 4051.7
+  }
+]

@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Model checkpoints, datasets, and archives (too large for git)
+results/checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.zip
+*.tar
+*.tar.gz
+
+# Redundant high-DPI raster duplicates (vector PDFs are tracked)
+results/academic_figs/*.png
+results/qualitative_*.png
+results/*.png
+
+# LaTeX build artifacts
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.nav
+*.out
+*.snm
+*.synctex.gz
+*.toc
+*.vrb
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

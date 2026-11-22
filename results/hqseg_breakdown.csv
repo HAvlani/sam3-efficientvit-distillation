@@ -1,0 +1,33 @@
+tag,Method,Dataset,count,box_mIoU,box_BIoU,1click_mIoU,1click_BIoU,3click_mIoU,3click_BIoU
+baseline_l0,EfficientViT-SAM-L0 (SAM 1 Pretrained),COIFT,280,93.49,88.22,82.02,75.49,90.83,84.98
+baseline_l0,EfficientViT-SAM-L0 (SAM 1 Pretrained),ThinObject5K-TE,500,76.22,65.73,59.4,47.35,87.8,76.66
+baseline_l0,EfficientViT-SAM-L0 (SAM 1 Pretrained),DIS-VD,470,64.75,56.11,30.77,23.24,63.18,53.67
+baseline_l0,EfficientViT-SAM-L0 (SAM 1 Pretrained),HQSeg_MacroAvg,,78.15,70.02,57.4,48.69,80.6,71.77
+feat_kd_l0,EfficientViT-SAM-L0 + Feature KD ($\mathcal{L}_{\text{feat}}$),COIFT,280,8.3,4.55,9.51,4.31,17.88,8.78
+feat_kd_l0,EfficientViT-SAM-L0 + Feature KD ($\mathcal{L}_{\text{feat}}$),ThinObject5K-TE,500,17.46,7.85,5.24,2.32,21.91,9.55
+feat_kd_l0,EfficientViT-SAM-L0 + Feature KD ($\mathcal{L}_{\text{feat}}$),DIS-VD,470,8.72,6.02,3.08,1.8,14.07,8.74
+feat_kd_l0,EfficientViT-SAM-L0 + Feature KD ($\mathcal{L}_{\text{feat}}$),HQSeg_MacroAvg,,11.49,6.14,5.94,2.81,17.95,9.02
+hard_mask_kd_l0,EfficientViT-SAM-L0 + Hard Mask KD ($\mathcal{L}_{\text{feat}} + \mathcal{L}_{\text{seg}}$),COIFT,280,89.98,81.97,87.89,79.57,87.97,79.54
+hard_mask_kd_l0,EfficientViT-SAM-L0 + Hard Mask KD ($\mathcal{L}_{\text{feat}} + \mathcal{L}_{\text{seg}}$),ThinObject5K-TE,500,75.56,61.23,72.84,57.57,80.2,64.86
+hard_mask_kd_l0,EfficientViT-SAM-L0 + Hard Mask KD ($\mathcal{L}_{\text{feat}} + \mathcal{L}_{\text{seg}}$),DIS-VD,470,54.33,45.64,41.04,31.15,50.85,39.88
+hard_mask_kd_l0,EfficientViT-SAM-L0 + Hard Mask KD ($\mathcal{L}_{\text{feat}} + \mathcal{L}_{\text{seg}}$),HQSeg_MacroAvg,,73.29,62.95,67.26,56.1,73.01,61.43
+full_kd_l0,EfficientViT-SAM-L0 + Full SAM 3 KD (Ours),COIFT,280,90.32,82.42,88.1,80.02,88.4,80.07
+full_kd_l0,EfficientViT-SAM-L0 + Full SAM 3 KD (Ours),ThinObject5K-TE,500,77.09,63.11,74.34,59.29,81.6,66.41
+full_kd_l0,EfficientViT-SAM-L0 + Full SAM 3 KD (Ours),DIS-VD,470,56.89,48.18,42.64,32.89,51.97,40.81
+full_kd_l0,EfficientViT-SAM-L0 + Full SAM 3 KD (Ours),HQSeg_MacroAvg,,74.77,64.57,68.36,57.4,73.99,62.43
+baseline_l1,EfficientViT-SAM-L1 (SAM 1 Pretrained),COIFT,280,94.13,89.05,82.15,76.04,91.64,86.32
+baseline_l1,EfficientViT-SAM-L1 (SAM 1 Pretrained),ThinObject5K-TE,500,77.79,67.56,60.45,49.28,87.83,77.19
+baseline_l1,EfficientViT-SAM-L1 (SAM 1 Pretrained),DIS-VD,470,64.9,56.64,31.61,24.48,64.49,54.97
+baseline_l1,EfficientViT-SAM-L1 (SAM 1 Pretrained),HQSeg_MacroAvg,,78.94,71.08,58.07,49.93,81.32,72.83
+feat_kd_l1,EfficientViT-SAM-L1 + Feature KD ($\mathcal{L}_{\text{feat}}$),COIFT,280,7.88,4.15,9.27,4.29,16.05,7.97
+feat_kd_l1,EfficientViT-SAM-L1 + Feature KD ($\mathcal{L}_{\text{feat}}$),ThinObject5K-TE,500,19.44,8.69,5.72,2.38,22.5,9.89
+feat_kd_l1,EfficientViT-SAM-L1 + Feature KD ($\mathcal{L}_{\text{feat}}$),DIS-VD,470,9.31,6.4,3.3,1.81,14.1,8.96
+feat_kd_l1,EfficientViT-SAM-L1 + Feature KD ($\mathcal{L}_{\text{feat}}$),HQSeg_MacroAvg,,12.21,6.41,6.1,2.83,17.55,8.94
+full_kd_l1,EfficientViT-SAM-L1 + Full SAM 3 KD (Ours),COIFT,280,89.0,80.56,87.57,78.93,88.16,79.33
+full_kd_l1,EfficientViT-SAM-L1 + Full SAM 3 KD (Ours),ThinObject5K-TE,500,71.88,57.7,70.81,55.0,79.14,63.22
+full_kd_l1,EfficientViT-SAM-L1 + Full SAM 3 KD (Ours),DIS-VD,470,54.17,45.13,40.81,31.21,54.02,42.97
+full_kd_l1,EfficientViT-SAM-L1 + Full SAM 3 KD (Ours),HQSeg_MacroAvg,,71.68,61.13,66.4,55.05,73.77,61.84
+sam3_teacher,SAM 3 Interactive Teacher (Upper Bound),COIFT,280,95.19,90.94,93.87,89.37,90.18,84.35
+sam3_teacher,SAM 3 Interactive Teacher (Upper Bound),ThinObject5K-TE,500,79.02,66.36,53.15,42.47,82.71,68.28
+sam3_teacher,SAM 3 Interactive Teacher (Upper Bound),DIS-VD,470,64.35,56.0,22.21,16.97,55.2,45.04
+sam3_teacher,SAM 3 Interactive Teacher (Upper Bound),HQSeg_MacroAvg,,79.52,71.1,56.41,49.6,76.03,65.89

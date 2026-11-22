@@ -1,0 +1,23 @@
+[
+  {
+    "epoch": 1,
+    "global_step": 4000,
+    "loss_total": 0.55644,
+    "loss_seg": 0.30539,
+    "loss_kd": 0.58334,
+    "loss_iou": 0.01834,
+    "loss_feat_reg": 0.29042,
+    "val": {
+      "val_combined": 84.67,
+      "hq_box_mIoU": 91.18,
+      "hq_1click_mIoU": 82.09,
+      "coco_box_mIoU": 87.07,
+      "coco_1click_mIoU": 78.34,
+      "coco_3click_mIoU": 83.49,
+      "mean_pred_u": 0.9221,
+      "fp16_nans": 0
+    },
+    "best_val_score": 85.34,
+    "elapsed_sec": 2509.4
+  }
+]

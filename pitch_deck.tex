@@ -1,0 +1,409 @@
+\documentclass[aspectratio=169, 10pt]{beamer}
+
+\usefonttheme{serif}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{newtxtext,newtxmath}
+\usepackage{booktabs}
+\usepackage{colortbl}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,backgrounds,fit}
+
+% -----------------------------------------------------------------------------
+% Clean, Spacious Academic Styling — One Slide, One Purpose
+% -----------------------------------------------------------------------------
+\definecolor{AcadNavy}{HTML}{142B4D}
+\definecolor{AcadBlue}{HTML}{1B4F9C}
+\definecolor{AcadTeal}{HTML}{0E7490}
+\definecolor{AcadSienna}{HTML}{B84A27}
+\definecolor{AcadCrimson}{HTML}{991B1B}
+\definecolor{AcadSlate}{HTML}{475569}
+\definecolor{AcadRule}{HTML}{CBD5E1}
+\definecolor{AcadRowHi}{HTML}{F1F5F9}
+\definecolor{AcadInk}{HTML}{111827}
+
+\setbeamercolor{background canvas}{bg=white}
+\setbeamercolor{normal text}{fg=AcadInk}
+\setbeamercolor{frametitle}{fg=AcadNavy, bg=white}
+\setbeamercolor{structure}{fg=AcadNavy}
+\setbeamercolor{itemize item}{fg=AcadNavy}
+
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{headline}{}
+\setbeamertemplate{footline}{}
+\setbeamertemplate{itemize items}[circle]
+\setbeamersize{text margin left=9mm, text margin right=9mm}
+
+\setbeamertemplate{frametitle}{%
+  \vspace{4.0mm}%
+  {\bfseries\Large\color{AcadNavy}\insertframetitle\par}%
+  \vspace{1.4mm}%
+  {\color{AcadNavy!20}\hrule height 0.6pt}%
+  \vspace{1.5mm}%
+}
+
+\newcommand{\figpath}{results/academic_figs}
+
+\begin{document}
+
+% =============================================================================
+% SLIDE 1: PURE TITLE SLIDE (TITLE + AUTHORS ONLY)
+% =============================================================================
+\begin{frame}[plain]
+  \vfill
+  \begin{center}
+    {\Huge\bfseries\color{AcadNavy} Distilling SAM~3 into EfficientViT-SAM}\\[6mm]
+    {\color{AcadRule}\rule{0.35\textwidth}{0.6pt}}\\[6mm]
+    {\large\bfseries Nicole Lipschitz \qquad Arjun Melwani \qquad Harshil Avlani}\\[2.5mm]
+    {\normalsize\color{AcadSlate} Massachusetts Institute of Technology}
+  \end{center}
+  \vfill
+\end{frame}
+
+% =============================================================================
+% SLIDE 2: PROBLEM 1 — PART-VS.-WHOLE AMBIGUITY
+% =============================================================================
+\begin{frame}{Part-vs.-Whole Ambiguity}
+  \vspace{3mm}
+  \begin{center}
+    \includegraphics[width=\textwidth, height=0.58\textheight, keepaspectratio]{\figpath/fig_s_mot_partwhole.pdf}
+  \end{center}
+  \vspace{4mm}
+  \begin{center}
+    \normalsize\color{AcadInk}
+    The part-only error (\textbf{17.4\% $\to$ 17.0\%} IoU) comes from the \textbf{SAM~1 teacher}, not distillation;\\
+    replacing the teacher with SAM~3 transfers whole-object masks (\textbf{95.3\%} IoU) at \textbf{762 img/s}.
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 3: PROBLEM 2 — COARSE THIN BOUNDARIES
+% =============================================================================
+\begin{frame}{Coarse Thin Boundaries}
+  \vspace{3mm}
+  \begin{center}
+    \includegraphics[width=\textwidth, height=0.58\textheight, keepaspectratio]{\figpath/fig_s_mot_thin.pdf}
+  \end{center}
+  \vspace{4mm}
+  \begin{center}
+    \normalsize\color{AcadInk}
+    Both the SAM~1 teacher (\textbf{25.2\%}) and its student (\textbf{26.2\%}) miss thin legs;\\
+    distilling SAM~3 recovers fine boundaries (\textbf{73.3\%} BIoU) at \textbf{762 img/s}.
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 4: PIPELINE OVERVIEW (3-STAGE DIAGRAM ON ITS OWN SLIDE)
+% =============================================================================
+\begin{frame}{Pipeline Overview}
+  \vfill
+  \begin{center}
+    \resizebox{0.98\textwidth}{!}{%
+    \begin{tikzpicture}[
+        font=\small,
+        box/.style={draw, rounded corners=2.5pt, minimum height=0.72cm, align=center, inner sep=4pt, line width=0.65pt},
+        teacher/.style={box, fill=AcadSienna!12, draw=AcadSienna!80!black},
+        student/.style={box, fill=AcadBlue!10, draw=AcadBlue!80!black},
+        tinybox/.style={box, fill=AcadTeal!11, draw=AcadTeal!80!black},
+        input/.style={box, fill=gray!8, draw=black!55},
+        loss/.style={box, fill=AcadCrimson!9, draw=AcadCrimson!75!black, inner sep=3.5pt},
+        panel/.style={draw=AcadRule, rounded corners=3.5pt, dashed, inner sep=5.5pt, line width=0.7pt},
+        arr/.style={-{Stealth[length=4.5pt]}, line width=0.6pt, draw=black!75},
+        darr/.style={-{Stealth[length=4.5pt]}, line width=0.6pt, densely dashed, draw=AcadCrimson!80!black}
+    ]
+      % Stage 1
+      \node[font=\small\bfseries\color{AcadNavy}] (t_s1) at (2.55, 1.38) {Step 1: Feature Alignment};
+      \node[input, minimum height=1.42cm] (im1) at (0.0, 0.0) {Image $I$\\{\footnotesize 50K subset}};
+      \node[teacher, minimum width=2.6cm] (tea1) at (2.45, 0.49) {SAM~3 Encoder\\{\footnotesize Cached $\tilde{Z}_T$ (FP16)}};
+      \node[student, minimum width=2.6cm] (stu1) at (2.45, -0.49) {EfficientViT $f_\theta$\\{\footnotesize $256\times 64\times 64$}};
+      \node[loss, minimum width=1.48cm] (l1) at (5.2, 0.0) {$\mathcal{L}_{\mathrm{feat}}$\\{\footnotesize LN-MSE}};
+      \draw[arr] (im1.east) |- (tea1.west);
+      \draw[arr] (im1.east) |- (stu1.west);
+      \draw[darr] (tea1.east) -| (l1.north);
+      \draw[darr] (stu1.east) -| (l1.south);
+      \begin{scope}[on background layer]
+        \node[panel, fit=(t_s1)(im1)(tea1)(stu1)(l1)] (p1) {};
+      \end{scope}
+
+      % Stage 2
+      \node[font=\small\bfseries\color{AcadNavy}] (t_s2) at (10.55, 1.38) {Step 2: Filtered Mask Distillation};
+      \node[input, minimum height=1.42cm] (im2) at (7.8, 0.0) {Image $I$\\+ Prompt $P$};
+      \node[teacher, minimum width=2.75cm] (tea2) at (10.35, 0.49) {SAM~3 Predictor\\{\footnotesize Filtered ($\mathrm{IoU}\ge 0.80$)}};
+      \node[student, minimum width=2.75cm] (stu2) at (10.35, -0.49) {Student $(f_\theta, p_\phi, d_\phi)$\\{\footnotesize Unchanged Arch.}};
+      \node[loss, minimum width=1.85cm] (l2) at (13.35, 0.0) {$\mathcal{L}_{\mathrm{out}} + \mathcal{L}_{\mathrm{crop}}$\\{\footnotesize Mask+Logit+IoU}};
+      \draw[arr] (im2.east) |- (tea2.west);
+      \draw[arr] (im2.east) |- (stu2.west);
+      \draw[darr] (tea2.east) -| (l2.north);
+      \draw[darr] (stu2.east) -| (l2.south);
+      \begin{scope}[on background layer]
+        \node[panel, fit=(t_s2)(im2)(tea2)(stu2)(l2)] (p2) {};
+      \end{scope}
+
+      % Stage 3: TinyML Edge
+      \node[font=\small\bfseries\color{AcadNavy}] (t_s3) at (17.25, 1.38) {Step 3: Edge Compression};
+      \node[tinybox, minimum width=2.95cm, minimum height=1.42cm] (q3) at (17.25, 0.0) {\textbf{4-Min STE QAT}\\[1pt]{\footnotesize L0 4-bit: \textbf{20.9 MB} (747 img/s)}\\{\footnotesize B0 4-bit: \textbf{4.7 MB} (2,114 img/s)}};
+      \begin{scope}[on background layer]
+        \node[panel, fit=(t_s3)(q3)] (p3) {};
+      \end{scope}
+
+      \draw[-{Stealth[length=5.2pt]}, line width=0.9pt, draw=AcadNavy] (p1.east) -- (p2.west);
+      \draw[-{Stealth[length=5.2pt]}, line width=0.9pt, draw=AcadNavy] (p2.east) -- (p3.west);
+    \end{tikzpicture}%
+    }
+  \end{center}
+  \vfill
+\end{frame}
+
+% =============================================================================
+% SLIDE 5: STEP 1 — FEATURE ALIGNMENT & CONVERGENCE
+% =============================================================================
+\begin{frame}{Step 1: Feature Alignment}
+  \begin{columns}[c, onlytextwidth]
+    \begin{column}{0.45\textwidth}
+      {\normalsize
+      \begin{equation*}
+        \mathcal{L}_{\mathrm{feat}} = \frac{1}{|\Omega|} \left\| \mathrm{LN}\big(f_\theta(I)\big) - \mathrm{LN}(\tilde{Z}_T) \right\|_2^2
+      \end{equation*}}
+      \vspace{2mm}
+      \begin{itemize}\setlength{\itemsep}{6pt}
+        \item \normalsize Direct $256\times 64\times 64$ alignment with no learned adapter overhead.
+        \item \normalsize Pre-caching $\tilde{Z}_T$ in FP16 removes SAM~3's 462M ViT from GPU memory.
+        \item \normalsize Reduces normalized feature MSE by \textbf{87\%} in 12 epochs.
+      \end{itemize}
+    \end{column}
+    \hfill
+    \begin{column}{0.51\textwidth}
+      \centering
+      \includegraphics[width=\textwidth, height=0.70\textheight, keepaspectratio]{\figpath/fig_s_training.pdf}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% =============================================================================
+% SLIDE 6: ALIGNED ENCODER FEATURES (PCA)
+% =============================================================================
+\begin{frame}{Aligned Encoder Features}
+  \begin{center}
+    \includegraphics[width=0.96\textwidth, height=0.70\textheight, keepaspectratio]{\figpath/fig_s_pca_only.pdf}
+  \end{center}
+  \vspace{1mm}
+  \begin{center}
+    \small\color{AcadSlate}
+    Projected onto SAM~3's top-3 principal axes, SAM~1 is nearly orthogonal ($\text{LN-MSE}: 1.92$), while \textbf{Ours} matches SAM~3 ($\text{LN-MSE}: 0.25$).
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 7: STEP 2 — DECODER REALIGNMENT
+% =============================================================================
+\begin{frame}{Step 2: Decoder Realignment}
+  \begin{center}
+    \includegraphics[width=0.95\textwidth, height=0.64\textheight, keepaspectratio]{\figpath/fig_s_step1_collapse.pdf}
+  \end{center}
+  \vspace{0.5mm}
+  \begin{center}
+    \small
+    $\mathcal{L}_{\mathrm{out}} = \mathcal{L}_{\mathrm{seg}}(M_S, \hat{Y}_T) + \lambda_{\mathrm{kd}}\tau^2\mathrm{BCE}\big(\sigma(M_S/\tau),\, \sigma(M_T/\tau)\big) + \lambda_{\mathrm{iou}}\|\hat{u}_S - u_T\|_2^2$\\[1.2mm]
+    {\color{AcadSlate} Rotating $f_\theta$ breaks the frozen SAM~1 decoder (\textbf{8.0\%} mIoU); joint Step 2 fine-tuning restores coherent masks.}
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 8: SINGLE-CLICK COCO EXAMPLES
+% =============================================================================
+\begin{frame}{Whole-Object Disambiguation}
+  \begin{center}
+    \includegraphics[width=0.96\textwidth, height=0.70\textheight, keepaspectratio]{\figpath/fig_s_coco_2row.pdf}
+  \end{center}
+  \vspace{1mm}
+  \begin{center}
+    \small\color{AcadSlate}
+    COCO 2017 single-click prompts: Large-object mIoU improves from \textbf{62.3\% $\to$ 74.2\%} at identical \textbf{8.8 ms} latency.
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 9: THIN-STRUCTURE BOUNDARY ZOOMS
+% =============================================================================
+\begin{frame}{Fine-Grained Boundaries}
+  \begin{center}
+    \includegraphics[width=0.98\textwidth, height=0.70\textheight, keepaspectratio]{\figpath/fig_s_thin_2row.pdf}
+  \end{center}
+  \vspace{1mm}
+  \begin{center}
+    \small\color{AcadSlate}
+    Soft boundary logits ($\tau=2$) and $128\times 128$ local crop supervision recover thin legs and arrow tips (\textbf{+10.3} macro BIoU).
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 10: ZERO-SHOT BENCHMARK SUMMARY (TABLE ONLY)
+% =============================================================================
+\begin{frame}{Main Benchmark Results}
+  \vspace{5mm}
+  \begin{center}
+    \resizebox{0.98\textwidth}{!}{%
+    \small
+    \setlength{\tabcolsep}{6.5pt}
+    \renewcommand{\arraystretch}{1.45}
+    \begin{tabular}{l c c c c c c c c}
+      \toprule
+      \textbf{Model} & \textbf{Params} & \textbf{H100 img/s} & \textbf{COCO AP} & \textbf{COCO 1-pt} & \textbf{COCO Large} & \textbf{HQSeg Box} & \textbf{HQSeg 1-pt} & \textbf{HQSeg BIoU} \\
+      \midrule
+      SAM~3 (Teacher) & 860.1M & 47.9 & 46.9 & 67.1 & 67.6 & 79.5 & 56.4 & 49.6 \\
+      \midrule
+      EfficientViT-SAM-L0 (SAM~1) & 34.8M & 761.6 & \textbf{45.7} & 55.6 & 62.3 & 78.2 & 57.4 & 48.7 \\
+      \rowcolor{AcadRowHi}
+      \textbf{Ours (L0, SAM~3 Distilled)} & \textbf{34.8M} & \textbf{761.6} & 38.4 & \textbf{58.1} \textcolor{AcadBlue}{(+2.5)} & \textbf{74.2} \textcolor{AcadBlue}{(+11.9)} & \textbf{79.6} \textcolor{AcadBlue}{(+1.4)} & \textbf{70.1} \textcolor{AcadBlue}{(+12.7)} & \textbf{59.0} \textcolor{AcadBlue}{(+10.3)} \\
+      \midrule
+      EfficientViT-SAM-L1 (SAM~1) & 47.7M & 626.6 & \textbf{46.2} & 57.0 & 64.2 & 78.9 & 58.1 & 49.9 \\
+      \rowcolor{AcadRowHi}
+      \textbf{Ours (L1, SAM~3 Distilled)} & \textbf{47.7M} & \textbf{626.6} & 38.7 & \textbf{59.0} \textcolor{AcadBlue}{(+2.0)} & \textbf{75.1} \textcolor{AcadBlue}{(+10.9)} & \textbf{79.5} \textcolor{AcadBlue}{(+0.6)} & \textbf{70.0} \textcolor{AcadBlue}{(+11.9)} & \textbf{59.0} \textcolor{AcadBlue}{(+9.1)} \\
+      \bottomrule
+    \end{tabular}%
+    }
+  \end{center}
+  \vspace{5mm}
+  \begin{center}
+    \normalsize\color{AcadSlate}
+    Substantial gains across interactive 1-click and fine-grained benchmarks at \textbf{identical speed and parameter count}.
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 11: COCO BY OBJECT SCALE (SINGLE CHART)
+% =============================================================================
+\begin{frame}{COCO Accuracy by Object Scale}
+  \begin{center}
+    \includegraphics[width=0.86\textwidth, height=0.67\textheight, keepaspectratio]{\figpath/fig_s_coco_scales.pdf}
+  \end{center}
+  \vspace{1mm}
+  \begin{center}
+    \normalsize\color{AcadSlate}
+    Strong gains on Medium (\textbf{+4.5}) and Large (\textbf{+11.9}) objects, surpassing the SAM~3 teacher on Large instances.
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 12: HQSEG SUB-DATASETS (SINGLE CHART)
+% =============================================================================
+\begin{frame}{HQSeg-44K Sub-Dataset Results}
+  \begin{center}
+    \includegraphics[width=0.86\textwidth, height=0.67\textheight, keepaspectratio]{\figpath/fig_s_hqseg_splits.pdf}
+  \end{center}
+  \vspace{1mm}
+  \begin{center}
+    \normalsize\color{AcadSlate}
+    Consistent improvements across all three splits (\textbf{+19.4} on ThinObject-5K and \textbf{+12.7} macro average).
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 13: COMPONENT ABLATION (SINGLE CHART)
+% =============================================================================
+\begin{frame}{Component Ablation}
+  \begin{center}
+    \includegraphics[width=0.88\textwidth, height=0.67\textheight, keepaspectratio]{\figpath/fig_s_ablation.pdf}
+  \end{center}
+  \vspace{1mm}
+  \begin{center}
+    \normalsize\color{AcadSlate}
+    Hard masks realign the decoder, soft logits ($\tau=2$) sharpen contours, and filtering + crops add \textbf{+4.8} HQSeg box mIoU.
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 14: FILTERING TEACHER ERRORS (SINGLE PURPOSE)
+% =============================================================================
+\begin{frame}{Filtering Teacher Errors}
+  \vspace{3mm}
+  \begin{center}
+    \includegraphics[width=\textwidth, height=0.58\textheight, keepaspectratio]{\figpath/fig_s_dis_filter.pdf}
+  \end{center}
+  \vspace{4mm}
+  \begin{center}
+    \normalsize\color{AcadInk}
+    On articulated structures, SAM~3 often grabs a single bone or wire (\textbf{22.2\%} DIS-VD mIoU);\\
+    skipping teacher masks with $\mathrm{IoU} < 0.80$ lifts our student to \textbf{44.8\%} (\textbf{+22.6} above teacher).
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 15: SMALL-BOX RESOLUTION LIMIT (SINGLE PURPOSE)
+% =============================================================================
+\begin{frame}{Limitation: Tiny Box Prompts}
+  \vspace{2mm}
+  \begin{center}
+    \includegraphics[width=0.98\textwidth, height=0.60\textheight, keepaspectratio]{\figpath/fig_s_tiny_box.pdf}
+  \end{center}
+  \vspace{3.5mm}
+  \begin{center}
+    \normalsize\color{AcadInk}
+    At $512^2$ input ($64\times 64$ stride-8 grid), a $25\times 28$ px occluded cup spans only $\sim\!3\times 3$ tokens,\\
+    explaining the COCO small-box AP gap vs.\ official SAM~1 students trained on 11M SA-1B images at $1024^2$.
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 16: WHY NAIVE 4-BIT PTQ FAILS (SINGLE CHART)
+% =============================================================================
+\begin{frame}{Why Naive 4-Bit PTQ Fails}
+  \begin{center}
+    \includegraphics[width=0.84\textwidth, height=0.66\textheight, keepaspectratio]{\figpath/fig_s_qat_mse.pdf}
+  \end{center}
+  \vspace{1mm}
+  \begin{center}
+    \normalsize\color{AcadSlate}
+    Naive 4-bit quantization distorts ReLU linear attention ($\text{MSE} = 1.813$); 1,000 steps ($\sim$4 min) of STE QAT cuts MSE \textbf{111$\times$}.
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 17: 4-BIT QAT ACCURACY RECOVERY (SINGLE CHART)
+% =============================================================================
+\begin{frame}{Quantization Accuracy Recovery}
+  \begin{center}
+    \includegraphics[width=0.86\textwidth, height=0.66\textheight, keepaspectratio]{\figpath/fig_s_qat_acc.pdf}
+  \end{center}
+  \vspace{1mm}
+  \begin{center}
+    \normalsize\color{AcadSlate}
+    4-minute STE QAT recovers \textbf{69.9\%} HQSeg mIoU at INT8 (\textbf{33.6 MB}) and \textbf{69.6\%} at 4-bit (\textbf{20.9 MB}).
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 18: VISUALIZING 4-BIT COMPRESSION
+% =============================================================================
+\begin{frame}{Visualizing Edge Compression}
+  \vspace{1mm}
+  \begin{center}
+    \includegraphics[width=0.99\textwidth, height=0.67\textheight, keepaspectratio]{\figpath/fig_quantization_visual.pdf}
+  \end{center}
+  \vspace{1mm}
+  \begin{center}
+    \normalsize\color{AcadSlate}
+    4-bit QAT L0 (\textbf{20.9 MB}) matches 133 MB float masks; \textbf{Ours-Tiny B0} (\textbf{4.7 MB}) runs at \textbf{2,114 img/s}.
+  \end{center}
+\end{frame}
+
+% =============================================================================
+% SLIDE 19: TAKEAWAYS (CLEAN & UNCROWDED)
+% =============================================================================
+\begin{frame}{Takeaways}
+  \vspace{6mm}
+  \begin{itemize}\setlength{\itemsep}{12pt}
+    \item \large \textbf{Zero-Overhead Distillation:}\\[1.5mm]
+    {\normalsize\color{AcadSlate} Distilling SAM~3 boosts HQSeg 1-click mIoU by \textbf{+12.7} and COCO Large by \textbf{+11.9} at \textbf{762 img/s}.}
+
+    \item \large \textbf{Two-Step Alignment \& Filtering:}\\[1.5mm]
+    {\normalsize\color{AcadSlate} Step 2 realigns the decoder, soft logits sharpen thin edges, and confidence filtering avoids teacher failures (\textbf{+22.6} on DIS-VD).}
+
+    \item \large \textbf{4-Minute Edge Compression:}\\[1.5mm]
+    {\normalsize\color{AcadSlate} Feature-guided STE QAT compresses L0 to \textbf{20.9 MB} ($165\times$ smaller than SAM~3) and B0 to \textbf{4.7 MB} at \textbf{2,114 img/s}.}
+  \end{itemize}
+\end{frame}
+
+\end{document}

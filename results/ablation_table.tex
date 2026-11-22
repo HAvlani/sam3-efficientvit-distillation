@@ -1,0 +1,19 @@
+% Compact Distillation Ablation Table (EfficientViT-SAM-L0)
+\begin{table}[t]
+\centering
+\caption{Ablation of two-step SAM 3 distillation components on EfficientViT-SAM-L0 (all variants run at 761.6 img/s).}
+\label{tab:ablation}
+\resizebox{0.92\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Distillation Configuration (L0)} & \textbf{COCO AP} & \textbf{COCO 1-pt} & \textbf{COCO 1-pt$_L$} & \textbf{HQ Box} & \textbf{ThinObj Box} & \textbf{HQ 1-pt (BIoU)} \\
+\midrule
+Pretrained EfficientViT-SAM-L0 (SAM 1) & 45.7 & 55.6 & 62.3 & 78.2 & 76.2 & 57.4 (48.7) \\
++ Step 1 Only: Feature Alignment ($\mathcal{L}_{\text{feat}}$) & 0.0 & 8.0 & 7.9 & 11.5 & 17.5 & 5.9 (2.8) \\
++ Step 2: Hard Pseudo-Masks ($\mathcal{L}_{\text{seg}}$) & 38.7 & 59.2 & 74.5 & 73.3 & 75.6 & 67.3 (56.1) \\
++ Soft Boundary Logits (Unfiltered SAM 3) & 39.2 & 59.4 & 75.2 & 74.8 & 77.1 & 68.4 (57.4) \\
+\textbf{+ Filtered Masks \& Local Box Crop (Ours Full)} & 38.4 & 58.1 & 74.2 & 79.6 & 85.2 & 70.1 (59.0) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}

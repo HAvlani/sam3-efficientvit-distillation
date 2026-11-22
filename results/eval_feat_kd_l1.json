@@ -1,0 +1,71 @@
+{
+  "tag": "feat_kd_l1",
+  "model_type": "efficientvit-sam-l1",
+  "checkpoint": "/home/harshila/orcd/pool/tinyml_sam3/checkpoints/feat_kd_l1/feat_kd_best.pt",
+  "efficiency": {
+    "gpu_name": "NVIDIA RTX A6000",
+    "total_params_M": 47.65,
+    "image_encoder_params_M": 43.59,
+    "image_encoder_GMACs": 49.03,
+    "end_to_end_latency_ms": 20.02,
+    "encoder_throughput_img_per_s": 247.6
+  },
+  "coco_vitdet_box": {
+    "AP": 0.12,
+    "AP50": 0.38,
+    "AP75": 0.05,
+    "APS": 0.0,
+    "APM": 0.0,
+    "APL": 0.4
+  },
+  "coco_interactive": {
+    "num_instances": 7117,
+    "gt_box_mIoU": 6.42,
+    "gt_box_BIoU": 4.45,
+    "1click_mIoU": 8.96,
+    "1click_BIoU": 6.96,
+    "1click_mIoU_S": 6.62,
+    "1click_mIoU_M": 11.45,
+    "1click_mIoU_L": 9.35,
+    "3click_mIoU": 15.32,
+    "3click_BIoU": 10.92
+  },
+  "hqseg": {
+    "COIFT": {
+      "count": 280,
+      "box_mIoU": 7.88,
+      "box_BIoU": 4.15,
+      "1click_mIoU": 9.27,
+      "1click_BIoU": 4.29,
+      "3click_mIoU": 16.05,
+      "3click_BIoU": 7.97
+    },
+    "ThinObject5K-TE": {
+      "count": 500,
+      "box_mIoU": 19.44,
+      "box_BIoU": 8.69,
+      "1click_mIoU": 5.72,
+      "1click_BIoU": 2.38,
+      "3click_mIoU": 22.5,
+      "3click_BIoU": 9.89
+    },
+    "DIS-VD": {
+      "count": 470,
+      "box_mIoU": 9.31,
+      "box_BIoU": 6.4,
+      "1click_mIoU": 3.3,
+      "1click_BIoU": 1.81,
+      "3click_mIoU": 14.1,
+      "3click_BIoU": 8.96
+    },
+    "HQSeg_MacroAvg": {
+      "box_mIoU": 12.21,
+      "box_BIoU": 6.41,
+      "1click_mIoU": 6.1,
+      "1click_BIoU": 2.83,
+      "3click_mIoU": 17.55,
+      "3click_BIoU": 8.94
+    }
+  },
+  "elapsed_sec": 1584.8
+}
