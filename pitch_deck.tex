@@ -338,20 +338,21 @@
 \end{frame}
 
 % =============================================================================
-% SLIDE 16: TAKEAWAYS (CLEAN & UNCROWDED)
+% SLIDE 16: TAKEAWAYS (CLEAN & BALANCED SPACING)
 % =============================================================================
 \begin{frame}{Takeaways}
-  \vspace{6mm}
-  \begin{itemize}\setlength{\itemsep}{12pt}
-    \item \large \textbf{Zero-Overhead Distillation:}\\[1.5mm]
-    {\normalsize\color{AcadSlate} Distilling SAM~3 boosts HQSeg 1-click mIoU by \textbf{+12.7} (\textbf{+10.3} BIoU) and COCO Large by \textbf{+11.9} at identical \textbf{762 img/s} speed.}
+  \vfill
+  \begin{itemize}\setlength{\itemsep}{16pt}
+    \item {\large\bfseries Zero-Overhead Distillation}\\[0.8mm]
+    {\normalsize\color{AcadSlate} Distilling SAM~3 boosts HQSeg 1-click mIoU by \textbf{+12.7} (\textbf{+10.3} BIoU) and COCO Large by \textbf{+11.9} at identical \textbf{762 img/s} speed.\par}
 
-    \item \large \textbf{Two-Step Alignment \& Teacher Filtering:}\\[1.5mm]
-    {\normalsize\color{AcadSlate} Step 2 realigns the decoder, soft logits ($\tau=2$) sharpen thin edges, and confidence filtering avoids teacher errors (\textbf{+22.6} on DIS-VD).}
+    \item {\large\bfseries Two-Step Alignment \& Teacher Filtering}\\[0.8mm]
+    {\normalsize\color{AcadSlate} Step 2 realigns the decoder, soft logits ($\tau=2$) sharpen thin edges, and confidence filtering avoids teacher errors (\textbf{+22.6} on DIS-VD).\par}
 
-    \item \large \textbf{Clear Scale Trade-Off \& Next Step:}\\[1.5mm]
-    {\normalsize\color{AcadSlate} Tiny $<32^2$ px boxes are limited by $512^2$ stride-8 token density and our 50K corpus; $1024^2$ fine-tuning or local box zoom is a direct next step.}
+    \item {\large\bfseries Clear Scale Trade-Off \& Next Step}\\[0.8mm]
+    {\normalsize\color{AcadSlate} Tiny $<32^2$ px boxes are limited by $512^2$ stride-8 token density and our 50K corpus; $1024^2$ fine-tuning or local box zoom is a direct next step.\par}
   \end{itemize}
+  \vfill
 \end{frame}
 
 \end{document}
