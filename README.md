@@ -24,8 +24,10 @@ Two-step feature and confidence-filtered mask distillation from **SAM 3** (`860M
 
 ```text
 .
-├── main.tex / main.pdf                 # Project proposal (NeurIPS 2025 format)
-├── pitch_deck.tex / pitch_deck.pdf     # 19-slide academic presentation
+├── report.tex / report.pdf             # Final research report (NeurIPS 2025 format)
+├── poster.tex / poster.pdf             # 36×24 in landscape academic research poster
+├── main.tex / main.pdf                 # Original project proposal (NeurIPS 2025 format)
+├── pitch_deck.tex / pitch_deck.pdf     # 16-slide academic presentation
 ├── references.bib / neurips_2025.sty   # LaTeX bibliography & style
 ├── src/
 │   ├── models_wrapper.py               # Unified SAM 3 & EfficientViT-SAM wrappers
