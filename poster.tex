@@ -12,13 +12,13 @@
 \usetikzlibrary{arrows.meta,positioning,calc,backgrounds,fit}
 
 % -----------------------------------------------------------------------------
-% Clean Academic Poster Palette (White Canvas, Navy Accents, Zero Clutter)
+% Spacious, High-Readability Academic Poster (Zero Image Reuse, Large Type)
 % -----------------------------------------------------------------------------
 \definecolor{AcadNavy}{HTML}{142B4D}
 \definecolor{AcadBlue}{HTML}{1B4F9C}
 \definecolor{AcadSienna}{HTML}{B84A27}
 \definecolor{AcadCrimson}{HTML}{991B1B}
-\definecolor{AcadSlate}{HTML}{475569}
+\definecolor{AcadSlate}{HTML}{334155}
 \definecolor{AcadRule}{HTML}{CBD5E1}
 \definecolor{AcadRowHi}{HTML}{F1F5F9}
 \definecolor{AcadInk}{HTML}{111827}
@@ -31,214 +31,220 @@
 \setbeamertemplate{headline}{}
 \setbeamertemplate{footline}{}
 \setbeamertemplate{itemize items}[circle]
-\setbeamersize{text margin left=1.8cm, text margin right=1.8cm}
+\setbeamersize{text margin left=2.0cm, text margin right=2.0cm}
 
 \newcommand{\figpath}{results/academic_figs}
 
-% Clean academic section heading with thin bottom rule (no heavy colored boxes)
 \newcommand{\postersec}[1]{%
-  \vspace{0.52cm}%
-  {\fontsize{29}{33}\selectfont\bfseries\color{AcadNavy}#1\par}%
-  \vspace{0.18cm}%
-  {\color{AcadNavy!35}\hrule height 1.5pt}%
-  \vspace{0.32cm}%
+  \vspace{0.75cm}%
+  {\fontsize{34}{38}\selectfont\bfseries\color{AcadNavy}#1\par}%
+  \vspace{0.22cm}%
+  {\color{AcadNavy!35}\hrule height 1.6pt}%
+  \vspace{0.45cm}%
 }
 
 \newcommand{\postercap}[1]{%
-  \vspace{0.16cm}%
-  {\fontsize{20.5}{25.5}\selectfont\color{AcadSlate}#1\par}%
+  \vspace{0.25cm}%
+  {\fontsize{23}{29}\selectfont\color{AcadSlate}#1\par}%
 }
 
 \begin{document}
 \begin{frame}[t]
 
 % =============================================================================
-% CLEAN ACADEMIC HEADER (TITLE + AUTHORS ONLY — NO SUBTITLE OR SUMMARY WALL)
+% CLEAN ACADEMIC HEADER (TITLE + AUTHORS ONLY)
 % =============================================================================
-\vspace{0.3cm}
+\vspace{0.35cm}
 \begin{center}
-  {\fontsize{54}{60}\selectfont\bfseries\color{AcadNavy} Distilling SAM~3 into EfficientViT-SAM}\\[0.45cm]
-  {\fontsize{26}{30}\selectfont\bfseries Nicole Lipschitz \qquad\quad Arjun Melwani \qquad\quad Harshil Avlani}\\[0.18cm]
-  {\fontsize{21}{25}\selectfont\color{AcadSlate} Massachusetts Institute of Technology}
+  {\fontsize{60}{66}\selectfont\bfseries\color{AcadNavy} Distilling SAM~3 into EfficientViT-SAM}\\[0.5cm]
+  {\fontsize{28}{32}\selectfont\bfseries Nicole Lipschitz \qquad\quad Arjun Melwani \qquad\quad Harshil Avlani}\\[0.22cm]
+  {\fontsize{23}{27}\selectfont\color{AcadSlate} Massachusetts Institute of Technology}
 \end{center}
-\vspace{0.35cm}
-{\color{AcadNavy}\hrule height 2.2pt}
-\vspace{0.35cm}
+\vspace{0.4cm}
+{\color{AcadNavy}\hrule height 2.4pt}
+\vspace{0.25cm}
 
 % =============================================================================
-% THREE-COLUMN BALANCED LAYOUT
+% THREE-COLUMN LAYOUT — 2 FOCUSED SECTIONS PER COLUMN, ZERO IMAGE REUSE
 % =============================================================================
 \begin{columns}[T, totalwidth=\textwidth]
 
 % -----------------------------------------------------------------------------
-% COLUMN 1: MOTIVATION & TWO-STEP METHOD
+% COLUMN 1: MOTIVATION & TWO-STEP DISTILLATION
 % -----------------------------------------------------------------------------
 \begin{column}{0.312\textwidth}
 
-  \postersec{1. Motivation: Teacher Error vs.\ Distillation Error}
+  \postersec{1. Motivation}
 
+  \begin{itemize}\setlength{\itemsep}{0.4cm}
+    \item \fontsize{25}{31}\selectfont \textbf{Teacher Error, Not Distillation Error:} Compact SAM~1 students run \textbf{15.9$\times$ faster} than SAM~3 (\textbf{762} vs.\ \textbf{48 img/s}), but inherit SAM~1's single-click part errors and coarse edges.
+    \item \fontsize{25}{31}\selectfont \textbf{Goal:} Replace SAM~1 with SAM~3 as the teacher while keeping the student architecture and speed \textbf{unchanged}.
+  \end{itemize}
+
+  \vspace{0.45cm}
   \begin{center}
-    \includegraphics[width=\textwidth]{\figpath/fig_s_mot_partwhole.pdf}\\[0.28cm]
-    \includegraphics[width=\textwidth]{\figpath/fig_s_mot_thin.pdf}
+    \includegraphics[width=\textwidth]{\figpath/fig_s_mot_partwhole.pdf}
   \end{center}
-  \postercap{Comparing \textbf{SAM~1 (ViT-H, 636M)} alongside its \textbf{EfficientViT-SAM-L0} student confirms that single-click part errors ($17.4\% \to 17.0\%$) and missed thin structures ($25.2\% \to 26.2\%$ BIoU) originate in the SAM~1 teacher. Replacing the teacher with \textbf{SAM~3} fixes both at \textbf{762 img/s}.}
+  \postercap{Both the SAM~1 teacher (\textbf{17.4\%}) and its student (\textbf{17.0\%}) segment only the pants leg; distilling SAM~3 recovers the full catcher (\textbf{95.3\%}) at \textbf{762 img/s}.}
 
-  \postersec{2. Two-Step Distillation Pipeline}
+  \postersec{2. Two-Step Distillation}
 
+  % Vertically stacked Step 1 -> Step 2 TikZ diagram so every box is large & legible!
   \begin{center}
-    \resizebox{\textwidth}{!}{%
+    \resizebox{0.96\textwidth}{!}{%
     \begin{tikzpicture}[
-        font=\fontsize{8}{9.5}\selectfont,
-        box/.style={draw, rounded corners=2pt, minimum height=0.66cm, align=center, inner sep=3.5pt, line width=0.6pt},
+        font=\fontsize{10}{12}\selectfont,
+        box/.style={draw, rounded corners=2.5pt, minimum height=0.82cm, align=center, inner sep=4.5pt, line width=0.7pt},
         teacher/.style={box, fill=AcadSienna!12, draw=AcadSienna!80!black},
         student/.style={box, fill=AcadBlue!10, draw=AcadBlue!80!black},
         input/.style={box, fill=gray!8, draw=black!55},
-        loss/.style={box, fill=AcadCrimson!9, draw=AcadCrimson!75!black, inner sep=3pt},
-        panel/.style={draw=AcadRule, rounded corners=3pt, dashed, inner sep=4.5pt, line width=0.65pt},
-        arr/.style={-{Stealth[length=4pt]}, line width=0.6pt, draw=black!75},
-        darr/.style={-{Stealth[length=4pt]}, line width=0.6pt, densely dashed, draw=AcadCrimson!80!black}
+        loss/.style={box, fill=AcadCrimson!9, draw=AcadCrimson!75!black, inner sep=4pt},
+        panel/.style={draw=AcadRule, rounded corners=3.5pt, dashed, inner sep=5.5pt, line width=0.75pt},
+        arr/.style={-{Stealth[length=4.8pt]}, line width=0.7pt, draw=black!75},
+        darr/.style={-{Stealth[length=4.8pt]}, line width=0.7pt, densely dashed, draw=AcadCrimson!80!black}
     ]
-      \node[font=\fontsize{8.5}{10}\selectfont\bfseries\color{AcadNavy}] (title1) at (2.8, 1.25) {(a) Step 1: Feature Alignment};
-      \node[input, minimum height=1.28cm] (img1) at (0.0, 0.0) {Image $I$\\{\fontsize{7}{8.5}\selectfont 50K subset}};
-      \node[teacher, minimum width=2.5cm] (t1) at (2.35, 0.43) {SAM~3 Encoder\\{\fontsize{7}{8.5}\selectfont Cached FP16}};
-      \node[student, minimum width=2.5cm] (s1) at (2.35, -0.43) {EfficientViT $f_\theta$\\{\fontsize{7}{8.5}\selectfont $256\times 64\times 64$}};
-      \node[loss, minimum width=1.4cm] (l1) at (5.45, 0.0) {$\mathcal{L}_{\mathrm{feat}}$\\{\fontsize{7}{8.5}\selectfont LN-MSE}};
+      % Step 1 (Top)
+      \node[font=\fontsize{10.5}{12}\selectfont\bfseries\color{AcadNavy}] (title1) at (4.1, 1.48) {Step 1: Offline Feature Alignment (12 Epochs, 50K Images)};
+      \node[input, minimum height=1.55cm, minimum width=1.65cm] (img1) at (0.0, 0.0) {Image $I$\\{\fontsize{8.5}{10}\selectfont $512\times 512$}};
+      \node[teacher, minimum width=3.35cm] (t1) at (3.25, 0.52) {SAM~3 Encoder (462M)\\{\fontsize{8.5}{10}\selectfont Frozen, Cached FP16}};
+      \node[student, minimum width=3.35cm] (s1) at (3.25, -0.52) {EfficientViT $f_\theta$\\{\fontsize{8.5}{10}\selectfont $256\times 64\times 64$}};
+      \node[loss, minimum width=2.05cm] (l1) at (7.35, 0.0) {$\mathcal{L}_{\mathrm{feat}}$\\{\fontsize{8.5}{10}\selectfont Token LN-MSE}};
       \draw[arr] (img1.east) |- (t1.west);
       \draw[arr] (img1.east) |- (s1.west);
-      \draw[darr] (t1.east) -| node[above, pos=0.28, font=\fontsize{7}{8}\selectfont, black]{$\tilde{Z}_T$} (l1.north);
-      \draw[darr] (s1.east) -| node[below, pos=0.28, font=\fontsize{7}{8}\selectfont, black]{$Z_S$} (l1.south);
+      \draw[darr] (t1.east) -| node[above, pos=0.28, font=\fontsize{8.5}{10}\selectfont, black]{$\tilde{Z}_T$} (l1.north);
+      \draw[darr] (s1.east) -| node[below, pos=0.28, font=\fontsize{8.5}{10}\selectfont, black]{$Z_S$} (l1.south);
       \begin{scope}[on background layer]
         \node[panel, fit=(title1)(img1)(t1)(s1)(l1)] (pa) {};
       \end{scope}
 
-      \node[font=\fontsize{8.5}{10}\selectfont\bfseries\color{AcadNavy}] (title2) at (10.65, 1.25) {(b) Step 2: Filtered Mask Distillation};
-      \node[input, minimum height=1.28cm] (img2) at (7.65, 0.0) {Image $I$\\+ Prompt $P$};
-      \node[teacher, minimum width=2.65cm] (t2) at (10.25, 0.43) {SAM~3 Predictor\\{\fontsize{7}{8.5}\selectfont Filtered ($\mathrm{IoU}\ge 0.80$)}};
-      \node[student, minimum width=2.65cm] (s2) at (10.25, -0.43) {Student $(f_\theta, p_\phi, d_\phi)$\\{\fontsize{7}{8.5}\selectfont Unchanged Arch.}};
-      \node[loss, minimum width=1.75cm] (l2) at (13.5, 0.0) {$\mathcal{L}_{\mathrm{out}} + \mathcal{L}_{\mathrm{crop}}$\\{\fontsize{7}{8.5}\selectfont Mask+Logit+IoU}};
+      % Step 2 (Bottom)
+      \node[font=\fontsize{10.5}{12}\selectfont\bfseries\color{AcadNavy}] (title2) at (4.1, -2.55) {Step 2: Filtered Soft-Logit Mask Distillation (End-to-End)};
+      \node[input, minimum height=1.55cm, minimum width=1.65cm] (img2) at (0.0, -4.05) {Image $I$\\+ Prompt $P$};
+      \node[teacher, minimum width=3.35cm] (t2) at (3.25, -3.53) {SAM~3 Predictor\\{\fontsize{8.5}{10}\selectfont Filtered ($\mathrm{IoU}\ge 0.80$)}};
+      \node[student, minimum width=3.35cm] (s2) at (3.25, -4.57) {Student $(f_\theta, p_\phi, d_\phi)$\\{\fontsize{8.5}{10}\selectfont Unchanged Arch.}};
+      \node[loss, minimum width=2.05cm] (l2) at (7.35, -4.05) {$\mathcal{L}_{\mathrm{out}} + \mathcal{L}_{\mathrm{crop}}$\\{\fontsize{8.5}{10}\selectfont Mask+Logit+IoU}};
       \draw[arr] (img2.east) |- (t2.west);
       \draw[arr] (img2.east) |- (s2.west);
-      \draw[darr] (t2.east) -| node[above, pos=0.28, font=\fontsize{7}{8}\selectfont, black]{$\hat{Y}_T, M_T, u_T$} (l2.north);
-      \draw[darr] (s2.east) -| node[below, pos=0.28, font=\fontsize{7}{8}\selectfont, black]{$M_S, \hat{u}_S$} (l2.south);
+      \draw[darr] (t2.east) -| node[above, pos=0.28, font=\fontsize{8.5}{10}\selectfont, black]{$\hat{Y}_T, M_T, u_T$} (l2.north);
+      \draw[darr] (s2.east) -| node[below, pos=0.28, font=\fontsize{8.5}{10}\selectfont, black]{$M_S, \hat{u}_S$} (l2.south);
       \begin{scope}[on background layer]
         \node[panel, fit=(title2)(img2)(t2)(s2)(l2)] (pb) {};
       \end{scope}
 
-      \draw[-{Stealth[length=4.5pt]}, line width=0.85pt, draw=AcadNavy] (pa.east) -- (pb.west);
+      \draw[-{Stealth[length=6pt]}, line width=1.1pt, draw=AcadNavy] (pa.south) -- (pb.north);
     \end{tikzpicture}%
     }
   \end{center}
 
   \vspace{0.35cm}
-  {\fontsize{22}{28}\selectfont
+  {\fontsize{23}{30}\selectfont
   \begin{align*}
     \mathcal{L}_{\mathrm{feat}} &= \frac{1}{|\Omega|} \left\| \mathrm{LN}\big(f_\theta(I)\big) - \mathrm{LN}(\tilde{Z}_T) \right\|_2^2 \\[0.25cm]
     \mathcal{L}_{\mathrm{out}} &= \mathcal{L}_{\mathrm{seg}}(M_S, \hat{Y}_T) + \lambda_{\mathrm{kd}}\tau^2\mathrm{BCE}\!\left(\sigma\!\tfrac{M_S}{\tau}, \sigma\!\tfrac{M_T}{\tau}\right) + \lambda_{\mathrm{iou}}\|\hat{u}_S - u_T\|_2^2
   \end{align*}}
 
-  \vspace{0.15cm}
-  \begin{itemize}\setlength{\itemsep}{0.32cm}
-    \item \fontsize{21.5}{26.5}\selectfont \textbf{Zero Inference Overhead:} Student architecture (\texttt{L0} / \texttt{L1}) and H100 speed (\textbf{761.6 img/s}) are untouched.
-    \item \fontsize{21.5}{26.5}\selectfont \textbf{50K-Image Subset:} $35\text{K}$ COCO + $15\text{K}$ HQSeg at $512^2$ ($0.45\%$ of SA-1B); SAM~3 features cached in FP16.
-    \item \fontsize{21.5}{26.5}\selectfont \textbf{Boundary Precision \& Filtering:} Soft $\tau=2$ logits + $128^2$ crop loss sharpen edges; skips teacher masks with $\mathrm{IoU} < 0.80$ ($38.4\%$ of prompts).
+  \vspace{0.2cm}
+  \begin{itemize}\setlength{\itemsep}{0.35cm}
+    \item \fontsize{24}{30}\selectfont Trained on \textbf{50K images} ($35\text{K}$ COCO + $15\text{K}$ HQSeg; $0.45\%$ of SA-1B).
+    \item \fontsize{24}{30}\selectfont Soft logits ($\tau=2$) + $128^2$ crops sharpen edges; confidence filter skips noisy teacher masks ($\mathrm{IoU} < 0.80$).
   \end{itemize}
-
-  \postersec{Step 1 Feature Convergence}
-  \begin{center}
-    \includegraphics[width=0.82\textwidth]{\figpath/fig_s_training.pdf}
-  \end{center}
-  \postercap{Normalized feature MSE falls by \textbf{87\%} ($1.92 \to 0.25$) in 12 epochs over cached FP16 SAM~3 embeddings.}
 
 \end{column}
 
 \hfill
 
 % -----------------------------------------------------------------------------
-% COLUMN 2: REPRESENTATION ALIGNMENT & QUALITATIVE EXAMPLES
+% COLUMN 2: FEATURE ALIGNMENT & FINE-GRAINED QUALITATIVE EXAMPLES (UNIQUE)
 % -----------------------------------------------------------------------------
-\begin{column}{0.332\textwidth}
+\begin{column}{0.326\textwidth}
 
   \postersec{3. Feature Alignment \& Decoder Realignment}
 
   \begin{center}
-    \includegraphics[width=0.98\textwidth]{\figpath/fig_s_pca_only.pdf}
+    \includegraphics[width=\textwidth]{\figpath/fig_poster_bus_row.pdf}
   \end{center}
-  \postercap{\textbf{Shared-Basis Feature PCA:} Projecting $256\times 64\times 64$ features onto SAM~3's top-3 principal axes shows SAM~1 is nearly orthogonal ($\text{LN-MSE}=1.92$), while our encoder matches SAM~3's semantic subspace ($\text{LN-MSE}=0.25$, $-87\%$).}
+  \postercap{\textbf{Cols.\ 1--3 (Shared-Basis PCA):} Projecting $256\times 64\times 64$ features onto SAM~3's top-3 axes shows SAM~1 is nearly orthogonal ($\text{LN-MSE}=1.92$), while our encoder aligns directly to SAM~3 ($\text{LN-MSE}=0.25$, $-87\%$).\\[0.2cm]
+  \textbf{Cols.\ 4--5 (Why Step 2 Is Essential):} Rotating $f_\theta$ breaks the frozen SAM~1 decoder (\textbf{8.0\%} overall mIoU); joint Step 2 fine-tuning restores coherent whole-object masks (\textbf{94.9\%} IoU).}
 
-  \vspace{0.28cm}
-  \begin{center}
-    \includegraphics[width=0.98\textwidth]{\figpath/fig_s_step1_collapse.pdf}
-  \end{center}
-  \postercap{\textbf{Why Step 2 Is Required:} Rotating $f_\theta$ invalidates the frozen SAM~1 decoder (\textbf{8.0\%} mIoU, Col.~3); joint Step 2 tuning restores full masks (\textbf{92\%--95\%}, Col.~4).}
-
-  \postersec{4. Qualitative Comparisons (COCO \& HQSeg-44K)}
+  \postersec{4. Fine-Grained Boundaries ($3\times$ Zoom)}
 
   \begin{center}
-    \includegraphics[width=0.98\textwidth]{\figpath/fig_s_coco_2row.pdf}
+    \includegraphics[width=\textwidth]{\figpath/fig_s_thin_2row.pdf}
   \end{center}
-  \postercap{\textbf{COCO 1-Click Disambiguation:} Large-object mIoU rises from \textbf{62.3\% $\to$ 74.2\%} at identical \textbf{8.8 ms} latency.}
+  \postercap{Zero-shot 1-click predictions on \textbf{COIFT} (top) and \textbf{ThinObject-5K} (bottom) with $3\times$ boundary crops. Soft $\tau=2$ logits and $128\times 128$ local crop supervision recover thin insect legs (\textbf{+47.1} BIoU) and sharp arrow tips (\textbf{+43.9} BIoU) missed by SAM~1.}
 
-  \vspace{0.28cm}
+  \vspace{0.55cm}
   \begin{center}
-    \includegraphics[width=0.99\textwidth]{\figpath/fig_s_thin_2row.pdf}
-  \end{center}
-  \postercap{\textbf{HQSeg-44K $3\times$ Boundary Zooms:} Soft logits and local crops recover thin legs ($+47.1$ BIoU) and arrow tips ($+43.9$ BIoU).}
-
-\end{column}
-
-\hfill
-
-% -----------------------------------------------------------------------------
-% COLUMN 3: QUANTITATIVE RESULTS, ABLATIONS, FAILURE MODES & TAKEAWAYS
-% -----------------------------------------------------------------------------
-\begin{column}{0.312\textwidth}
-
-  \postersec{5. Zero-Shot Benchmark Results}
-
-  \begin{center}
-    \resizebox{\textwidth}{!}{%
-    \fontsize{18}{22}\selectfont
-    \setlength{\tabcolsep}{5.5pt}
-    \renewcommand{\arraystretch}{1.28}
-    \begin{tabular}{l c c c c c c c}
+    \resizebox{0.96\textwidth}{!}{%
+    \fontsize{22}{28}\selectfont
+    \begin{tabular}{l c c c}
       \toprule
-      \textbf{Model} & \textbf{Params} & \textbf{img/s} & \textbf{AP} & \textbf{C-1pt} & \textbf{C-1pt$_L$} & \textbf{HQ-Box} & \textbf{HQ-1pt / BIoU} \\
+      \textbf{HQSeg-44K 1-Click mIoU} & \textbf{COIFT} & \textbf{ThinObject-5K} & \textbf{DIS-VD} \\
       \midrule
-      SAM~3 (Teacher) & 860M & 47.9 & 46.9 & 67.1 & 67.6 & 79.5 & 56.4 / 49.6 \\
-      \midrule
-      L0 (SAM~1) & 34.8M & 761.6 & \textbf{45.7} & 55.6 & 62.3 & 78.2 & 57.4 / 48.7 \\
+      SAM~3 (Teacher, 48 img/s) & 93.9\% & 53.1\% & 22.2\% \\
+      EfficientViT-SAM-L0 (SAM~1) & 82.0\% & 59.4\% & 30.8\% \\
       \rowcolor{AcadRowHi}
-      \textbf{Ours (L0)} & \textbf{34.8M} & \textbf{761.6} & 38.4 & \textbf{58.1} & \textbf{74.2} & \textbf{79.6} & \textbf{70.1 / 59.0} \\
-      \midrule
-      L1 (SAM~1) & 47.7M & 626.6 & \textbf{46.2} & 57.0 & 64.2 & 78.9 & 58.1 / 49.9 \\
-      \rowcolor{AcadRowHi}
-      \textbf{Ours (L1)} & \textbf{47.7M} & \textbf{626.6} & 38.7 & \textbf{59.0} & \textbf{75.1} & \textbf{79.5} & \textbf{70.0 / 59.0} \\
+      \textbf{Ours (L0, 762 img/s)} & \textbf{86.8\%} & \textbf{78.8\%} {\color{AcadBlue}(+19.4)} & \textbf{44.8\%} {\color{AcadBlue}(+14.0)} \\
       \bottomrule
     \end{tabular}%
     }
   \end{center}
 
-  \vspace{0.32cm}
+  \postersec{Key Takeaways}
+  \begin{itemize}\setlength{\itemsep}{0.45cm}
+    \item \fontsize{25}{31}\selectfont \textbf{Zero-Overhead Gains:} \textbf{+12.7} HQSeg 1-click mIoU (\textbf{+10.3} BIoU) and \textbf{+11.9} COCO Large mIoU at identical \textbf{762 img/s} speed.
+    \item \fontsize{25}{31}\selectfont \textbf{Both Steps \& Filtering Matter:} Step 2 realigns the decoder, soft logits sharpen edges, and filtering avoids SAM~3 strut errors.
+    \item \fontsize{25}{31}\selectfont \textbf{Next Step:} $1024^2$ fine-tuning or local box zoom to recover $<32^2$ px COCO box AP.
+  \end{itemize}
+
+\end{column}
+
+\hfill
+
+% -----------------------------------------------------------------------------
+% COLUMN 3: BENCHMARK RESULTS, ABLATION & FAILURE ANALYSIS (UNIQUE)
+% -----------------------------------------------------------------------------
+\begin{column}{0.312\textwidth}
+
+  \postersec{5. Zero-Shot Results \& Ablation}
+
   \begin{center}
-    \includegraphics[width=0.49\textwidth]{\figpath/fig_s_coco_scales.pdf}\hfill
-    \includegraphics[width=0.49\textwidth]{\figpath/fig_s_hqseg_splits.pdf}
+    \resizebox{\textwidth}{!}{%
+    \fontsize{21}{26}\selectfont
+    \setlength{\tabcolsep}{5.5pt}
+    \renewcommand{\arraystretch}{1.32}
+    \begin{tabular}{l c c c c c c}
+      \toprule
+      \textbf{Model} & \textbf{img/s} & \textbf{AP} & \textbf{C-1pt} & \textbf{C-Large} & \textbf{HQ-Box} & \textbf{HQ-1pt / BIoU} \\
+      \midrule
+      SAM~3 (860M) & 47.9 & 46.9 & 67.1 & 67.6 & 79.5 & 56.4 / 49.6 \\
+      \midrule
+      L0 (SAM~1) & 761.6 & \textbf{45.7} & 55.6 & 62.3 & 78.2 & 57.4 / 48.7 \\
+      \rowcolor{AcadRowHi}
+      \textbf{Ours (L0)} & \textbf{761.6} & 38.4 & \textbf{58.1} & \textbf{74.2} & \textbf{79.6} & \textbf{70.1 / 59.0} \\
+      \midrule
+      L1 (SAM~1) & 626.6 & \textbf{46.2} & 57.0 & 64.2 & 78.9 & 58.1 / 49.9 \\
+      \rowcolor{AcadRowHi}
+      \textbf{Ours (L1)} & \textbf{626.6} & 38.7 & \textbf{59.0} & \textbf{75.1} & \textbf{79.5} & \textbf{70.0 / 59.0} \\
+      \bottomrule
+    \end{tabular}%
+    }
   \end{center}
-  \postercap{\textbf{Left:} $+11.9$ on COCO Large (beating SAM~3). \textbf{Right:} $+19.4$ on ThinObject-5K and $+22.6$ over teacher on DIS-VD.}
 
-  \postersec{6. Component Ablation (\texttt{L0})}
-
+  \vspace{0.55cm}
   \begin{center}
-    \includegraphics[width=0.92\textwidth]{\figpath/fig_s_ablation.pdf}
+    \includegraphics[width=\textwidth]{\figpath/fig_s_ablation.pdf}
   \end{center}
-  \postercap{Hard masks realign the decoder, soft logits ($\tau=2$) sharpen edges, and confidence filtering + $128^2$ crops add \textbf{+4.8} HQSeg box mIoU.}
+  \postercap{\textbf{L0 Component Ablation:} Hard masks realign the decoder, soft logits sharpen edges, and teacher filtering + $128^2$ crops lift HQSeg box mIoU by \textbf{+4.8}.}
 
-  \postersec{7. Failure Modes \& Takeaways}
+  \postersec{6. Failure Modes \& Trade-Offs}
 
   \begin{center}
-    \includegraphics[width=\textwidth]{\figpath/fig_s_dis_filter.pdf}\\[0.22cm]
+    \includegraphics[width=\textwidth]{\figpath/fig_s_dis_filter.pdf}\\[0.32cm]
     \includegraphics[width=\textwidth]{\figpath/fig_s_tiny_box.pdf}
   \end{center}
-  \postercap{\textbf{Top (DIS-VD):} Confidence filtering avoids SAM~3's single-bone bias ($44.8\%$ vs.\ $22.2\%$). \textbf{Bottom (COCO $\text{AP}_S$):} A $25\times 28$ px box spans only $\sim\!3\times 3$ stride-8 tokens at $512^2$, explaining the small-box AP gap vs.\ $11\text{M}$ SA-1B at $1024^2$.}
+  \postercap{\textbf{Top (Teacher Bias Fixed):} Confidence filtering avoids SAM~3's single-bone error on DIS-VD (\textbf{44.8\%} student vs.\ \textbf{22.2\%} teacher).\\[0.2cm]
+  \textbf{Bottom (Small-Box Limit):} At $512^2$, a $25\times 28$ px box covers only $\sim\!3\times 3$ stride-8 tokens (explaining the COCO $\text{AP}_S$ gap vs.\ $11\text{M}$ SA-1B at $1024^2$).}
 
 \end{column}
 
