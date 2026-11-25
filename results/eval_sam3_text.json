@@ -1,0 +1,80 @@
+{
+  "efficiency": {
+    "gpu_name": "NVIDIA L40S",
+    "sam3_vision_params_M": 461.84,
+    "sam3_grounding_head_params_M": 24.53,
+    "student_vision_plus_dualneck_params_M": 37.23,
+    "student_dualneck_added_params_M": 6.51,
+    "student_total_vision_and_text_head_M": 61.76,
+    "vision_param_reduction_x": 12.4,
+    "sam3_vision_ms": 55.62,
+    "student_vision_dualneck_ms": 5.88,
+    "vision_speedup_x": 9.46,
+    "sam3_text_encoder_ms": 4.41,
+    "sam3_e2e_cached_txt_ms": 78.02,
+    "student_e2e_cached_txt_ms": 26.06,
+    "e2e_cached_txt_speedup_x": 2.99,
+    "sam3_e2e_live_txt_ms": 82.43,
+    "student_e2e_live_txt_ms": 30.48,
+    "sam3_vision_batched_img_s": 17.1,
+    "student_vision_dualneck_batched_img_s": 161.1
+  },
+  "coco_text_500imgs": {
+    "sam3_teacher": {
+      "total_pos_prompts": 1440,
+      "total_neg_prompts": 1000,
+      "pos_mIoU": 66.68,
+      "pos_BIoU": 57.95,
+      "pos_mIoU_S": 44.39,
+      "pos_mIoU_M": 67.33,
+      "pos_mIoU_L": 75.06,
+      "pos_recall": 88.54,
+      "neg_fp_rate": 0.5,
+      "presence_F1": 93.75
+    },
+    "ours_frozen_l0": {
+      "total_pos_prompts": 1440,
+      "total_neg_prompts": 1000,
+      "pos_mIoU": 49.32,
+      "pos_BIoU": 39.83,
+      "pos_mIoU_S": 14.05,
+      "pos_mIoU_M": 44.54,
+      "pos_mIoU_L": 66.58,
+      "pos_recall": 86.18,
+      "neg_fp_rate": 10.3,
+      "presence_F1": 89.15
+    },
+    "ours_joint_l0": {
+      "total_pos_prompts": 1440,
+      "total_neg_prompts": 1000,
+      "pos_mIoU": 48.41,
+      "pos_BIoU": 39.43,
+      "pos_mIoU_S": 16.09,
+      "pos_mIoU_M": 42.62,
+      "pos_mIoU_L": 65.21,
+      "pos_recall": 84.17,
+      "neg_fp_rate": 7.0,
+      "presence_F1": 89.05
+    },
+    "ours_sim_joint_l0": {
+      "total_pos_prompts": 1440,
+      "total_neg_prompts": 1000,
+      "pos_mIoU": 25.97,
+      "pos_BIoU": 18.3,
+      "pos_mIoU_S": 3.51,
+      "pos_mIoU_M": 15.86,
+      "pos_mIoU_L": 41.83,
+      "pos_recall": 76.6,
+      "neg_fp_rate": 24.4,
+      "presence_F1": 79.15
+    }
+  },
+  "open_vocab_unseen_phrases": {
+    "num_teacher_positive_unseen_prompts": 53,
+    "num_teacher_negative_unseen_prompts": 347,
+    "ours_frozen_l0_teacher_mIoU": 14.48,
+    "ours_joint_l0_teacher_mIoU": 18.89,
+    "ours_frozen_l0_unseen_neg_fp_rate": 6.63,
+    "ours_joint_l0_unseen_neg_fp_rate": 3.17
+  }
+}
