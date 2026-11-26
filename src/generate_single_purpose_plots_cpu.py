@@ -60,6 +60,7 @@ def main() -> None:
     e_b_l0 = load_json(res_dir / "eval_baseline_l0.json")
     e_b_l1 = load_json(res_dir / "eval_baseline_l1.json")
     e_f_l0 = load_json(res_dir / "eval_feat_kd_l0.json")
+    e_f_l1 = load_json(res_dir / "eval_feat_kd_l1.json")
     e_p_l0 = load_json(res_dir / "eval_l0_pure_kd.json")
     e_p_u1 = load_json(res_dir / "eval_unified768_pure_kd.json")
     e_h_l0 = load_json(res_dir / "eval_hard_mask_kd_l0.json")
@@ -120,7 +121,7 @@ def main() -> None:
     v_sam3 = [e_sam3["coco_interactive"]["1click_mIoU_S"], e_sam3["coco_interactive"]["1click_mIoU_M"], e_sam3["coco_interactive"]["1click_mIoU_L"], e_sam3["coco_interactive"]["1click_mIoU"]]
 
     b1 = ax.bar(x1 - w, v_sam1, w, label="EfficientViT-SAM-L1 (SAM 1)", color=C_SAM1, edgecolor="#1A1A1A", linewidth=0.7)
-    b2 = ax.bar(x1, v_ours, w, label="Unified L1 (Pure SAM 3 KD)", color=C_OURS_L0, edgecolor="#1A1A1A", linewidth=0.7)
+    b2 = ax.bar(x1, v_ours, w, label="Ours (144M Unified, Pure KD)", color=C_OURS_L0, edgecolor="#1A1A1A", linewidth=0.7)
     b3 = ax.bar(x1 + w, v_sam3, w, label="SAM 3 Teacher (860M)", color=C_SAM3, edgecolor="#1A1A1A", linewidth=0.7, alpha=0.88)
 
     for bars, fw in ((b1, "normal"), (b2, "bold"), (b3, "normal")):
@@ -158,7 +159,7 @@ def main() -> None:
     h_sam3 = [e_sam3["hqseg"]["COIFT"]["1click_mIoU"], e_sam3["hqseg"]["ThinObject5K-TE"]["1click_mIoU"], e_sam3["hqseg"]["DIS-VD"]["1click_mIoU"], e_sam3["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"]]
 
     hb1 = ax.bar(x2 - w, h_sam1, w, label="EfficientViT-SAM-L1 (SAM 1)", color=C_SAM1, edgecolor="#1A1A1A", linewidth=0.7)
-    hb2 = ax.bar(x2, h_ours, w, label="Unified L1 (Pure SAM 3 KD)", color=C_OURS_L0, edgecolor="#1A1A1A", linewidth=0.7)
+    hb2 = ax.bar(x2, h_ours, w, label="Ours (144M Unified, Pure KD)", color=C_OURS_L0, edgecolor="#1A1A1A", linewidth=0.7)
     hb3 = ax.bar(x2 + w, h_sam3, w, label="SAM 3 Teacher (860M)", color=C_SAM3, edgecolor="#1A1A1A", linewidth=0.7, alpha=0.88)
 
     for bars, fw in ((hb1, "normal"), (hb2, "bold"), (hb3, "normal")):
@@ -187,12 +188,12 @@ def main() -> None:
     fig.savefig(out_dir / "fig_s_hqseg_splits.png", dpi=240)
     plt.close(fig)
 
-    # 4. Component Ablation (Pure Zero-Heuristic SAM 3 Distillation)
-    fig, ax = plt.subplots(figsize=(9.2, 4.35))
-    stages = ["SAM 1\nBaseline (L0)", "Stage 1 Only\n($\\mathcal{L}_{\\mathrm{feat}}$)", "Stage 2 Pure KD\n(L0, 34.8M)", "Unified L1\n(Pure KD, 47.7M)", "SAM 3 Teacher\n(860.1M)"]
-    evals_abl = [e_b_l0, e_f_l0, e_p_l0, e_p_u1, e_sam3]
+    # 4. Component Ablation (Single Unified L1 Model Progression)
+    fig, ax = plt.subplots(figsize=(9.0, 4.35))
+    stages = ["SAM 1 Baseline\n(L1, 47.7M)", "Stage 1 Only\n($\\mathcal{L}_{\\mathrm{feat}}$, L1)", "Ours (144M Unified)\n(Stage 1 + Stage 2 KD)", "SAM 3 Teacher\n(860.1M)"]
+    evals_abl = [e_b_l1, e_f_l1, e_p_u1, e_sam3]
     xa = np.arange(len(stages))
-    wa = 0.25
+    wa = 0.24
     m_coco = [e["coco_interactive"]["1click_mIoU"] for e in evals_abl]
     m_hq1 = [e["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"] for e in evals_abl]
     m_hq3 = [e["hqseg"]["HQSeg_MacroAvg"]["3click_mIoU"] for e in evals_abl]
@@ -207,12 +208,12 @@ def main() -> None:
         bars[-1].set_alpha(0.82)
         for bar in bars:
             hv = bar.get_height()
-            ax.text(bar.get_x() + bar.get_width() / 2, hv + 1.1, f"{hv + 1e-6:.1f}", ha="center", va="bottom", fontsize=9.8, fontweight="bold" if bar == bars[3] else "normal")
+            ax.text(bar.get_x() + bar.get_width() / 2, hv + 1.1, f"{hv + 1e-6:.1f}", ha="center", va="bottom", fontsize=10.2, fontweight="bold" if bar == bars[2] else "normal")
 
     ax.annotate(
-        "Frozen SAM 1 decoder\nmisaligned (8.0% mIoU)",
-        xy=(1.0, 22.0),
-        xytext=(1.02, 44.0),
+        "Frozen SAM 1 decoder\nmisaligned (9.0% mIoU)",
+        xy=(1.0, 21.5),
+        xytext=(1.0, 44.0),
         fontsize=10.5,
         color=C_FAIL,
         fontweight="bold",
@@ -220,7 +221,7 @@ def main() -> None:
         arrowprops=dict(arrowstyle="->", color=C_FAIL, lw=1.2),
     )
     ax.set_xticks(xa)
-    ax.set_xticklabels(stages, fontsize=10.6)
+    ax.set_xticklabels(stages, fontsize=10.8)
     ax.set_ylabel("Segmentation mIoU (%)", fontsize=11.8)
     ax.set_ylim(0, 99)
     style_ax(ax)
