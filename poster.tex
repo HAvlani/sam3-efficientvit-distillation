@@ -163,8 +163,8 @@
   \begin{postercard}[height=18.80cm, before skip=0pt, after skip=0.58cm]{1. Motivation}
     \posterbody
     \begin{posterlist}
-      \item EfficientViT-SAM runs \textbf{15.9$\times$ faster} than SAM~3 (\textbf{762} vs.\ \textbf{48 img/s}), but inherits SAM~1's part errors and coarse edges.
-      \item We replace SAM~1 with SAM~3 as the teacher while keeping the student architecture and speed unchanged.
+      \item EfficientViT-SAM runs \textbf{15.9$\times$ faster} than SAM~3 (\textbf{762} vs.\ \textbf{48 img/s}), but inherits SAM~1's part errors, coarse edges, and lack of text prompts.
+      \item We distill SAM~3 into a unified dual-neck EfficientViT-SAM serving both geometric clicks/boxes and open-vocabulary text grounding.
     \end{posterlist}
 
     \vspace{0.48cm}
@@ -173,10 +173,10 @@
     \postercap{Both the SAM~1 teacher (\textbf{17.4\%}) and its student (\textbf{17.0\%}) segment only the pants leg. Distilling from SAM~3 recovers the full catcher (\textbf{95.3\%}) at \textbf{762 img/s}.}
   \end{postercard}
 
-  % --- CARD 2: TWO-STEP DISTILLATION (33.82 cm) ---
-  \begin{postercard}[height=33.82cm, before skip=0pt, after skip=0pt]{2. Two-Step Distillation}
+  % --- CARD 2: UNIFIED DISTILLATION PIPELINE (33.82 cm) ---
+  \begin{postercard}[height=33.82cm, before skip=0pt, after skip=0pt]{2. Unified Distillation Pipeline}
     \posterbody
-    We distill SAM~3 on \textbf{50K images} (35K COCO + 15K HQSeg, or 0.45\% of SA-1B) in two sequential stages:
+    One shared \textbf{38M \texttt{L1}} trunk + dual necks (\textbf{55M} vision) \& distilled text tower (\textbf{35--64M}), trained on \textbf{50K images + 120K phrases}:
 
     \vspace{0.38cm}
     {\centering
@@ -278,9 +278,9 @@
   \begin{takeawaycard}[height=13.64cm, valign=center, top=0.28cm, bottom=0.28cm, before skip=0pt, after skip=0pt]{Key Takeaways}
     {\fontsize{28.5}{34}\selectfont\color{AcadInk}
     \begin{posterlist}[itemsep=0.18cm]
-      \item \textbf{Interactive:} SAM~3 lifts \texttt{L0} \textbf{+14.2} HQSeg 1-click (\textbf{71.6\%}) at \textbf{762 img/s}; crop-zoom recovers \textbf{42.7--43.7} AP (\textbf{27.3} $\text{AP}_S$).
-      \item \textbf{Open-Vocab Text:} \texttt{L1} + frozen head + batched 4L presence gating hits \textbf{60.1\%} COCO, \textbf{67.4\%} unseen, and \textbf{151.6 concepts/s}.
-      \item \textbf{End-to-End Unified ($7.7\times$ Smaller):} Bit-exact \texttt{L1} dual-neck + distilled text yields \textbf{112--140M} total (\textbf{59.4\%} COCO, \textbf{61.7\%} unseen).
+      \item \textbf{Unified Interactive:} Shared \texttt{L1} hits \textbf{72.3\%} HQSeg 1-click (\textbf{+14.2}), \textbf{80.3\%} HQ box, and \textbf{43.7} AP; compact \texttt{L0} hits \textbf{71.6\%} at \textbf{762 img/s}.
+      \item \textbf{Open-Vocab Text:} Same frozen \texttt{38M} trunk + \texttt{6E/4D} head reaches \textbf{59.3\%} COCO, \textbf{67.4\%} unseen (\textbf{1.5\%} FP), and \textbf{151.6 concepts/s}.
+      \item \textbf{End-to-End Unified ($7.7\times$ Smaller):} Distilled text towers yield \textbf{112--140M} total models (\textbf{59.4\%} COCO, \textbf{61.7\%} unseen, \textbf{9.9$\times$} faster text).
     \end{posterlist}}
   \end{takeawaycard}
 \end{minipage}%
