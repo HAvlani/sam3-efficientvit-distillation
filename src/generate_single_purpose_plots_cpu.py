@@ -60,6 +60,8 @@ def main() -> None:
     e_b_l0 = load_json(res_dir / "eval_baseline_l0.json")
     e_b_l1 = load_json(res_dir / "eval_baseline_l1.json")
     e_f_l0 = load_json(res_dir / "eval_feat_kd_l0.json")
+    e_p_l0 = load_json(res_dir / "eval_l0_pure_kd.json")
+    e_p_u1 = load_json(res_dir / "eval_unified768_pure_kd.json")
     e_h_l0 = load_json(res_dir / "eval_hard_mask_kd_l0.json")
     e_u_l0 = load_json(res_dir / "eval_full_kd_l0.json")
     e_o_l0 = load_json(res_dir / "eval_dereg_kd_l0.json")
@@ -108,29 +110,29 @@ def main() -> None:
     fig.savefig(out_dir / "fig_s_training.png", dpi=240)
     plt.close(fig)
 
-    # 2. COCO 1-Click by Object Scale (Single Chart)
+    # 2. COCO 1-Click by Object Scale (Unified L1 Pure SAM 3 KD vs SAM 1 L1 & SAM 3)
     fig, ax = plt.subplots(figsize=(8.8, 4.3))
     scales = ["Small ($<32^2$)", "Medium ($32^2$–$96^2$)", "Large ($>96^2$)", "Overall (7,117 inst.)"]
     x1 = np.arange(len(scales))
     w = 0.24
-    v_sam1 = [e_b_l0["coco_interactive"]["1click_mIoU_S"], e_b_l0["coco_interactive"]["1click_mIoU_M"], e_b_l0["coco_interactive"]["1click_mIoU_L"], e_b_l0["coco_interactive"]["1click_mIoU"]]
-    v_ours = [e_o_l0["coco_interactive"]["1click_mIoU_S"], e_o_l0["coco_interactive"]["1click_mIoU_M"], e_o_l0["coco_interactive"]["1click_mIoU_L"], e_o_l0["coco_interactive"]["1click_mIoU"]]
+    v_sam1 = [e_b_l1["coco_interactive"]["1click_mIoU_S"], e_b_l1["coco_interactive"]["1click_mIoU_M"], e_b_l1["coco_interactive"]["1click_mIoU_L"], e_b_l1["coco_interactive"]["1click_mIoU"]]
+    v_ours = [e_p_u1["coco_interactive"]["1click_mIoU_S"], e_p_u1["coco_interactive"]["1click_mIoU_M"], e_p_u1["coco_interactive"]["1click_mIoU_L"], e_p_u1["coco_interactive"]["1click_mIoU"]]
     v_sam3 = [e_sam3["coco_interactive"]["1click_mIoU_S"], e_sam3["coco_interactive"]["1click_mIoU_M"], e_sam3["coco_interactive"]["1click_mIoU_L"], e_sam3["coco_interactive"]["1click_mIoU"]]
 
-    b1 = ax.bar(x1 - w, v_sam1, w, label="EfficientViT-SAM-L0 (SAM 1)", color=C_SAM1, edgecolor="#1A1A1A", linewidth=0.7)
-    b2 = ax.bar(x1, v_ours, w, label="Ours (L0, SAM 3 Distilled)", color=C_OURS_L0, edgecolor="#1A1A1A", linewidth=0.7)
+    b1 = ax.bar(x1 - w, v_sam1, w, label="EfficientViT-SAM-L1 (SAM 1)", color=C_SAM1, edgecolor="#1A1A1A", linewidth=0.7)
+    b2 = ax.bar(x1, v_ours, w, label="Unified L1 (Pure SAM 3 KD)", color=C_OURS_L0, edgecolor="#1A1A1A", linewidth=0.7)
     b3 = ax.bar(x1 + w, v_sam3, w, label="SAM 3 Teacher (860M)", color=C_SAM3, edgecolor="#1A1A1A", linewidth=0.7, alpha=0.88)
 
     for bars, fw in ((b1, "normal"), (b2, "bold"), (b3, "normal")):
         for bar in bars:
             hv = bar.get_height()
-            ax.text(bar.get_x() + bar.get_width() / 2, hv + 1.0, f"{hv:.1f}", ha="center", va="bottom", fontsize=10.2, fontweight=fw)
+            ax.text(bar.get_x() + bar.get_width() / 2, hv + 1.0, f"{hv + 1e-6:.1f}", ha="center", va="bottom", fontsize=10.2, fontweight=fw)
 
     ax.annotate(
-        "+11.9 vs. SAM 1 (+6.6 vs. SAM 3)",
-        xy=(2.0, v_ours[2] + 4.2),
-        xytext=(2.0, 83.5),
-        fontsize=10.5,
+        "+6.1 M / +4.5 L vs. SAM 1\n(13.1× faster than SAM 3)",
+        xy=(1.5, 70.5),
+        xytext=(1.6, 81.5),
+        fontsize=10.2,
         fontweight="bold",
         color=C_OURS_L0,
         ha="center",
@@ -141,44 +143,34 @@ def main() -> None:
     ax.set_ylabel("COCO 1-Click mIoU (%)", fontsize=11.8)
     ax.set_ylim(30, 95)
     style_ax(ax)
-    ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=10.2, ncol=3)
+    ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=10.0, ncol=3)
     fig.tight_layout(pad=0.5)
     fig.savefig(out_dir / "fig_s_coco_scales.pdf")
     fig.savefig(out_dir / "fig_s_coco_scales.png", dpi=240)
     plt.close(fig)
 
-    # 3. HQSeg-44K Sub-Datasets (Single Chart)
+    # 3. HQSeg-44K Sub-Datasets (Unified L1 Pure SAM 3 KD vs SAM 1 L1 & SAM 3)
     fig, ax = plt.subplots(figsize=(8.8, 4.3))
     ds_names = ["COIFT (280)", "ThinObject-5K (500)", "DIS-VD (470)", "Macro-Avg (1,250)"]
     x2 = np.arange(len(ds_names))
-    h_sam1 = [e_b_l0["hqseg"]["COIFT"]["1click_mIoU"], e_b_l0["hqseg"]["ThinObject5K-TE"]["1click_mIoU"], e_b_l0["hqseg"]["DIS-VD"]["1click_mIoU"], e_b_l0["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"]]
-    h_ours = [e_o_l0["hqseg"]["COIFT"]["1click_mIoU"], e_o_l0["hqseg"]["ThinObject5K-TE"]["1click_mIoU"], e_o_l0["hqseg"]["DIS-VD"]["1click_mIoU"], e_o_l0["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"]]
+    h_sam1 = [e_b_l1["hqseg"]["COIFT"]["1click_mIoU"], e_b_l1["hqseg"]["ThinObject5K-TE"]["1click_mIoU"], e_b_l1["hqseg"]["DIS-VD"]["1click_mIoU"], e_b_l1["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"]]
+    h_ours = [e_p_u1["hqseg"]["COIFT"]["1click_mIoU"], e_p_u1["hqseg"]["ThinObject5K-TE"]["1click_mIoU"], e_p_u1["hqseg"]["DIS-VD"]["1click_mIoU"], e_p_u1["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"]]
     h_sam3 = [e_sam3["hqseg"]["COIFT"]["1click_mIoU"], e_sam3["hqseg"]["ThinObject5K-TE"]["1click_mIoU"], e_sam3["hqseg"]["DIS-VD"]["1click_mIoU"], e_sam3["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"]]
 
-    hb1 = ax.bar(x2 - w, h_sam1, w, label="EfficientViT-SAM-L0 (SAM 1)", color=C_SAM1, edgecolor="#1A1A1A", linewidth=0.7)
-    hb2 = ax.bar(x2, h_ours, w, label="Ours (L0, SAM 3 Distilled)", color=C_OURS_L0, edgecolor="#1A1A1A", linewidth=0.7)
+    hb1 = ax.bar(x2 - w, h_sam1, w, label="EfficientViT-SAM-L1 (SAM 1)", color=C_SAM1, edgecolor="#1A1A1A", linewidth=0.7)
+    hb2 = ax.bar(x2, h_ours, w, label="Unified L1 (Pure SAM 3 KD)", color=C_OURS_L0, edgecolor="#1A1A1A", linewidth=0.7)
     hb3 = ax.bar(x2 + w, h_sam3, w, label="SAM 3 Teacher (860M)", color=C_SAM3, edgecolor="#1A1A1A", linewidth=0.7, alpha=0.88)
 
     for bars, fw in ((hb1, "normal"), (hb2, "bold"), (hb3, "normal")):
         for bar in bars:
             hv = bar.get_height()
-            ax.text(bar.get_x() + bar.get_width() / 2, hv + 1.2, f"{hv:.1f}", ha="center", va="bottom", fontsize=10.2, fontweight=fw)
+            ax.text(bar.get_x() + bar.get_width() / 2, hv + 1.2, f"{hv + 1e-6:.1f}", ha="center", va="bottom", fontsize=10.2, fontweight=fw)
 
     ax.annotate(
-        "+19.4 vs. SAM 1",
-        xy=(1.0, h_ours[1] + 5.2),
-        xytext=(1.0, 91.0),
-        fontsize=10.5,
-        fontweight="bold",
-        color=C_OURS_L0,
-        ha="center",
-        arrowprops=dict(arrowstyle="->", color=C_OURS_L0, lw=1.2),
-    )
-    ax.annotate(
-        "Filtered Student > Teacher (+22.6)",
+        "Pure KD faithfully tracks\nSAM 3 ambiguity (57.5 vs. 56.4)",
         xy=(2.0, h_ours[2] + 5.2),
-        xytext=(2.05, 62.0),
-        fontsize=10.2,
+        xytext=(2.15, 50.0),
+        fontsize=10.0,
         fontweight="bold",
         color=C_OURS_L0,
         ha="center",
@@ -189,37 +181,38 @@ def main() -> None:
     ax.set_ylabel("HQSeg-44K 1-Click mIoU (%)", fontsize=11.8)
     ax.set_ylim(10, 112)
     style_ax(ax)
-    ax.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=10.0, ncol=3)
+    ax.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=9.8, ncol=3)
     fig.tight_layout(pad=0.5)
     fig.savefig(out_dir / "fig_s_hqseg_splits.pdf")
     fig.savefig(out_dir / "fig_s_hqseg_splits.png", dpi=240)
     plt.close(fig)
 
-    # 4. Component Ablation (Single Spacious Chart)
+    # 4. Component Ablation (Pure Zero-Heuristic SAM 3 Distillation)
     fig, ax = plt.subplots(figsize=(9.2, 4.35))
-    stages = ["SAM 1\nBaseline", "Step 1 Only\n($\\mathcal{L}_{\\mathrm{feat}}$)", "+ Hard Masks\n($\\mathcal{L}_{\\mathrm{seg}}$)", "+ Soft Logits\n($\\tau=2$ BCE)", "+ Conf. Filter &\nCrop (Ours)"]
-    evals_abl = [e_b_l0, e_f_l0, e_h_l0, e_u_l0, e_o_l0]
+    stages = ["SAM 1\nBaseline (L0)", "Stage 1 Only\n($\\mathcal{L}_{\\mathrm{feat}}$)", "Stage 2 Pure KD\n(L0, 34.8M)", "Unified L1\n(Pure KD, 47.7M)", "SAM 3 Teacher\n(860.1M)"]
+    evals_abl = [e_b_l0, e_f_l0, e_p_l0, e_p_u1, e_sam3]
     xa = np.arange(len(stages))
     wa = 0.25
     m_coco = [e["coco_interactive"]["1click_mIoU"] for e in evals_abl]
     m_hq1 = [e["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"] for e in evals_abl]
-    m_hqb = [e["hqseg"]["HQSeg_MacroAvg"]["box_mIoU"] for e in evals_abl]
+    m_hq3 = [e["hqseg"]["HQSeg_MacroAvg"]["3click_mIoU"] for e in evals_abl]
 
     r1 = ax.bar(xa - wa, m_coco, wa, label="COCO 1-Click mIoU", color=C_LIGHT_BLUE, edgecolor="#1A1A1A", linewidth=0.7)
     r2 = ax.bar(xa, m_hq1, wa, label="HQSeg 1-Click mIoU", color=C_OURS_L0, edgecolor="#1A1A1A", linewidth=0.7)
-    r3 = ax.bar(xa + wa, m_hqb, wa, label="HQSeg Box mIoU", color=C_OURS_L1, edgecolor="#1A1A1A", linewidth=0.7)
+    r3 = ax.bar(xa + wa, m_hq3, wa, label="HQSeg 3-Click mIoU", color=C_OURS_L1, edgecolor="#1A1A1A", linewidth=0.7)
 
     for bars in (r1, r2, r3):
         bars[1].set_facecolor(C_FAIL)
         bars[1].set_alpha(0.84)
+        bars[-1].set_alpha(0.82)
         for bar in bars:
             hv = bar.get_height()
-            ax.text(bar.get_x() + bar.get_width() / 2, hv + 1.1, f"{hv:.1f}", ha="center", va="bottom", fontsize=9.8, fontweight="bold" if bar == bars[-1] else "normal")
+            ax.text(bar.get_x() + bar.get_width() / 2, hv + 1.1, f"{hv + 1e-6:.1f}", ha="center", va="bottom", fontsize=9.8, fontweight="bold" if bar == bars[3] else "normal")
 
     ax.annotate(
         "Frozen SAM 1 decoder\nmisaligned (8.0% mIoU)",
-        xy=(1.0, 18.0),
-        xytext=(1.02, 40.0),
+        xy=(1.0, 22.0),
+        xytext=(1.02, 44.0),
         fontsize=10.5,
         color=C_FAIL,
         fontweight="bold",
@@ -227,7 +220,7 @@ def main() -> None:
         arrowprops=dict(arrowstyle="->", color=C_FAIL, lw=1.2),
     )
     ax.set_xticks(xa)
-    ax.set_xticklabels(stages, fontsize=11.0)
+    ax.set_xticklabels(stages, fontsize=10.6)
     ax.set_ylabel("Segmentation mIoU (%)", fontsize=11.8)
     ax.set_ylim(0, 99)
     style_ax(ax)
@@ -235,6 +228,7 @@ def main() -> None:
     fig.tight_layout(pad=0.5)
     fig.savefig(out_dir / "fig_s_ablation.pdf")
     fig.savefig(out_dir / "fig_s_ablation.png", dpi=240)
+    fig.savefig(out_dir / "fig_poster_ablation.pdf")
     plt.close(fig)
 
     # 5. Encoder Feature Quantization Distortion (Single Chart)

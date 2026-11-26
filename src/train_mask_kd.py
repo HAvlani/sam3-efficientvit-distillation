@@ -158,7 +158,8 @@ def compute_single_prompt_loss(
     tau: float,
     lambda_kd: float,
     lambda_iou: float,
-) -> tuple[torch.Tensor, dict[str, float]]:
+    pure_sam3_argmax: bool = False,
+) -> tuple[torch.Tensor | None, dict[str, float] | None]:
     """Compute Eq. (2) in FP32 for one prompt (either K=1 or K=3 min-loss)."""
     with torch.amp.autocast("cuda", enabled=False):
         m_t_all = m_t_all.float()
@@ -169,14 +170,19 @@ def compute_single_prompt_loss(
             ).squeeze(0)
 
         if m_t_all.shape[0] > 1:
-            ious_t_gt = batch_mask_iou(m_t_all, gt_256.expand_as(m_t_all))
-            best_t = int(torch.argmax(ious_t_gt).item())
+            if pure_sam3_argmax:
+                best_t = int(torch.argmax(u_t_all).item())
+            else:
+                ious_t_gt = batch_mask_iou(m_t_all, gt_256.expand_as(m_t_all))
+                best_t = int(torch.argmax(ious_t_gt).item())
         else:
             best_t = 0
 
         m_t = m_t_all[best_t : best_t + 1]          # (1, 256, 256)
         y_hat_t = (m_t > 0.0).float()               # (1, 256, 256)
         if y_hat_t.sum() < 4.0:
+            if pure_sam3_argmax:
+                return None, None
             y_hat_t = gt_256.float()
             m_t = (gt_256.float() * 12.0) - 6.0
 
@@ -366,6 +372,8 @@ def main() -> None:
     parser.add_argument("--lambda_iou", type=float, default=1.0)
     parser.add_argument("--save_every_steps", type=int, default=500)
     parser.add_argument("--val_every_steps", type=int, default=2500)
+    parser.add_argument("--freeze_backbone_only", action="store_true")
+    parser.add_argument("--pure_sam3_argmax", action="store_true")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
@@ -394,7 +402,12 @@ def main() -> None:
 
     teacher = SAM3TeacherWrapper(args.sam3_ckpt, repos_dir=args.repos_dir, device="cuda", use_bf16=True)
 
-    enc_params = list(student.image_encoder.parameters())
+    if args.freeze_backbone_only:
+        set_requires_grad(student.image_encoder.backbone, False)
+        student.image_encoder.backbone.eval()
+        enc_params = list(student.image_encoder.neck.parameters()) + list(student.image_encoder.norm.parameters())
+    else:
+        enc_params = list(student.image_encoder.parameters())
     dec_params = list(student.prompt_encoder.parameters()) + list(student.mask_decoder.parameters())
     optimizer = torch.optim.AdamW(
         [
@@ -462,7 +475,7 @@ def main() -> None:
 
     def maybe_recal_and_validate(tag_label: str) -> dict[str, float]:
         nonlocal best_val_score
-        if global_step > args.encoder_freeze_steps:
+        if (not args.freeze_backbone_only) and global_step > args.encoder_freeze_steps:
             recalibrate_encoder_bn_stats(
                 student.image_encoder,
                 train_manifest,
@@ -525,11 +538,22 @@ def main() -> None:
                 continue
 
             enc_frozen = global_step < args.encoder_freeze_steps
-            set_requires_grad(student.image_encoder, not enc_frozen)
-            if enc_frozen:
-                student.image_encoder.eval()
-            else:
+            if args.freeze_backbone_only:
+                set_requires_grad(student.image_encoder.backbone, False)
+                student.image_encoder.backbone.eval()
+                for mod in (student.image_encoder.neck, student.image_encoder.norm):
+                    set_requires_grad(mod, not enc_frozen)
+                    if enc_frozen:
+                        mod.eval()
+                    else:
+                        mod.train()
                 set_bn_eval(student.image_encoder)
+            else:
+                set_requires_grad(student.image_encoder, not enc_frozen)
+                if enc_frozen:
+                    student.image_encoder.eval()
+                else:
+                    set_bn_eval(student.image_encoder)
 
             # 1. Batch-encode teacher images + pre-query Prompt A (box) & Prompt B (1-click) OUTSIDE student autocast!
             pil_imgs = [Image.fromarray(item["rgb"]) for item in batch]
@@ -618,17 +642,18 @@ def main() -> None:
                             )
                         l_b0, st_b0 = compute_single_prompt_loss(
                             m_s_all4[:, 0:1], u_s_all4[:, 0:1], q["m_t_box"], q["u_t_box"],
-                            gt_256, args.tau, args.lambda_kd, args.lambda_iou
+                            gt_256, args.tau, args.lambda_kd, args.lambda_iou, pure_sam3_argmax=args.pure_sam3_argmax
                         )
                         l_bm, st_bm = compute_single_prompt_loss(
                             m_s_all4[:, 1:4], u_s_all4[:, 1:4], q["m_t_box"], q["u_t_box"],
-                            gt_256, args.tau, args.lambda_kd, args.lambda_iou
+                            gt_256, args.tau, args.lambda_kd, args.lambda_iou, pure_sam3_argmax=args.pure_sam3_argmax
                         )
-                        l_box = 0.5 * (l_b0 + l_bm)
-                        prompt_losses.append(l_box)
-                        for k in ("seg", "kd", "iou"):
-                            step_stats[k] += 0.5 * (st_b0[k] + st_bm[k])
-                        step_stats["n"] += 1
+                        if l_b0 is not None and l_bm is not None:
+                            l_box = 0.5 * (l_b0 + l_bm)
+                            prompt_losses.append(l_box)
+                            for k in ("seg", "kd", "iou"):
+                                step_stats[k] += 0.5 * (st_b0[k] + st_bm[k])
+                            step_stats["n"] += 1
 
                     # Prompt B: Single Foreground Click (K=3)
                     pt_coords = q["pt_coords"]
@@ -645,12 +670,13 @@ def main() -> None:
                         )
                     l_pt, st_p = compute_single_prompt_loss(
                         m_s_pt, u_s_pt, q["m_t_pt"], q["u_t_pt"],
-                        gt_256, args.tau, args.lambda_kd, args.lambda_iou
+                        gt_256, args.tau, args.lambda_kd, args.lambda_iou, pure_sam3_argmax=args.pure_sam3_argmax
                     )
-                    prompt_losses.append(l_pt)
-                    for k in ("seg", "kd", "iou"):
-                        step_stats[k] += st_p[k]
-                    step_stats["n"] += 1
+                    if l_pt is not None:
+                        prompt_losses.append(l_pt)
+                        for k in ("seg", "kd", "iou"):
+                            step_stats[k] += st_p[k]
+                        step_stats["n"] += 1
 
                     # Prompt C (65% prob): Corrective 2nd Click (and 50% 3rd Click) — teacher queried OUTSIDE autocast!
                     if random.random() < 0.65:
@@ -686,12 +712,13 @@ def main() -> None:
                             )
                         l_c2, st_c2 = compute_single_prompt_loss(
                             m_s_c2, u_s_c2, m_t_c2.cuda(non_blocking=True).float(), u_t_c2.cuda(non_blocking=True).float(),
-                            gt_256, args.tau, args.lambda_kd, args.lambda_iou
+                            gt_256, args.tau, args.lambda_kd, args.lambda_iou, pure_sam3_argmax=args.pure_sam3_argmax
                         )
-                        prompt_losses.append(l_c2)
-                        for k in ("seg", "kd", "iou"):
-                            step_stats[k] += st_c2[k]
-                        step_stats["n"] += 1
+                        if l_c2 is not None:
+                            prompt_losses.append(l_c2)
+                            for k in ("seg", "kd", "iou"):
+                                step_stats[k] += st_c2[k]
+                            step_stats["n"] += 1
 
                         if random.random() < 0.5:
                             with torch.no_grad():
@@ -722,12 +749,13 @@ def main() -> None:
                                 )
                             l_c3, st_c3 = compute_single_prompt_loss(
                                 m_s_c3, u_s_c3, m_t_c3.cuda(non_blocking=True).float(), u_t_c3.cuda(non_blocking=True).float(),
-                                gt_256, args.tau, args.lambda_kd, args.lambda_iou
+                                gt_256, args.tau, args.lambda_kd, args.lambda_iou, pure_sam3_argmax=args.pure_sam3_argmax
                             )
-                            prompt_losses.append(l_c3)
-                            for k in ("seg", "kd", "iou"):
-                                step_stats[k] += st_c3[k]
-                            step_stats["n"] += 1
+                            if l_c3 is not None:
+                                prompt_losses.append(l_c3)
+                                for k in ("seg", "kd", "iou"):
+                                    step_stats[k] += st_c3[k]
+                                step_stats["n"] += 1
 
             if not prompt_losses:
                 continue
@@ -772,7 +800,7 @@ def main() -> None:
                 maybe_recal_and_validate(f"MidEpoch {epoch + 1}")
 
             if global_step % args.save_every_steps == 0:
-                if global_step > args.encoder_freeze_steps:
+                if (not args.freeze_backbone_only) and global_step > args.encoder_freeze_steps:
                     recalibrate_encoder_bn_stats(
                         student.image_encoder,
                         train_manifest,
