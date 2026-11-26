@@ -1,0 +1,33 @@
+{
+  "breakdown": {
+    "vis_768_ms": 5.78,
+    "vis_1024_ms": 8.47,
+    "encode_prompt_ms": 2.13,
+    "encoder_6L_ms": 3.06,
+    "decoder_4L_ms": 8.04,
+    "seg_head_200Q_ms": 4.58,
+    "seg_head_4Q_ms": 4.51,
+    "head_6E4D_total_ms": 17.68
+  },
+  "cuda_graphs_modules": {
+    "cg_vis_768": 5.84,
+    "cg_vis_1024": 8.47
+  },
+  "real_workload": {
+    "mIoU_orig_6E4D": 61.87,
+    "mIoU_fast_exact": 61.87,
+    "mIoU_max_diff": 0.0,
+    "neg_fp_orig_pct": 1.5,
+    "neg_fp_fast_pct": 1.5,
+    "mean_active_queries_pos": 3.96,
+    "head_pos_orig_ms": 18.9,
+    "head_pos_fast_ms": 18.65,
+    "head_neg_orig_ms": 18.64,
+    "head_neg_fast_ms": 13.82,
+    "e2e_768_pos_fast_ms": 24.43,
+    "e2e_768_neg_fast_ms": 19.6,
+    "e2e_768_mix50_fast_ms": 22.02,
+    "e2e_768_mix50_fps": 45.4,
+    "e2e_768_10prompts_amortized_ms_per_prompt": 16.81
+  }
+}

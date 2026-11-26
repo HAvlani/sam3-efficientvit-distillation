@@ -1,0 +1,33 @@
+{
+  "checkpoint": "/home/harshila/orcd/pool/tinyml_sam3/checkpoints/unified_dualneck_l1/step2a_interactive_neck/dereg_kd_best_bitexact.pt",
+  "gpu_ms_per_zoom_crop": 8.14,
+  "configs": {
+    "zoom_max32_pad2.5": {
+      "AP": 41.7,
+      "AP50": 69.08,
+      "AP75": 43.2,
+      "APS": 22.35,
+      "APM": 44.14,
+      "APL": 62.12,
+      "zoomed_boxes_pct": 31.6
+    },
+    "zoom_max48_pad2.5": {
+      "AP": 42.89,
+      "AP50": 69.89,
+      "AP75": 44.91,
+      "APS": 25.55,
+      "APM": 44.32,
+      "APL": 62.12,
+      "zoomed_boxes_pct": 47.0
+    },
+    "zoom_max64_pad2.5": {
+      "AP": 43.67,
+      "AP50": 70.49,
+      "AP75": 45.93,
+      "APS": 27.29,
+      "APM": 44.89,
+      "APL": 62.12,
+      "zoomed_boxes_pct": 57.3
+    }
+  }
+}

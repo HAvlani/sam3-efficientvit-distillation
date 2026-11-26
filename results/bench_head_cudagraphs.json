@@ -1,0 +1,34 @@
+{
+  "eager_bf16": {
+    "vis_768_ms": 5.8,
+    "vis_1024_ms": 8.49,
+    "enc_6L_ms": 3.08,
+    "enc_3L_ms": 1.63,
+    "head_6E_6D_ms": 21.45,
+    "head_6E_4D_ms": 17.66,
+    "head_3E_4D_ms": 16.35,
+    "e2e_768_6E4D_ms": 23.46,
+    "e2e_768_3E4D_ms": 22.14,
+    "e2e_1024_3E4D_ms": 24.83
+  },
+  "cuda_graphs": {
+    "cg_768_6E4D": {
+      "error": "CUDA error: operation failed due to a previous error during capture\nCUDA kernel errors might be asynchronously reported at some other API call, so the stacktrace below might be incorrect.\nFor debugging consider passing CUDA_LAUNCH_BLOCKING=1\nCompile with `TORCH_USE_CUDA_DSA` to enable device-side assertions.\n"
+    },
+    "cg_1024_6E4D": {
+      "error": "CUDA error: invalid argument\nCUDA kernel errors might be asynchronously reported at some other API call, so the stacktrace below might be incorrect.\nFor debugging consider passing CUDA_LAUNCH_BLOCKING=1\nCompile with `TORCH_USE_CUDA_DSA` to enable device-side assertions.\n"
+    },
+    "cg_768_3E4D": {
+      "error": "captures_underway.empty() INTERNAL ASSERT FAILED at \"/pytorch/c10/cuda/CUDACachingAllocator.cpp\":3085, please report a bug to PyTorch. "
+    },
+    "cg_1024_3E4D": {
+      "error": "captures_underway.empty() INTERNAL ASSERT FAILED at \"/pytorch/c10/cuda/CUDACachingAllocator.cpp\":3085, please report a bug to PyTorch. "
+    },
+    "cg_vis_768": {
+      "error": "captures_underway.empty() INTERNAL ASSERT FAILED at \"/pytorch/c10/cuda/CUDACachingAllocator.cpp\":3085, please report a bug to PyTorch. "
+    },
+    "cg_vis_1024": {
+      "error": "captures_underway.empty() INTERNAL ASSERT FAILED at \"/pytorch/c10/cuda/CUDACachingAllocator.cpp\":3085, please report a bug to PyTorch. "
+    }
+  }
+}
