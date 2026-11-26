@@ -423,6 +423,8 @@ def main() -> None:
     parser.add_argument("--lambda_kd", type=float, default=0.15)
     parser.add_argument("--lambda_iou", type=float, default=1.0)
     parser.add_argument("--roi_weight", type=float, default=0.65)
+    parser.add_argument("--enable_3click", action="store_true")
+    parser.add_argument("--freeze_backbone_only", action="store_true")
     parser.add_argument("--save_every_steps", type=int, default=500)
     parser.add_argument("--val_every_steps", type=int, default=1000)
     parser.add_argument("--resume", action="store_true")
@@ -460,7 +462,12 @@ def main() -> None:
     sam1_anchor = sam1_anchor.cuda().eval()
     set_requires_grad(sam1_anchor, False)
 
-    enc_params = list(student.image_encoder.parameters())
+    if args.freeze_backbone_only:
+        set_requires_grad(student.image_encoder.backbone, False)
+        student.image_encoder.backbone.eval()
+        enc_params = list(student.image_encoder.neck.parameters()) + list(student.image_encoder.norm.parameters())
+    else:
+        enc_params = list(student.image_encoder.parameters())
     dec_params = list(student.prompt_encoder.parameters()) + list(student.mask_decoder.parameters())
     optimizer = torch.optim.AdamW(
         [
@@ -522,7 +529,7 @@ def main() -> None:
 
     def maybe_recal_and_validate(tag_label: str) -> dict[str, float]:
         nonlocal best_val_score
-        if global_step > args.encoder_freeze_steps:
+        if global_step > args.encoder_freeze_steps and not args.freeze_backbone_only:
             recalibrate_encoder_bn_stats(
                 student.image_encoder,
                 train_manifest,
@@ -578,11 +585,18 @@ def main() -> None:
                 continue
 
             enc_frozen = global_step < args.encoder_freeze_steps
-            set_requires_grad(student.image_encoder, not enc_frozen)
-            if enc_frozen:
-                student.image_encoder.eval()
-            else:
+            if args.freeze_backbone_only:
+                set_requires_grad(student.image_encoder.backbone, False)
+                student.image_encoder.backbone.eval()
+                set_requires_grad(student.image_encoder.neck, not enc_frozen)
+                set_requires_grad(student.image_encoder.norm, not enc_frozen)
                 set_bn_eval(student.image_encoder)
+            else:
+                set_requires_grad(student.image_encoder, not enc_frozen)
+                if enc_frozen:
+                    student.image_encoder.eval()
+                else:
+                    set_bn_eval(student.image_encoder)
 
             # 1. Batch-encode BOTH frozen teachers OUTSIDE student autocast!
             pil_imgs = [Image.fromarray(item["rgb"]) for item in batch]
@@ -665,10 +679,15 @@ def main() -> None:
 
             # 2. Student forward pass (cache_enabled=False)
             optimizer.zero_grad(set_to_none=True)
-            if enc_frozen:
+            enc_frozen = global_step < args.encoder_freeze_steps
+            if enc_frozen and not args.freeze_backbone_only:
                 with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
                     z_s_batch = student.image_encoder(s_imgs)
                 z_s_batch = z_s_batch.detach()
+                feat_reg_loss = torch.zeros((), device="cuda", dtype=torch.float32)
+            elif args.freeze_backbone_only:
+                with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                    z_s_batch = student.image_encoder(s_imgs)
                 feat_reg_loss = torch.zeros((), device="cuda", dtype=torch.float32)
             else:
                 with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
@@ -797,6 +816,53 @@ def main() -> None:
                     for k in ("seg", "kd", "iou"):
                         step_stats[k] += st_c2[k]
                     step_stats["n"] += 1
+
+                    # Prompt D (Optional): Corrective 3-Click Refinement on 2-Click Error Region (Directly fixes 3-click regression!)
+                    if args.enable_3click:
+                        with torch.no_grad():
+                            pred_c2_orig = (
+                                F.interpolate(m_s_c2[:, 0:1].float(), size=(orig_h, orig_w), mode="bilinear", align_corners=False)[0, 0] > 0.0
+                            ).cpu().numpy()
+                            c3_coords, c3_labels = clicker2.make_next_click(pred_c2_orig)
+                            m_t3_c3, u_t3_c3 = teacher_sam3.query_raw_lowres_for_img_idx(
+                                bi, point_coords=c3_coords, point_labels=c3_labels, multimask_output=False
+                            )
+                            m_t1_c3, u_t1_c3 = forward_student_prompts_unpadded(
+                                sam1_anchor,
+                                z_t1_single,
+                                (orig_h, orig_w),
+                                in_hw_1024,
+                                point_coords=torch.from_numpy(c3_coords[None, :, :]).cuda(),
+                                point_labels=torch.from_numpy(c3_labels[None, :]).cuda(),
+                                multimask_output=False,
+                            )
+                            mc3, yc3, uc3, sc3 = select_best_dual_teacher_target(
+                                m_t3_c3.cuda(non_blocking=True).float(),
+                                u_t3_c3.cuda(non_blocking=True).float(),
+                                m_t1_c3.squeeze(0).float(),
+                                u_t1_c3.squeeze(0).float(),
+                                gt_256,
+                            )
+                            src_counts[sc3] += 1
+
+                        with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                            m_s_c3, u_s_c3 = forward_student_prompts_unpadded(
+                                student,
+                                z_s_single,
+                                (orig_h, orig_w),
+                                in_hw_1024,
+                                point_coords=torch.from_numpy(c3_coords[None, :, :]).cuda(),
+                                point_labels=torch.from_numpy(c3_labels[None, :]).cuda(),
+                                multimask_output=False,
+                            )
+                        l_c3, st_c3 = compute_dereg_prompt_loss(
+                            m_s_c3, u_s_c3, mc3, yc3, uc3,
+                            bbox, (orig_h, orig_w), args.tau, args.lambda_kd, args.lambda_iou, args.roi_weight
+                        )
+                        prompt_losses.append(1.25 * l_c3)
+                        for k in ("seg", "kd", "iou"):
+                            step_stats[k] += st_c3[k]
+                        step_stats["n"] += 1
 
             if not prompt_losses:
                 continue

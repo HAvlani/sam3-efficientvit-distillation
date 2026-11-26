@@ -1,0 +1,14 @@
+{
+  "coco_pos_mIoU": 45.92,
+  "coco_pos_BIoU": 40.22,
+  "coco_mIoU_S": 24.09,
+  "coco_mIoU_M": 50.2,
+  "coco_mIoU_L": 50.64,
+  "coco_recall": 60.7,
+  "coco_neg_fp": 0.0,
+  "coco_presence_F1": 75.55,
+  "unseen_teacher_pos": 27,
+  "unseen_recall": 55.56,
+  "unseen_teacher_mIoU": 48.74,
+  "unseen_neg_fp": 1.02
+}

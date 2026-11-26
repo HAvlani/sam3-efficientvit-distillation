@@ -1,0 +1,34 @@
+{
+  "experiment": "Target #1A: Zero-Retraining Selective Crop-and-Zoom on Ours (L0)",
+  "dataset": "COCO Val 2017 (5,000 images, ViTDet boxes)",
+  "source_job": "30538246 (d1a_3b on L40S)",
+  "baseline_ours_l0_512": {
+    "AP": 38.4,
+    "AP50": 66.2,
+    "AP75": 39.2,
+    "APS": 16.7,
+    "APM": 43.6,
+    "APL": 60.6,
+    "zoomed_boxes_pct": 0.0
+  },
+  "zoom_max48_pad2.5": {
+    "AP": 41.72,
+    "AP50": 68.57,
+    "AP75": 43.34,
+    "APS": 24.2,
+    "APM": 43.74,
+    "APL": 60.64,
+    "zoomed_boxes_pct": 47.0,
+    "avg_ms_per_img_wall": 111.22
+  },
+  "zoom_max64_pad2.5": {
+    "AP": 42.28,
+    "AP50": 69.03,
+    "AP75": 44.04,
+    "APS": 25.79,
+    "APM": 44.05,
+    "APL": 60.64,
+    "zoomed_boxes_pct": 57.3,
+    "avg_ms_per_img_wall": 115.66
+  }
+}

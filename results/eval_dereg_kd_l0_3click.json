@@ -1,0 +1,63 @@
+{
+  "tag": "dereg_kd_l0_3click",
+  "model_type": "efficientvit-sam-l0",
+  "checkpoint": "/home/harshila/orcd/pool/tinyml_sam3/checkpoints/dereg_kd_l0_3click/dereg_kd_best.pt",
+  "coco_vitdet_box": {
+    "AP": 38.89,
+    "AP50": 65.54,
+    "AP75": 39.44,
+    "APS": 17.22,
+    "APM": 44.13,
+    "APL": 61.3
+  },
+  "coco_interactive": {
+    "num_instances": 7117,
+    "gt_box_mIoU": 71.32,
+    "gt_box_BIoU": 64.74,
+    "1click_mIoU": 58.82,
+    "1click_BIoU": 52.34,
+    "1click_mIoU_S": 43.57,
+    "1click_mIoU_M": 65.5,
+    "1click_mIoU_L": 74.82,
+    "3click_mIoU": 69.88,
+    "3click_BIoU": 63.01
+  },
+  "hqseg": {
+    "COIFT": {
+      "count": 280,
+      "box_mIoU": 88.53,
+      "box_BIoU": 79.83,
+      "1click_mIoU": 86.67,
+      "1click_BIoU": 77.73,
+      "3click_mIoU": 87.68,
+      "3click_BIoU": 78.51
+    },
+    "ThinObject5K-TE": {
+      "count": 500,
+      "box_mIoU": 85.85,
+      "box_BIoU": 72.23,
+      "1click_mIoU": 80.94,
+      "1click_BIoU": 66.68,
+      "3click_mIoU": 85.21,
+      "3click_BIoU": 70.67
+    },
+    "DIS-VD": {
+      "count": 470,
+      "box_mIoU": 65.05,
+      "box_BIoU": 55.45,
+      "1click_mIoU": 47.28,
+      "1click_BIoU": 37.39,
+      "3click_mIoU": 63.74,
+      "3click_BIoU": 53.05
+    },
+    "HQSeg_MacroAvg": {
+      "box_mIoU": 79.81,
+      "box_BIoU": 69.17,
+      "1click_mIoU": 71.63,
+      "1click_BIoU": 60.6,
+      "3click_mIoU": 78.88,
+      "3click_BIoU": 67.41
+    }
+  },
+  "elapsed_sec": 947.6
+}

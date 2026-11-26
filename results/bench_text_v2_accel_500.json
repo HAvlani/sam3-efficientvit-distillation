@@ -1,0 +1,133 @@
+{
+  "cal_500": {
+    "v2_768": {
+      "t0.50": {
+        "pos_mIoU": 55.24,
+        "pos_BIoU": 47.15,
+        "pos_mIoU_S": 23.31,
+        "pos_mIoU_M": 54.0,
+        "pos_mIoU_L": 68.76,
+        "pos_recall": 75.83,
+        "neg_fp_rate": 1.5,
+        "presence_F1": 85.75,
+        "unseen_mIoU": 47.95,
+        "unseen_rec": 57.38,
+        "unseen_fp": 1.3
+      },
+      "t0.35": {
+        "pos_mIoU": 57.53,
+        "pos_BIoU": 49.17,
+        "pos_mIoU_S": 26.83,
+        "pos_mIoU_M": 56.34,
+        "pos_mIoU_L": 70.51,
+        "pos_recall": 81.11,
+        "neg_fp_rate": 2.6,
+        "presence_F1": 88.69,
+        "unseen_mIoU": 61.39,
+        "unseen_rec": 80.33,
+        "unseen_fp": 2.41
+      },
+      "t0.28": {
+        "pos_mIoU": 57.43,
+        "pos_BIoU": 48.98,
+        "pos_mIoU_S": 27.2,
+        "pos_mIoU_M": 55.96,
+        "pos_mIoU_L": 70.44,
+        "pos_recall": 83.4,
+        "neg_fp_rate": 2.9,
+        "presence_F1": 89.96,
+        "unseen_mIoU": 63.03,
+        "unseen_rec": 85.25,
+        "unseen_fp": 3.9
+      }
+    },
+    "v2_1024": {
+      "t0.50": {
+        "pos_mIoU": 56.19,
+        "pos_BIoU": 48.09,
+        "pos_mIoU_S": 26.45,
+        "pos_mIoU_M": 54.09,
+        "pos_mIoU_L": 69.43,
+        "pos_recall": 77.78,
+        "neg_fp_rate": 1.8,
+        "presence_F1": 86.89,
+        "unseen_mIoU": 51.39,
+        "unseen_rec": 67.21,
+        "unseen_fp": 1.67
+      },
+      "t0.35": {
+        "pos_mIoU": 59.26,
+        "pos_BIoU": 50.8,
+        "pos_mIoU_S": 31.62,
+        "pos_mIoU_M": 57.63,
+        "pos_mIoU_L": 71.35,
+        "pos_recall": 83.68,
+        "neg_fp_rate": 2.7,
+        "presence_F1": 90.19,
+        "unseen_mIoU": 62.22,
+        "unseen_rec": 78.69,
+        "unseen_fp": 2.97
+      },
+      "t0.28": {
+        "pos_mIoU": 59.62,
+        "pos_BIoU": 51.02,
+        "pos_mIoU_S": 31.72,
+        "pos_mIoU_M": 57.92,
+        "pos_mIoU_L": 71.86,
+        "pos_recall": 86.11,
+        "neg_fp_rate": 3.0,
+        "presence_F1": 91.51,
+        "unseen_mIoU": 63.54,
+        "unseen_rec": 83.61,
+        "unseen_fp": 4.82
+      }
+    }
+  },
+  "head_accel": {
+    "full_6E_6D_200Q": {
+      "head_ms": 23.58,
+      "e2e_768_ms": 29.37,
+      "e2e_1024_ms": 32.09,
+      "coco100_mIoU_t35": 61.44
+    },
+    "dec_6E_5D_200Q": {
+      "head_ms": 21.42,
+      "e2e_768_ms": 27.22,
+      "e2e_1024_ms": 29.94,
+      "coco100_mIoU_t35": 61.68
+    },
+    "dec_6E_4D_200Q": {
+      "head_ms": 19.23,
+      "e2e_768_ms": 25.02,
+      "e2e_1024_ms": 27.75,
+      "coco100_mIoU_t35": 62.24
+    },
+    "dec_6E_3D_200Q": {
+      "head_ms": 17.23,
+      "e2e_768_ms": 23.02,
+      "e2e_1024_ms": 25.74,
+      "coco100_mIoU_t35": 59.81
+    },
+    "dec_6E_4D_100Q": {
+      "head_ms": 19.0,
+      "e2e_768_ms": 24.79,
+      "e2e_1024_ms": 27.51,
+      "coco100_mIoU_t35": 61.86
+    },
+    "dec_6E_3D_100Q": {
+      "head_ms": 16.84,
+      "e2e_768_ms": 22.63,
+      "e2e_1024_ms": 25.35,
+      "coco100_mIoU_t35": 58.88
+    },
+    "enc_4E_4D_200Q": {
+      "head_ms": 18.25,
+      "e2e_768_ms": 24.05,
+      "e2e_1024_ms": 26.77,
+      "coco100_mIoU_t35": 44.27
+    }
+  },
+  "torch_compile": {
+    "error": "backend='inductor' raised:\nSystemError: PY_SSIZE_T_CLEAN macro must be defined for '#' formats\n\nSet TORCH_LOGS=\"+dynamo\" and TORCHDYNAMO_VERBOSE=1 for more information\n\n\nYou can suppress this exception and fall back to eager by setting:\n    import torch._dynamo\n    torch._dynamo.config.suppress_errors = True\n"
+  }
+}
