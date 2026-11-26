@@ -275,12 +275,12 @@
   \end{postercard}
 
   % --- CARD 5: KEY TAKEAWAYS (13.64 cm) ---
-  \begin{takeawaycard}[height=13.64cm, valign=center, top=0.30cm, bottom=0.30cm, before skip=0pt, after skip=0pt]{Key Takeaways}
-    {\fontsize{29}{35}\selectfont\color{AcadInk}
-    \begin{posterlist}[itemsep=0.20cm]
-      \item \textbf{Interactive:} SAM~3 lifts \texttt{L0} by \textbf{+14.2} HQSeg 1-click (\textbf{71.6\%}) at \textbf{762 img/s}; crop-zoom recovers \textbf{42.7--43.7} AP (\textbf{27.3} $\text{AP}_S$).
-      \item \textbf{Open-Vocab Text:} \texttt{L1} + 100\% frozen head + 4L early-exit hits \textbf{60.1\%} COCO and \textbf{67.4\%} unseen at \textbf{37.5--51.0 FPS}.
-      \item \textbf{Unified 54.9M Dual-Neck:} One bit-exact $38\text{M}$ trunk beats dedicated models on \emph{both} tasks (\textbf{72.3\%} HQ-1pt, \textbf{59.3\%} COCO).
+  \begin{takeawaycard}[height=13.64cm, valign=center, top=0.28cm, bottom=0.28cm, before skip=0pt, after skip=0pt]{Key Takeaways}
+    {\fontsize{28.5}{34}\selectfont\color{AcadInk}
+    \begin{posterlist}[itemsep=0.18cm]
+      \item \textbf{Interactive:} SAM~3 lifts \texttt{L0} \textbf{+14.2} HQSeg 1-click (\textbf{71.6\%}) at \textbf{762 img/s}; crop-zoom recovers \textbf{42.7--43.7} AP (\textbf{27.3} $\text{AP}_S$).
+      \item \textbf{Open-Vocab Text:} \texttt{L1} + frozen head + batched 4L presence gating hits \textbf{60.1\%} COCO, \textbf{67.4\%} unseen, and \textbf{151.6 concepts/s}.
+      \item \textbf{End-to-End Unified ($7.7\times$ Smaller):} Bit-exact \texttt{L1} dual-neck + distilled text yields \textbf{112--140M} total (\textbf{59.4\%} COCO, \textbf{61.7\%} unseen).
     \end{posterlist}}
   \end{takeawaycard}
 \end{minipage}%
@@ -313,7 +313,7 @@
 
     \vspace{0.34cm}
     {\centering\includegraphics[width=0.88\linewidth]{\figpath/fig_poster_ablation.pdf}\par}
-    \postercap{Unified 54.9M Dual-Neck (\texttt{L1} trunk + 100\% frozen SAM~3 text head) also hits \textbf{59.3\%} COCO text mIoU (\textbf{67.4\%} unseen, \textbf{1.5\%} neg FP) at \textbf{37.5--51.0 FPS}.}
+    \postercap{Unified \texttt{L1} dual-neck + distilled text tower ($112\text{--}140\text{M}$ total, $6.1\text{--}7.7\times$ smaller) reaches \textbf{59.4\%} COCO (\textbf{61.7\%} unseen) and \textbf{151.6 concepts/s} batched.}
   \end{postercard}
 
   % --- CARD 7: FAILURE MODES & TRADE-OFFS (24.52 cm) ---
