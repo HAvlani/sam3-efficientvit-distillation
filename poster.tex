@@ -163,20 +163,20 @@
   \begin{postercard}[height=18.80cm, before skip=0pt, after skip=0.58cm]{1. Motivation}
     \posterbody
     \begin{posterlist}[itemsep=0.22cm]
-      \item EfficientViT-SAM (\texttt{L1}) runs \textbf{13.1$\times$ faster} than SAM~3 (\textbf{627} vs.\ \textbf{48 img/s}), but inherits SAM~1's part errors, blurred edges, and no text prompts.
-      \item We distill SAM~3 purely into \textbf{one 144M model} (\textbf{6.0$\times$ smaller}) serving clicks, boxes, and open-vocab text.
+      \item EfficientViT-SAM (\texttt{L1}) runs \textbf{9.7$\times$ faster} GPU E2E than SAM~3 (\textbf{6.1} vs.\ \textbf{59.1 ms} L40S), but inherits SAM~1's part errors, blurred edges, and no text prompts.
+      \item We distill SAM~3 cleanly into \textbf{one 108.2M model} (\textbf{8.0$\times$ smaller}) serving clicks, boxes, and open-vocab text in \textbf{one $768^2$ pass}.
     \end{posterlist}
 
     \vspace{0.34cm}
     \panelheadfour{SAM~1 Teacher}{SAM~1 Student}{SAM~3 Teacher}{Ours (SAM~3 KD)}
     {\centering\includegraphics[width=\linewidth, trim=4pt 50pt 5pt 48pt, clip]{\figpath/fig_s_mot_partwhole.pdf}\par}
-    \postercap{SAM~1 (\textbf{17.4\%} / \textbf{17.0\%}) isolates only the pants leg; SAM~3 KD recovers the catcher (\textbf{95.3\%}) at \textbf{13.1$\times$} speed.}
+    \postercap{SAM~1 (\textbf{17.4\%} / \textbf{17.0\%}) isolates only the pants leg; SAM~3 KD recovers the catcher (\textbf{95.3\%}) at \textbf{9.7$\times$} GPU speed.}
   \end{postercard}
 
-  % --- CARD 2: UNIFIED DISTILLATION PIPELINE (33.82 cm) ---
-  \begin{postercard}[height=33.82cm, before skip=0pt, after skip=0pt]{2. Single 144.4M Unified Model}
+  % --- CARD 2: SINGLE 108.2M UNIFIED MODEL (33.82 cm) ---
+  \begin{postercard}[height=33.82cm, before skip=0pt, after skip=0pt]{2. Single 108.2M Unified Model}
     \posterbody
-    Shared \textbf{38M \texttt{L1}} trunk + dual necks (\textbf{17M}) + frozen \texttt{6E/4D} head (\textbf{22M}) + \texttt{OpenCLIP} text (\textbf{64M}), trained on \textbf{50K images + 120K phrases}:
+    One \textbf{38M \texttt{L1}} trunk + shared \textbf{15.2M \texttt{GN}} neck + frozen \texttt{6E/4D} head (\textbf{21.8M}) + \texttt{OpenCLIP SVD192-6L} (\textbf{29M}) on \textbf{50K imgs + 120K phrases}:
 
     \vspace{0.34cm}
     {\centering
@@ -192,11 +192,11 @@
           arr/.style={-{Stealth[length=5.5pt]}, line width=0.8pt, draw=black!75},
           darr/.style={-{Stealth[length=5.5pt]}, line width=0.8pt, densely dashed, draw=AcadCrimson!80!black}
       ]
-        \node[font=\fontsize{11.5}{13.5}\selectfont\bfseries\color{AcadNavy}] (title1) at (4.15, 1.48) {Stage 1: Joint Offline Feature Alignment (12 Ep, Cached FP16)};
-        \node[input, minimum height=1.55cm, minimum width=1.65cm] (img1) at (0.0, 0.0) {Image $I$\\{\fontsize{9.5}{11}\selectfont $512^2$ / $768^2$}};
-        \node[teacher, minimum width=3.45cm] (t1) at (3.28, 0.53) {SAM~3 Vision (462M)\\{\fontsize{9.5}{11}\selectfont Cached $64^2$ \& $72^2$}};
-        \node[student, minimum width=3.45cm] (s1) at (3.28, -0.53) {Shared \texttt{L1} + Dual Necks\\{\fontsize{9.5}{11}\selectfont $38\text{M}$ Trunk + $17\text{M}$ Necks}};
-        \node[loss, minimum width=2.05cm] (l1) at (7.40, 0.0) {$\mathcal{L}_{\mathrm{feat}}$\\{\fontsize{9.5}{11}\selectfont LN-MSE + Cos}};
+        \node[font=\fontsize{11.5}{13.5}\selectfont\bfseries\color{AcadNavy}] (title1) at (4.15, 1.48) {Stage 1: Single-Pass Shared-Neck Alignment (6 Ep, 768$^2$)};
+        \node[input, minimum height=1.55cm, minimum width=1.65cm] (img1) at (0.0, 0.0) {Squash $I$\\{\fontsize{9.5}{11}\selectfont $768^2$ Only}};
+        \node[teacher, minimum width=3.45cm] (t1) at (3.28, 0.53) {SAM~3 Vision (462M)\\{\fontsize{9.5}{11}\selectfont Exact $64^2$ \& $72^2$}};
+        \node[student, minimum width=3.45cm] (s1) at (3.28, -0.53) {Shared \texttt{L1} + \texttt{GN} Neck\\{\fontsize{9.5}{11}\selectfont $38\text{M}$ Trunk + $15.2\text{M}$ Neck}};
+        \node[loss, minimum width=2.05cm] (l1) at (7.40, 0.0) {$\mathcal{L}_{\mathrm{feat}}$\\{\fontsize{9.5}{11}\selectfont LN + $\nabla L_1$}};
         \draw[arr] (img1.east) |- (t1.west);
         \draw[arr] (img1.east) |- (s1.west);
         \draw[darr] (t1.east) -| node[above, pos=0.28, font=\fontsize{9.5}{11}\selectfont, black]{$\tilde{Z}_T, F_{T,2}$} (l1.north);
@@ -205,11 +205,11 @@
           \node[panel, fit=(title1)(img1)(t1)(s1)(l1)] (pa) {};
         \end{scope}
 
-        \node[font=\fontsize{11.5}{13.5}\selectfont\bfseries\color{AcadNavy}] (title2) at (4.15, -2.28) {Stage 2: Frozen-Trunk Neck KD \& OpenCLIP Text KD};
-        \node[input, minimum height=1.55cm, minimum width=1.65cm] (img2) at (0.0, -3.76) {Frozen\\Trunk\\{\fontsize{9.5}{11}\selectfont $38\text{M}$ (0 edits)}};
-        \node[teacher, minimum width=3.45cm] (t2) at (3.28, -3.23) {SAM~3 Argmax \& Frozen Head\\{\fontsize{9.5}{11}\selectfont Pure KD + 120K-Phrase Text KD}};
-        \node[student, minimum width=3.45cm] (s2) at (3.28, -4.29) {\texttt{SamNeck}+Dec / \texttt{FastFPN}\\{\fontsize{9.5}{11}\selectfont + \texttt{OpenCLIP B/32} ($63.7\text{M}$)}};
-        \node[loss, minimum width=2.05cm] (l2) at (7.40, -3.76) {$\mathcal{L}_{\mathrm{out}}, \mathcal{L}_{\mathrm{text}}$\\{\fontsize{9.5}{11}\selectfont Soft+IoU+Tok}};
+        \node[font=\fontsize{11.5}{13.5}\selectfont\bfseries\color{AcadNavy}] (title2) at (4.45, -2.28) {Stage 2: Parallel Frozen-Core KD \& SVD192-6L Text};
+        \node[input, minimum height=1.55cm, minimum width=1.45cm] (img2) at (0.0, -3.76) {Frozen\\Core\\{\fontsize{9.5}{11}\selectfont $38.4\text{M}$}};
+        \node[teacher, minimum width=3.55cm] (t2) at (3.65, -3.23) {SAM~3 Argmax \& Frozen Head\\{\fontsize{9.5}{11}\selectfont Pure KD + 120K-Phrase Text KD}};
+        \node[student, minimum width=3.55cm] (s2) at (3.65, -4.29) {\texttt{Int.}+\texttt{s1/s2}+Dec / \texttt{Grd.FPN}\\{\fontsize{9.5}{11}\selectfont + \texttt{SVD192-6L} ($29.0\text{M}$)}};
+        \node[loss, minimum width=2.05cm] (l2) at (7.80, -3.76) {$\mathcal{L}_{\mathrm{out}}, \mathcal{L}_{\mathrm{text}}$\\{\fontsize{9.5}{11}\selectfont Soft+Anchor+Tok}};
         \draw[arr] (img2.east) |- (t2.west);
         \draw[arr] (img2.east) |- (s2.west);
         \draw[darr] (t2.east) -| node[above, pos=0.28, font=\fontsize{9.5}{11}\selectfont, black]{$\hat{Y}_T, M_T, u_T$} (l2.north);
@@ -224,20 +224,20 @@
 
     \vspace{0.30cm}
     \posterbody
-    \textbf{Stage 1} aligns the shared trunk and both necks jointly to cached SAM~3 maps via layer-normalized MSE:
+    \textbf{Stage 1} aligns the shared trunk and shared $15.2\text{M}$ neck jointly in one $768^2$ pass via LN-MSE + spatial gradient $L_1$:
     \vspace{-0.18cm}
     {\postereq
     \begin{equation*}
-      \mathcal{L}_{\mathrm{feat}} = \frac{1}{|\Omega|}\left\|\mathrm{LN}(Z_S) - \mathrm{LN}(\tilde{Z}_T)\right\|_2^2
+      \mathcal{L}_{\mathrm{feat}} = \tfrac{1}{|\Omega|}\|\mathrm{LN}(Z_S) - \mathrm{LN}(\tilde{Z}_T)\|_2^2 + 0.25\mathcal{L}_{\nabla, L_1}
     \end{equation*}}
 
     \vspace{0.18cm}
     \posterbody
-    \textbf{Stage 2} locks the $38\text{M}$ trunk bit-for-bit, distills pure SAM~3 argmax logits ($\tau=2$) into \texttt{SamNeck}+decoder, and calibrates \texttt{FastFPN} through SAM~3's 100\% frozen head:
+    \textbf{Stage 2} locks the $38.4\text{M}$ trunk+\texttt{lat\_s2/3/4} bit-for-bit, adapting \texttt{Int.}+skips+decoder and \texttt{Grd.FPN} in parallel:
     \vspace{-0.18cm}
-    {\postereq
+    {\fontsize{25}{30}\selectfont\color{AcadInk}
     \begin{equation*}
-      \mathcal{L}_{\mathrm{out}} = \mathcal{L}_{\mathrm{seg}}(M_S,\hat{Y}_T) + \lambda_{\mathrm{kd}}\tau^2\mathrm{BCE}\!\left(\sigma\tfrac{M_S}{\tau},\sigma\tfrac{M_T}{\tau}\right) + \lambda_{\mathrm{iou}}\|\hat{u}_S - u_T\|_2^2
+      \mathcal{L}_{\mathrm{out}} = \mathcal{L}_{\mathrm{seg}}(M_S,\hat{Y}_T) + \lambda_{\mathrm{kd}}\tau^2\mathrm{BCE}(\sigma\tfrac{M_S}{\tau},\sigma\tfrac{M_T}{\tau}) + \lambda_{\mathrm{iou}}\|\hat{u}_S - u_T\|_2^2 + 1.5\mathcal{L}_{\mathrm{feat}}
     \end{equation*}}
   \end{postercard}
 \end{minipage}%
@@ -248,14 +248,14 @@
   \begin{postercard}[height=14.10cm, before skip=0pt, after skip=0.58cm]{3. Feature Alignment \& Realignment}
     \panelheadfive{SAM~1 PCA}{SAM~3 PCA}{Ours PCA}{Stage 1 Only}{Stage 2 Full}
     {\centering\includegraphics[width=\linewidth, trim=0pt 10pt 5pt 40pt, clip]{\figpath/fig_poster_bus_row.pdf}\par}
-    \postercap{SAM~1 encoder features are nearly orthogonal to SAM~3 ($\text{LN-MSE}=1.92$); Stage~1 aligns them ($\text{LN-MSE}=0.25$). Rotating the trunk breaks the frozen SAM~1 decoder (\textbf{9.0\%}), so Stage~2 realigns the neck and decoder (\textbf{94.9\%}).}
+    \postercap{SAM~1 features start nearly orthogonal to SAM~3 ($\text{LN-MSE}=1.92$); Stage~1 aligns them ($\text{LN-MSE}=0.23$). Unadapted decoding lags (\textbf{9.0\%} raw), so Stage~2 realigns skips+decoder (\textbf{94.9\%}).}
   \end{postercard}
 
   % --- CARD 4: FINE-GRAINED BOUNDARIES & HQSEG (24.30 cm) ---
   \begin{postercard}[height=24.30cm, before skip=0pt, after skip=0.58cm]{4. Fine-Grained Boundaries ($3\times$ Zoom)}
     \panelheadfive{Input + Crop}{SAM~1}{SAM~3 KD}{$3\times$ SAM~1}{$3\times$ SAM~3 KD}
     {\centering\includegraphics[width=\linewidth, trim=4pt 4pt 15pt 26pt, clip]{\figpath/fig_s_thin_2row.pdf}\par}
-    \postercap{Soft $\tau=2$ SAM~3 distillation recovers thin legs and sharp tips while tracking SAM~3's zero-shot 1-click behavior.}
+    \postercap{Soft $\tau=2$ distillation recovers crisp edges while beating SAM~3's sub-part wireframe fragmentation across HQSeg-44K.}
 
     \vspace{0.42cm}
     {\centering
@@ -265,12 +265,12 @@
       \renewcommand{\arraystretch}{1.30}
       \begin{tabular}{@{}l c c c c@{}}
         \toprule
-        \textbf{HQSeg-44K (Pure KD)} & \textbf{COIFT 1-pt} & \textbf{ThinObj 1-pt} & \textbf{Macro 1-pt} & \textbf{Macro 3-pt} \\
+        \textbf{HQSeg-44K (Pure KD)} & \textbf{COIFT 1-pt} & \textbf{ThinObj 1-pt} & \textbf{Macro 1-pt} & \textbf{Macro Box / 3-pt} \\
         \midrule
-        SAM~3 (48 img/s, 860M) & 93.9\% & 53.1\% & 56.4\% & 76.0\% \\
-        SAM~1 \texttt{L1} (627 img/s) & 82.2\% & 60.5\% & 58.1\% & 81.3\% \\
+        SAM~3 (17 B=8 img/s, 860M) & \textbf{93.9\%} & 53.1\% & 56.4\% & 79.5\% / 76.0\% \\
+        SAM~1 \texttt{L1} (418 B=16 img/s) & 82.2\% & 60.5\% & 58.1\% & 78.9\% / \textbf{81.3\%} \\
         \rowcolor{AcadRowHi}
-        \textbf{Ours (144M, 627 img/s)} & \textbf{85.9\%} {\color{AcadBlue}(+3.7)} & 58.1\% & 57.5\% & 73.8\% \\
+        \textbf{Ours (108.2M, L40S 6.1 ms)} & 88.4\% {\color{AcadBlue}(+6.3)} & \textbf{62.4\%} & \textbf{61.8\%} & \textbf{79.8\%} / 78.9\% \\
         \bottomrule
       \end{tabular}%
       }\par}
@@ -280,9 +280,9 @@
   \begin{takeawaycard}[height=13.64cm, valign=center, top=0.28cm, bottom=0.28cm, before skip=0pt, after skip=0pt]{Key Takeaways}
     {\fontsize{28.5}{34}\selectfont\color{AcadInk}
     \begin{posterlist}[itemsep=0.18cm]
-      \item \textbf{One Single Model (144.4M, 6.0$\times$ Smaller):} Bit-exact shared \texttt{38M} trunk serves clicks, boxes, and open-vocab text with zero cross-task loss.
-      \item \textbf{Interactive Speed (13.1$\times$):} Retains \textbf{89--95\%} of SAM~3 (\textbf{59.4\%} COCO 1-pt, \textbf{70.9\%} 3-pt, \textbf{71.9\%} GT-box) at \textbf{627 img/s} on H100.
-      \item \textbf{Open-Vocab Text (11.1$\times$ Batched):} Hits \textbf{56.2\%} COCO (\texttt{6D} $\tau=0.50$) and \textbf{58.8\%} COCO / \textbf{61.5\%} unseen (\texttt{6E/4D}) at \textbf{151.6 concepts/s}.
+      \item \textbf{One Single Model (108.2M, 8.0$\times$ Smaller):} Single $768^2$ pass through a locked $38\text{M}$ trunk serves clicks, boxes, and text with zero cross-task loss.
+      \item \textbf{Interactive Quality \& Speed (9.7$\times$):} Hits \textbf{60.1\%} COCO 1-pt, \textbf{70.2\%} 3-pt, and beats SAM~3 across HQSeg (\textbf{79.8\%} box, \textbf{61.8\%} 1-pt) at \textbf{6.1 ms} L40S.
+      \item \textbf{Open-Vocab Text (11.9$\times$ Batched):} Hits \textbf{56.2\%} COCO / \textbf{52.0\%} unseen (\texttt{6D} $\tau=0.50$) and \textbf{58.2\%} / \textbf{53.9\%} (\texttt{6E/4D}) at \textbf{156.6 concepts/s}.
     \end{posterlist}}
   \end{takeawaycard}
 \end{minipage}%
@@ -298,19 +298,19 @@
       \renewcommand{\arraystretch}{1.28}
       \begin{tabular}{@{}l c c c c c c@{}}
         \toprule
-        \textbf{Model} & \textbf{img/s} & \textbf{AP} & \textbf{C-1pt} & \textbf{C-L} & \textbf{C-3pt} & \textbf{HQ-Box / 1pt} \\
+        \textbf{Model} & \textbf{L40S ms} & \textbf{AP} & \textbf{C-1pt} & \textbf{C-L} & \textbf{C-3pt} & \textbf{HQ-Box / 1pt} \\
         \midrule
-        SAM~3 (860M, $1008^2$) & 47.9 & \textbf{46.9} & \textbf{67.1} & 67.6 & \textbf{75.0} & \textbf{79.5} / 56.4 \\
-        SAM~1 \texttt{L1} (47.7M) & 626.6 & 46.2 & 57.0 & 64.2 & 74.3 & 78.9 / \textbf{58.1} \\
+        SAM~3 (860M, $1008^2$) & 59.1 & \textbf{46.9} & \textbf{67.1} & 67.6 & \textbf{75.0} & 79.5 / 56.4 \\
+        SAM~1 \texttt{L1} (47.7M) & 9.6$^\star$ & 46.2 & 57.0 & 64.2 & 74.3 & 78.9 / 58.1 \\
         \rowcolor{AcadRowHi}
-        \textbf{Ours (144.4M E2E)} & \textbf{626.6} & 39.3 & \textbf{59.4} & \textbf{68.7} & 70.9 & 71.3 / 57.5 \\
+        \textbf{Ours (108.2M E2E)} & \textbf{6.1} & 38.8 & \textbf{60.1} & \textbf{70.7} & 70.2 & \textbf{79.8 / 61.8} \\
         \bottomrule
       \end{tabular}%
       }\par}
 
     \vspace{0.34cm}
     {\centering\includegraphics[width=0.90\linewidth]{\figpath/fig_poster_ablation.pdf}\par}
-    \postercap{Using the exact same \texttt{38M} trunk, open-vocab text grounding reaches \textbf{56.2\%} COCO (\textbf{53.7\%} unseen) with unmodified \texttt{6E/6D} at $\tau=0.50$, and \textbf{58.8\%} COCO (\textbf{61.5\%} unseen) at \textbf{151.6 concepts/s} batched.}
+    \postercap{On the exact same $768^2$ pass, open-vocab grounding hits \textbf{56.2\%} COCO (\textbf{52.0\%} unseen) with unmodified \texttt{6E/6D} at $\tau=0.50$, and \textbf{58.2\%} COCO (\textbf{53.9\%} unseen) at \textbf{156.6 concepts/s} batched.}
   \end{postercard}
 
   % --- CARD 7: OPEN-VOCAB GROUNDING & LIMITATIONS (24.52 cm) ---
@@ -321,7 +321,7 @@
 
     \vspace{0.18cm}
     {\fontsize{28}{34.5}\selectfont\color{AcadInk}
-    \textbf{Pure-KD Limits:} At $512^2$ stride-$8$ ($64^2$ tokens), tiny COCO boxes lag SAM~3's $1008^2$ grid ($\text{AP}_S$: $20.2$ vs.\ $29.4$); single clicks mirror SAM~3's part conservatism until multi-click/box prompts resolve extent.}
+    \textbf{Pure-KD Limits:} Projecting $768^2$ frames to $64^2$ interactive tokens compresses $<16^2$-px COCO boxes ($\text{AP}_S$: $18.6$ vs.\ $29.4$); single clicks on articulated DIS-VD wireframes start at $34.6\%$ before multi-click/box prompts reach $61.8\%$--$65.2\%$.}
   \end{postercard}
 \end{minipage}
 

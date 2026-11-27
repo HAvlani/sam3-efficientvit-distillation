@@ -1,0 +1,53 @@
+{
+  "train_meta": {
+    "OpenCLIP_SVD192_6L": {
+      "name": "OpenCLIP_SVD192_6L",
+      "total_params_M": 29.04,
+      "val_tok_mse": 0.2137,
+      "val_tok_cos": 0.9106,
+      "unseen_tok_mse": 0.1937,
+      "unseen_tok_cos": 0.9365,
+      "train_sec": 784.6,
+      "ckpt": "/home/harshila/orcd/pool/tinyml_sam3/checkpoints/unified_v2/text/OpenCLIP_SVD192_6L_best.pt"
+    },
+    "OpenCLIP_SVD192_4L": {
+      "name": "OpenCLIP_SVD192_4L",
+      "total_params_M": 22.74,
+      "val_tok_mse": 0.2197,
+      "val_tok_cos": 0.9084,
+      "unseen_tok_mse": 0.1984,
+      "unseen_tok_cos": 0.9355,
+      "train_sec": 722.2,
+      "ckpt": "/home/harshila/orcd/pool/tinyml_sam3/checkpoints/unified_v2/text/OpenCLIP_SVD192_4L_best.pt"
+    }
+  },
+  "latency_ms": {
+    "Teacher_354M": {
+      "params_M": 353.72,
+      "N": {
+        "1": 4.047,
+        "8": 5.832,
+        "16": 6.512,
+        "32": 8.673
+      }
+    },
+    "OpenCLIP_SVD192_6L": {
+      "params_M": 29.04,
+      "N": {
+        "1": 1.285,
+        "8": 1.275,
+        "16": 1.245,
+        "32": 1.257
+      }
+    },
+    "OpenCLIP_SVD192_4L": {
+      "params_M": 22.74,
+      "N": {
+        "1": 0.9,
+        "8": 0.895,
+        "16": 0.875,
+        "32": 0.881
+      }
+    }
+  }
+}

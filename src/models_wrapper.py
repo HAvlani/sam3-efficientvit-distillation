@@ -285,6 +285,19 @@ class SAM3TeacherWrapper:
         self.inst._transforms.max_hole_area = 0.0
         self.inst._transforms.max_sprinkle_area = 0.0
 
+        # Guard against leaked global torch.autocast from SAM 3 repo builders
+        while True:
+            n1 = torch.autocast_increment_nesting()
+            torch.autocast_decrement_nesting()
+            if n1 - 1 <= 0:
+                break
+            torch.autocast_decrement_nesting()
+        if torch.cuda.is_available():
+            torch.set_autocast_enabled("cuda", False)
+        torch.set_autocast_enabled("cpu", False)
+        torch.set_autocast_cache_enabled(True)
+        torch.clear_autocast_cache()
+
     @torch.no_grad()
     def set_image(self, image_rgb: np.ndarray) -> torch.Tensor:
         """Encode single RGB uint8 image and cache interactive features; returns Z_T (1, 256, 72, 72)."""

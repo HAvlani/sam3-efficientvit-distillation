@@ -61,10 +61,9 @@ def main() -> None:
     e_b_l1 = load_json(res_dir / "eval_baseline_l1.json")
     e_f_l0 = load_json(res_dir / "eval_feat_kd_l0.json")
     e_f_l1 = load_json(res_dir / "eval_feat_kd_l1.json")
-    e_p_l0 = load_json(res_dir / "eval_l0_pure_kd.json")
-    e_p_u1 = load_json(res_dir / "eval_unified768_pure_kd.json")
-    e_h_l0 = load_json(res_dir / "eval_hard_mask_kd_l0.json")
-    e_u_l0 = load_json(res_dir / "eval_full_kd_l0.json")
+    e_uv2 = load_json(res_dir / "eval_unified_v2_all.json")
+    e_supp = load_json(res_dir / "eval_unified_v2_supp.json")
+    e_s1_dec = e_supp["stage1_frozen_decoder"]
     e_o_l0 = load_json(res_dir / "eval_dereg_kd_l0.json")
     e_ptq8 = load_json(res_dir / "eval_quant_int8_l0.json")
     e_ptq4 = load_json(res_dir / "eval_quant_w4a8_l0.json")
@@ -74,28 +73,26 @@ def main() -> None:
     speed = load_json(res_dir / "h100_tinyml_speed_benchmark.json")["models"]
 
     # 1. Step 1 Training Convergence (Single Chart)
-    h_l0 = load_json(res_dir / "histories" / "feat_kd_l0_history.json")
     h_l1 = load_json(res_dir / "histories" / "feat_kd_l1_history.json")
-    h_b0 = load_json(res_dir / "histories" / "feat_kd_b0_history.json")
+    h_uv2_s1 = load_json(res_dir / "histories" / "uv2_history_step1.json")
 
     fig, ax = plt.subplots(figsize=(6.5, 4.3))
-    ep_l0 = [d["epoch"] for d in h_l0]
-    vl_l0 = [d.get("calibrated_val_loss", d["val_loss"]) for d in h_l0]
-    tr_l0 = [d["train_loss"] for d in h_l0 if d["train_loss"] is not None]
     ep_l1 = [d["epoch"] for d in h_l1]
     vl_l1 = [d.get("calibrated_val_loss", d["val_loss"]) for d in h_l1]
-    ep_b0 = [d["epoch"] for d in h_b0]
-    vl_b0 = [d.get("calibrated_val_loss", d["val_loss"]) for d in h_b0]
+    tr_l1 = [d["train_loss"] for d in h_l1 if d["train_loss"] is not None]
+    ep_u = [d["epoch"] for d in h_uv2_s1]
+    vi_u = [d["val_int_ln"] for d in h_uv2_s1]
+    vg_u = [d["val_grd_ln"] for d in h_uv2_s1]
 
-    ax.plot(ep_l0, vl_l0, "-o", color=C_OURS_L0, linewidth=2.2, markersize=5.5, label="L0 Val (30.7M → 0.25)")
-    ax.plot(ep_l0[1:], tr_l0, "--", color=C_OURS_L0, linewidth=1.4, alpha=0.65, label="L0 Train")
-    ax.plot(ep_l1, vl_l1, "-s", color=C_OURS_L1, linewidth=2.0, markersize=5.2, label="L1 Val (43.6M → 0.23)")
-    ax.plot(ep_b0, vl_b0, "-^", color=C_TINY_B0, linewidth=2.0, markersize=5.5, label="B0 Val (1.1M → 0.48)")
+    ax.plot(ep_l1, vl_l1, "-o", color=C_SAM1, linewidth=1.9, markersize=4.8, label="Standalone L1 Init Val (12 ep → 0.229)")
+    ax.plot(ep_l1[1:], tr_l1, "--", color=C_SAM1, linewidth=1.2, alpha=0.65, label="Standalone L1 Train")
+    ax.plot(ep_u, vi_u, "-s", color=C_OURS_L0, linewidth=2.4, markersize=6.0, label="Ours 768² Joint Int. Val (6 ep → 0.226)")
+    ax.plot(ep_u, vg_u, "-^", color=C_OURS_L1, linewidth=2.2, markersize=6.0, label="Ours 768² Joint Grd. Val (6 ep → 0.274)")
     ax.annotate(
-        "−87% LN-MSE\n(Epoch 12: 0.25)",
-        xy=(12, vl_l0[-1]),
-        xytext=(7.3, 0.92),
-        fontsize=10.5,
+        "Single-pass shared neck\nInt: 0.226 | Grd: 0.274",
+        xy=(6.0, vi_u[-1]),
+        xytext=(6.4, 0.92),
+        fontsize=10.0,
         fontweight="bold",
         color=C_OURS_L0,
         arrowprops=dict(arrowstyle="->", color=C_OURS_L0, lw=1.2),
@@ -105,24 +102,24 @@ def main() -> None:
     ax.set_xlim(-0.3, 12.5)
     ax.set_ylim(0.1, 2.55)
     style_ax(ax)
-    ax.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=9.8)
+    ax.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=9.2)
     fig.tight_layout(pad=0.5)
     fig.savefig(out_dir / "fig_s_training.pdf")
     fig.savefig(out_dir / "fig_s_training.png", dpi=240)
     plt.close(fig)
 
-    # 2. COCO 1-Click by Object Scale (Unified L1 Pure SAM 3 KD vs SAM 1 L1 & SAM 3)
+    # 2. COCO 1-Click by Object Scale (Unified 108.2M Pure SAM 3 KD vs SAM 1 L1 & SAM 3)
     fig, ax = plt.subplots(figsize=(8.8, 4.3))
     scales = ["Small ($<32^2$)", "Medium ($32^2$–$96^2$)", "Large ($>96^2$)", "Overall (7,117 inst.)"]
     x1 = np.arange(len(scales))
     w = 0.24
     v_sam1 = [e_b_l1["coco_interactive"]["1click_mIoU_S"], e_b_l1["coco_interactive"]["1click_mIoU_M"], e_b_l1["coco_interactive"]["1click_mIoU_L"], e_b_l1["coco_interactive"]["1click_mIoU"]]
-    v_ours = [e_p_u1["coco_interactive"]["1click_mIoU_S"], e_p_u1["coco_interactive"]["1click_mIoU_M"], e_p_u1["coco_interactive"]["1click_mIoU_L"], e_p_u1["coco_interactive"]["1click_mIoU"]]
+    v_ours = [e_uv2["coco_interactive"]["1click_mIoU_S"], e_uv2["coco_interactive"]["1click_mIoU_M"], e_uv2["coco_interactive"]["1click_mIoU_L"], e_uv2["coco_interactive"]["1click_mIoU"]]
     v_sam3 = [e_sam3["coco_interactive"]["1click_mIoU_S"], e_sam3["coco_interactive"]["1click_mIoU_M"], e_sam3["coco_interactive"]["1click_mIoU_L"], e_sam3["coco_interactive"]["1click_mIoU"]]
 
     b1 = ax.bar(x1 - w, v_sam1, w, label="EfficientViT-SAM-L1 (SAM 1)", color=C_SAM1, edgecolor="#1A1A1A", linewidth=0.7)
-    b2 = ax.bar(x1, v_ours, w, label="Ours (144M Unified, Pure KD)", color=C_OURS_L0, edgecolor="#1A1A1A", linewidth=0.7)
-    b3 = ax.bar(x1 + w, v_sam3, w, label="SAM 3 Teacher (860M)", color=C_SAM3, edgecolor="#1A1A1A", linewidth=0.7, alpha=0.88)
+    b2 = ax.bar(x1, v_ours, w, label="Ours (108.2M Unified, Pure KD)", color=C_OURS_L0, edgecolor="#1A1A1A", linewidth=0.7)
+    b3 = ax.bar(x1 + w, v_sam3, w, label="SAM 3 Teacher (860.1M)", color=C_SAM3, edgecolor="#1A1A1A", linewidth=0.7, alpha=0.88)
 
     for bars, fw in ((b1, "normal"), (b2, "bold"), (b3, "normal")):
         for bar in bars:
@@ -130,9 +127,9 @@ def main() -> None:
             ax.text(bar.get_x() + bar.get_width() / 2, hv + 1.0, f"{hv + 1e-6:.1f}", ha="center", va="bottom", fontsize=10.2, fontweight=fw)
 
     ax.annotate(
-        "+6.1 M / +4.5 L vs. SAM 1\n(13.1× faster than SAM 3)",
-        xy=(1.5, 70.5),
-        xytext=(1.6, 81.5),
+        "+7.3 M / +6.5 L vs. SAM 1\n(+3.2 overall COCO 1-click)",
+        xy=(1.5, 72.0),
+        xytext=(1.65, 83.0),
         fontsize=10.2,
         fontweight="bold",
         color=C_OURS_L0,
@@ -142,25 +139,25 @@ def main() -> None:
     ax.set_xticks(x1)
     ax.set_xticklabels(scales, fontsize=11.2)
     ax.set_ylabel("COCO 1-Click mIoU (%)", fontsize=11.8)
-    ax.set_ylim(30, 95)
+    ax.set_ylim(30, 96)
     style_ax(ax)
-    ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=10.0, ncol=3)
+    ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=9.8, ncol=3)
     fig.tight_layout(pad=0.5)
     fig.savefig(out_dir / "fig_s_coco_scales.pdf")
     fig.savefig(out_dir / "fig_s_coco_scales.png", dpi=240)
     plt.close(fig)
 
-    # 3. HQSeg-44K Sub-Datasets (Unified L1 Pure SAM 3 KD vs SAM 1 L1 & SAM 3)
+    # 3. HQSeg-44K Sub-Datasets (Unified 108.2M Pure SAM 3 KD vs SAM 1 L1 & SAM 3)
     fig, ax = plt.subplots(figsize=(8.8, 4.3))
     ds_names = ["COIFT (280)", "ThinObject-5K (500)", "DIS-VD (470)", "Macro-Avg (1,250)"]
     x2 = np.arange(len(ds_names))
     h_sam1 = [e_b_l1["hqseg"]["COIFT"]["1click_mIoU"], e_b_l1["hqseg"]["ThinObject5K-TE"]["1click_mIoU"], e_b_l1["hqseg"]["DIS-VD"]["1click_mIoU"], e_b_l1["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"]]
-    h_ours = [e_p_u1["hqseg"]["COIFT"]["1click_mIoU"], e_p_u1["hqseg"]["ThinObject5K-TE"]["1click_mIoU"], e_p_u1["hqseg"]["DIS-VD"]["1click_mIoU"], e_p_u1["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"]]
+    h_ours = [e_uv2["hqseg"]["COIFT"]["1click_mIoU"], e_uv2["hqseg"]["ThinObject5K-TE"]["1click_mIoU"], e_uv2["hqseg"]["DIS-VD"]["1click_mIoU"], e_uv2["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"]]
     h_sam3 = [e_sam3["hqseg"]["COIFT"]["1click_mIoU"], e_sam3["hqseg"]["ThinObject5K-TE"]["1click_mIoU"], e_sam3["hqseg"]["DIS-VD"]["1click_mIoU"], e_sam3["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"]]
 
     hb1 = ax.bar(x2 - w, h_sam1, w, label="EfficientViT-SAM-L1 (SAM 1)", color=C_SAM1, edgecolor="#1A1A1A", linewidth=0.7)
-    hb2 = ax.bar(x2, h_ours, w, label="Ours (144M Unified, Pure KD)", color=C_OURS_L0, edgecolor="#1A1A1A", linewidth=0.7)
-    hb3 = ax.bar(x2 + w, h_sam3, w, label="SAM 3 Teacher (860M)", color=C_SAM3, edgecolor="#1A1A1A", linewidth=0.7, alpha=0.88)
+    hb2 = ax.bar(x2, h_ours, w, label="Ours (108.2M Unified, Pure KD)", color=C_OURS_L0, edgecolor="#1A1A1A", linewidth=0.7)
+    hb3 = ax.bar(x2 + w, h_sam3, w, label="SAM 3 Teacher (860.1M)", color=C_SAM3, edgecolor="#1A1A1A", linewidth=0.7, alpha=0.88)
 
     for bars, fw in ((hb1, "normal"), (hb2, "bold"), (hb3, "normal")):
         for bar in bars:
@@ -168,9 +165,9 @@ def main() -> None:
             ax.text(bar.get_x() + bar.get_width() / 2, hv + 1.2, f"{hv + 1e-6:.1f}", ha="center", va="bottom", fontsize=10.2, fontweight=fw)
 
     ax.annotate(
-        "Pure KD faithfully tracks\nSAM 3 ambiguity (57.5 vs. 56.4)",
-        xy=(2.0, h_ours[2] + 5.2),
-        xytext=(2.15, 50.0),
+        "+6.3 COIFT & 61.8 Macro\n(+5.4 over SAM 3 teacher)",
+        xy=(3.0, h_ours[3] + 5.0),
+        xytext=(2.35, 84.0),
         fontsize=10.0,
         fontweight="bold",
         color=C_OURS_L0,
@@ -180,18 +177,18 @@ def main() -> None:
     ax.set_xticks(x2)
     ax.set_xticklabels(ds_names, fontsize=11.2)
     ax.set_ylabel("HQSeg-44K 1-Click mIoU (%)", fontsize=11.8)
-    ax.set_ylim(10, 112)
+    ax.set_ylim(10, 114)
     style_ax(ax)
-    ax.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=9.8, ncol=3)
+    ax.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=9.6, ncol=3)
     fig.tight_layout(pad=0.5)
     fig.savefig(out_dir / "fig_s_hqseg_splits.pdf")
     fig.savefig(out_dir / "fig_s_hqseg_splits.png", dpi=240)
     plt.close(fig)
 
-    # 4. Component Ablation (Single Unified L1 Model Progression)
+    # 4. Component Ablation (Single-Pass 108.2M Unified Progression)
     fig, ax = plt.subplots(figsize=(9.0, 4.35))
-    stages = ["SAM 1 Baseline\n(L1, 47.7M)", "Stage 1 Only\n($\\mathcal{L}_{\\mathrm{feat}}$, L1)", "Ours (144M Unified)\n(Stage 1 + Stage 2 KD)", "SAM 3 Teacher\n(860.1M)"]
-    evals_abl = [e_b_l1, e_f_l1, e_p_u1, e_sam3]
+    stages = ["SAM 1 Baseline\n(L1, 47.7M)", "Stage 1 + Frozen\nSAM 1 Dec (768²)", "Ours (108.2M Unified)\n(Stage 1 + Stage 2 KD)", "SAM 3 Teacher\n(860.1M)"]
+    evals_abl = [e_b_l1, e_s1_dec, e_uv2, e_sam3]
     xa = np.arange(len(stages))
     wa = 0.24
     m_coco = [e["coco_interactive"]["1click_mIoU"] for e in evals_abl]
@@ -211,21 +208,21 @@ def main() -> None:
             ax.text(bar.get_x() + bar.get_width() / 2, hv + 1.1, f"{hv + 1e-6:.1f}", ha="center", va="bottom", fontsize=10.2, fontweight="bold" if bar == bars[2] else "normal")
 
     ax.annotate(
-        "Frozen SAM 1 decoder\nmisaligned (9.0% mIoU)",
-        xy=(1.0, 21.5),
-        xytext=(1.0, 44.0),
-        fontsize=10.5,
-        color=C_FAIL,
+        "Stage 2 Pure KD adds\n+5.3 COCO & +7.1 HQ Box",
+        xy=(1.94, 69.0),
+        xytext=(0.95, 84.0),
+        fontsize=9.8,
+        color=C_OURS_L0,
         fontweight="bold",
         ha="center",
-        arrowprops=dict(arrowstyle="->", color=C_FAIL, lw=1.2),
+        arrowprops=dict(arrowstyle="->", color=C_OURS_L0, lw=1.2),
     )
     ax.set_xticks(xa)
-    ax.set_xticklabels(stages, fontsize=10.8)
+    ax.set_xticklabels(stages, fontsize=10.6)
     ax.set_ylabel("Segmentation mIoU (%)", fontsize=11.8)
-    ax.set_ylim(0, 99)
+    ax.set_ylim(0, 118)
     style_ax(ax)
-    ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=10.2, ncol=3)
+    ax.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=10.0, ncol=3)
     fig.tight_layout(pad=0.5)
     fig.savefig(out_dir / "fig_s_ablation.pdf")
     fig.savefig(out_dir / "fig_s_ablation.png", dpi=240)

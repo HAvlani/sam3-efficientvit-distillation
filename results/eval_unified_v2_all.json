@@ -1,0 +1,211 @@
+{
+  "checkpoint": "/home/harshila/orcd/pool/tinyml_sam3/checkpoints/unified_v2/unified_v2_final.pt",
+  "img_size": 768,
+  "mutated_frozen_tensors": 0,
+  "params": {
+    "backbone_M": 38.04,
+    "shared_neck_total_M": 15.23,
+    "shared_neck_grounding_M": 11.32,
+    "shared_neck_int_adapter_M": 3.91,
+    "interactive_decoder_M": 4.06,
+    "vision_plus_interactive_M": 57.34
+  },
+  "coco_vitdet_box": {
+    "AP": 38.77,
+    "AP50": 65.83,
+    "AP75": 39.3,
+    "APS": 18.58,
+    "APM": 43.7,
+    "APL": 59.98
+  },
+  "coco_interactive": {
+    "num_instances": 7117,
+    "gt_box_mIoU": 70.33,
+    "gt_box_BIoU": 63.92,
+    "1click_mIoU": 60.13,
+    "1click_BIoU": 54.15,
+    "1click_mIoU_S": 47.06,
+    "1click_mIoU_M": 68.09,
+    "1click_mIoU_L": 70.73,
+    "3click_mIoU": 70.15,
+    "3click_BIoU": 63.42
+  },
+  "hqseg": {
+    "COIFT": {
+      "count": 280,
+      "box_mIoU": 90.55,
+      "box_BIoU": 83.19,
+      "1click_mIoU": 88.42,
+      "1click_BIoU": 81.01,
+      "3click_mIoU": 89.52,
+      "3click_BIoU": 81.88
+    },
+    "ThinObject5K-TE": {
+      "count": 500,
+      "box_mIoU": 83.77,
+      "box_BIoU": 70.12,
+      "1click_mIoU": 62.44,
+      "1click_BIoU": 50.59,
+      "3click_mIoU": 85.39,
+      "3click_BIoU": 70.85
+    },
+    "DIS-VD": {
+      "count": 470,
+      "box_mIoU": 65.15,
+      "box_BIoU": 55.94,
+      "1click_mIoU": 34.61,
+      "1click_BIoU": 26.86,
+      "3click_mIoU": 61.78,
+      "3click_BIoU": 51.09
+    },
+    "HQSeg_MacroAvg": {
+      "box_mIoU": 79.82,
+      "box_BIoU": 69.75,
+      "1click_mIoU": 61.82,
+      "1click_BIoU": 52.82,
+      "3click_mIoU": 78.9,
+      "3click_BIoU": 67.94
+    }
+  },
+  "grounding_t50": {
+    "UniV2_4L_Teacher_354M": {
+      "text_params_M": 353.72,
+      "e2e_unified_params_M": 432.9,
+      "pos_mIoU": 56.06,
+      "pos_BIoU": 47.91,
+      "pos_mIoU_S": 26.57,
+      "pos_mIoU_M": 55.19,
+      "pos_mIoU_L": 68.36,
+      "pos_recall": 78.4,
+      "neg_fp_rate": 2.0,
+      "presence_F1": 87.22,
+      "unseen_mIoU": 54.6,
+      "unseen_rec": 67.21,
+      "unseen_fp": 2.23
+    },
+    "UniV2_6L_Teacher_354M": {
+      "text_params_M": 353.72,
+      "e2e_unified_params_M": 435.6,
+      "pos_mIoU": 56.46,
+      "pos_BIoU": 48.28,
+      "pos_mIoU_S": 26.54,
+      "pos_mIoU_M": 55.84,
+      "pos_mIoU_L": 68.76,
+      "pos_recall": 78.82,
+      "neg_fp_rate": 2.0,
+      "presence_F1": 87.48,
+      "unseen_mIoU": 55.46,
+      "unseen_rec": 67.21,
+      "unseen_fp": 2.23
+    },
+    "UniV2_4L_OpenCLIP_ViTB32": {
+      "text_params_M": 63.67,
+      "e2e_unified_params_M": 142.8,
+      "pos_mIoU": 56.65,
+      "pos_BIoU": 48.37,
+      "pos_mIoU_S": 27.1,
+      "pos_mIoU_M": 55.88,
+      "pos_mIoU_L": 68.9,
+      "pos_recall": 79.1,
+      "neg_fp_rate": 2.2,
+      "presence_F1": 87.58,
+      "unseen_mIoU": 54.79,
+      "unseen_rec": 70.49,
+      "unseen_fp": 4.08
+    },
+    "UniV2_6L_OpenCLIP_ViTB32": {
+      "text_params_M": 63.67,
+      "e2e_unified_params_M": 145.5,
+      "pos_mIoU": 56.85,
+      "pos_BIoU": 48.6,
+      "pos_mIoU_S": 27.14,
+      "pos_mIoU_M": 56.11,
+      "pos_mIoU_L": 69.13,
+      "pos_recall": 79.31,
+      "neg_fp_rate": 2.2,
+      "presence_F1": 87.71,
+      "unseen_mIoU": 55.1,
+      "unseen_rec": 70.49,
+      "unseen_fp": 4.08
+    },
+    "UniV2_4L_OpenCLIP_SVD192_6L": {
+      "text_params_M": 29.04,
+      "e2e_unified_params_M": 108.2,
+      "pos_mIoU": 55.73,
+      "pos_BIoU": 47.6,
+      "pos_mIoU_S": 26.02,
+      "pos_mIoU_M": 54.74,
+      "pos_mIoU_L": 68.19,
+      "pos_recall": 77.57,
+      "neg_fp_rate": 1.8,
+      "presence_F1": 86.76,
+      "unseen_mIoU": 51.37,
+      "unseen_rec": 63.93,
+      "unseen_fp": 3.53
+    },
+    "UniV2_6L_OpenCLIP_SVD192_6L": {
+      "text_params_M": 29.04,
+      "e2e_unified_params_M": 110.9,
+      "pos_mIoU": 56.22,
+      "pos_BIoU": 48.04,
+      "pos_mIoU_S": 26.44,
+      "pos_mIoU_M": 55.37,
+      "pos_mIoU_L": 68.62,
+      "pos_recall": 78.33,
+      "neg_fp_rate": 1.8,
+      "presence_F1": 87.24,
+      "unseen_mIoU": 52.01,
+      "unseen_rec": 63.93,
+      "unseen_fp": 3.71
+    },
+    "UniV2_4L_OpenCLIP_SVD192_4L": {
+      "text_params_M": 22.74,
+      "e2e_unified_params_M": 101.9,
+      "pos_mIoU": 56.34,
+      "pos_BIoU": 48.1,
+      "pos_mIoU_S": 26.49,
+      "pos_mIoU_M": 55.55,
+      "pos_mIoU_L": 68.72,
+      "pos_recall": 78.26,
+      "neg_fp_rate": 2.4,
+      "presence_F1": 86.99,
+      "unseen_mIoU": 48.09,
+      "unseen_rec": 59.02,
+      "unseen_fp": 3.53
+    },
+    "UniV2_6L_OpenCLIP_SVD192_4L": {
+      "text_params_M": 22.74,
+      "e2e_unified_params_M": 104.6,
+      "pos_mIoU": 56.82,
+      "pos_BIoU": 48.6,
+      "pos_mIoU_S": 26.86,
+      "pos_mIoU_M": 56.25,
+      "pos_mIoU_L": 69.09,
+      "pos_recall": 78.75,
+      "neg_fp_rate": 2.3,
+      "presence_F1": 87.33,
+      "unseen_mIoU": 48.93,
+      "unseen_rec": 59.02,
+      "unseen_fp": 3.71
+    }
+  },
+  "speed_l40s": {
+    "gpu_name": "NVIDIA L40S",
+    "single_pass_both_ms": 6.87,
+    "single_pass_both_b8_img_s": 120.7,
+    "grounding_vision_ms": 5.89,
+    "grounding_vision_b8_img_s": 132.1,
+    "interactive_vision_ms": 4.1,
+    "fast_sam1_decoder_ms": 1.97,
+    "grounding_head_4L_n1_ms": 17.6,
+    "grounding_head_4L_n32_25hit_ms": 205.39,
+    "batched_concepts_per_sec_32_25hit": 155.8
+  },
+  "geo_box_diag_100": {
+    "num_instances": 703,
+    "fast_sam1_box_mIoU": 72.31,
+    "fast_sam1_box_BIoU": 65.87,
+    "frozen_sam3_geo_box_mIoU": 75.65,
+    "frozen_sam3_geo_box_BIoU": 70.15
+  }
+}

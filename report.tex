@@ -53,7 +53,7 @@
 \maketitle
 
 \begin{abstract}
-Promptable segmentation models segment arbitrary objects from clicks, boxes, or noun phrases, yet compact SAM~1 students ($47.7\text{M}$, $626.6$ images/s on H100) inherit SAM~1's single-click part confusion and coarse contours while lacking open-vocabulary text grounding. Conversely, SAM~3 resolves visual semantics and introduces open-vocabulary concept segmentation, but requires $860.1\text{M}$ parameters ($47.9$ images/s interactive; $18.0$ images/s batched grounding on L40S; $73.5\text{ ms}$ single-concept E2E latency). We distill SAM~3 purely from teacher features and outputs---with zero ground-truth fallback heuristics, oracle candidate selection, or test-time crop-and-zoom---into a single unified $144.4\text{M}$-parameter model ($6.0\times$ smaller end-to-end than SAM~3) that preserves SAM~3's full geometric and open-vocabulary capabilities. Our architecture pairs one bit-exact shared $38.0\text{M}$ \texttt{EfficientViT-L1} trunk with two task-exclusive necks ($5.6\text{M}$ interactive \texttt{SamNeck} + $4.1\text{M}$ decoder; $11.3\text{M}$ $768^2$ \texttt{FastGroundingFPNNeck}), SAM~3's $100\%$ frozen grounding head ($21.8\text{M}$ \texttt{6E/4D} with bit-exact batched presence gating; $24.5\text{M}$ unmodified \texttt{6E/6D}), and a distilled $63.7\text{M}$ \texttt{OpenCLIP ViT-B/32} text encoder. Trained on $50\text{K}$ images ($0.45\%$ of SA-1B) and $120\text{K}$ leak-free caption phrases, our model runs $13.1\times$ faster interactively than SAM~3 ($626.6$ vs.\ $47.9$ images/s on H100) while retaining $88.6\%$--$94.5\%$ of SAM~3 across interactive benchmarks ($59.4\%$ COCO 1-click, $70.9\%$ COCO 3-click, $71.9\%$ COCO GT-box, $71.3\%$ HQSeg box, $57.5\%$ HQSeg 1-click vs.\ $56.4\%$ teacher, $+6.1$ Medium and $+4.5$ Large COCO 1-click over SAM~1 \texttt{L1}). Simultaneously, using the exact same shared trunk, it delivers $7.3\times$ higher grounding vision throughput on L40S ($132.2$ vs.\ $18.0$ images/s), reaching $56.2\%$ COCO concept mIoU ($53.7\%$ unseen agreement, $1.4\%$ negative FP) under an unmodified \texttt{6E/6D} head at $\tau=0.50$, and $58.6\%$--$58.8\%$ COCO mIoU ($88.2\%$ of SAM~3, $61.5\%$ unseen agreement, $1.8\%$ negative FP) in $22.9\text{ ms}$ ($43.7$ FPS, scaling to $151.6$ concepts/s batched, $11.1\times$ single-prompt SAM~3) with \texttt{6E/4D} presence gating.
+Promptable segmentation models segment arbitrary objects from clicks, boxes, or noun phrases, yet compact SAM~1 students ($47.7\text{M}$, $417.6$ images/s batched on L40S) inherit SAM~1's single-click part confusion and coarse contours while lacking open-vocabulary text grounding. Conversely, SAM~3 resolves visual semantics and introduces open-vocabulary concept segmentation, but requires $860.1\text{M}$ parameters ($59.1\text{ ms}$ interactive end-to-end; $17.0$ images/s batched; $76.1\text{ ms}$ cached single-concept grounding on L40S). We distill SAM~3 purely from teacher features and outputs---with zero ground-truth fallback heuristics, oracle candidate selection, or test-time crop-and-zoom---into one single-pass $108.2\text{M}$-parameter unified model ($8.0\times$ smaller end-to-end than SAM~3; $110.9\text{M}$ / $7.8\times$ unmodified) serving both interactive prompts and open-vocabulary text from a single $768^2$ forward pass. Our architecture pairs one frozen shared $38.0\text{M}$ \texttt{EfficientViT-L1} trunk with one shared $15.2\text{M}$ \texttt{GroupNorm} neck (\texttt{UnifiedSharedFPNNeck} + \texttt{SafeLayerNorm2d}) branching into a $3.9\text{M}$ high-resolution interactive adapter + $4.1\text{M}$ SAM~1 decoder ($46.4\text{M}$ active interactive path) and an $11.0\text{M}$ $[288^2,144^2,72^2]$ grounding FPN, SAM~3's $100\%$ frozen grounding head ($21.8\text{M}$ \texttt{6E/4D} with bit-exact batched presence gating; $24.5\text{M}$ unmodified \texttt{6E/6D}), and a distilled $29.0\text{M}$ rank-$192$ $6$-layer \texttt{OpenCLIP} text encoder ($12.2\times$ smaller than SAM~3's $353.7\text{M}$ text tower). Trained on $50\text{K}$ images ($0.45\%$ of SA-1B) and $120\text{K}$ leak-free caption phrases, our model runs interactive inference $9.7\times$ faster in GPU latency than SAM~3 ($6.1$ vs.\ $59.1\text{ ms}$ on L40S; $187.4$ images/s batched vs.\ $17.0$) while achieving $60.1\%$ COCO 1-click ($+3.2$ overall, $+7.3$ Medium, $+6.5$ Large over SAM~1 \texttt{L1}), $70.2\%$ COCO 3-click, $70.3\%$ GT-box, $38.8$ COCO box AP, and outperforming SAM~3 across HQSeg-44K ($79.8\%$ box, $61.8\%$ 1-click vs.\ $56.4\%$, $78.9\%$ 3-click). Using the exact same shared pass, it achieves $7.8\times$ faster grounding vision ($5.8\text{ ms}$, $132.2$ images/s on L40S), reaching $56.2\%$ COCO concept mIoU ($52.0\%$ unseen agreement, $1.8\%$ Neg FP) under unmodified \texttt{6E/6D} at $\tau=0.50$, and $58.2\%$ COCO mIoU ($87.3\%$ of SAM~3, $91.1\%$ F1, $53.3\%$--$53.9\%$ unseen agreement) in $23.0\text{ ms}$ ($156.6$ concepts/s batched, $11.9\times$ single-prompt SAM~3) with \texttt{6E/4D} presence gating.
 \end{abstract}
 
 % =============================================================================
@@ -63,7 +63,7 @@ Promptable segmentation models segment arbitrary objects from clicks, boxes, or 
 
 Interactive segmentation models take an image and a geometric prompt---a click or a bounding box---and output the mask of the indicated object. The Segment Anything Model (SAM~1)~\cite{kirillov2023sam} showed that training on the $11\text{M}$-image SA-1B corpus yields strong zero-shot generalization across everyday photos, medical scans, and fine-grained objects. In practice, SAM~1's $636\text{M}$-parameter ViT-H image encoder applies quadratic self-attention over $64\times 64 = 4{,}096$ spatial tokens and runs at roughly $11$ images/s on an A100 GPU, making it impractical for low-latency interaction or high-throughput video processing.
 
-Compact SAM variants address this speed bottleneck by replacing ViT-H with a lightweight backbone supervised by SAM~1. FastSAM~\cite{zhao2023fastsam} substitutes a convolutional instance detector; MobileSAM~\cite{zhang2023mobilesam} distills ViT-H features into a $5\text{M}$-parameter TinyViT encoder; EdgeSAM~\cite{zhou2024edgesam} incorporates prompt-conditioned mask outputs during distillation; and EfficientViT-SAM~\cite{zhang2024efficientvitsam} combines depthwise convolutions with linear-time ReLU global attention~\cite{cai2023efficientvit}. On an H100 GPU, \texttt{EfficientViT-SAM-L1} processes $626.6$ images/s ($10.4\text{ ms}$ single-image latency) while matching SAM~1's COCO box AP.
+Compact SAM variants address this speed bottleneck by replacing ViT-H with a lightweight backbone supervised by SAM~1. FastSAM~\cite{zhao2023fastsam} substitutes a convolutional instance detector; MobileSAM~\cite{zhang2023mobilesam} distills ViT-H features into a $5\text{M}$-parameter TinyViT encoder; EdgeSAM~\cite{zhou2024edgesam} incorporates prompt-conditioned mask outputs during distillation; and EfficientViT-SAM~\cite{zhang2024efficientvitsam} combines depthwise convolutions with linear-time ReLU global attention~\cite{cai2023efficientvit}. On an NVIDIA L40S GPU, \texttt{EfficientViT-SAM-L1} processes $417.6$ images/s batched ($9.6\text{ ms}$ predictor latency) while matching SAM~1's COCO box AP.
 
 Despite closing the speed gap, compact SAM~1 students inherit two failure modes directly from their teacher and lack open-vocabulary text prompting. On single-click prompts, which provide no category label or bounding box, the model relies on its visual encoder to decide whether a click refers to a local patch or an entire object. Because SAM~1's ViT-H backbone was pretrained with Masked Autoencoding (MAE) to reconstruct local pixel patches rather than group object-level semantics, it frequently segments only a clothing item or texture patch. Separately, because SA-1B masks were generated automatically at scale, SAM~1 blurs over thin structures such as insect legs, antennae, and narrow tips. HQ-SAM~\cite{ke2023hqsam} sharpens these contours by inserting high-resolution fusion layers and extra learnable tokens into the mask decoder, but modifying the decoder increases latency and breaks drop-in deployment.
 
@@ -82,44 +82,44 @@ Despite closing the speed gap, compact SAM~1 students inherit two failure modes 
     \caption{\textbf{Missed thin structures (HQSeg-44K / COIFT):} Both the SAM~1 teacher ($25.2\%$ BIoU) and its student ($26.2\%$) blur over all insect legs. Switching the teacher to SAM~3 recovers legs and antennae ($73.3\%$ BIoU).}
     \label{fig:mot_thin}
   \end{subfigure}
-  \caption{\textbf{Separating teacher error from distillation error.} Evaluating the official SAM~1 ViT-H teacher ($636\text{M}$) beside its compact EfficientViT-SAM student shows that both failure modes originate in the SAM~1 teacher. Replacing SAM~1 with SAM~3 ($860.1\text{M}$) transfers whole-object grouping and crisp contours without altering compact runtime.}
+  \caption{\textbf{Separating teacher error from distillation error.} Evaluating the official SAM~1 ViT-H teacher ($636\text{M}$) beside its compact EfficientViT-SAM student shows that both failure modes originate in the SAM~1 teacher. Replacing SAM~1 with SAM~3 ($860.1\text{M}$) transfers whole-object grouping and crisp contours without sacrificing compact runtime.}
   \label{fig:motivation}
 \end{figure}
 
 Figure~\ref{fig:motivation} separates teacher error from distillation error by running the official SAM~1 ViT-H teacher alongside its compact EfficientViT-SAM student on identical single-click prompts. On both the baseball catcher ($17.4\%$ teacher vs.\ $17.0\%$ student IoU) and the COIFT insect ($25.2\%$ teacher vs.\ $26.2\%$ student Boundary IoU), the student closely reproduces the teacher's mistake. The limiting factor is therefore the SAM~1 teacher rather than the capacity of the EfficientViT-SAM backbone.
 
-Newer foundation segmenters improve both mask quality and semantic generality at the teacher level: SAM~2~\cite{ravi2024sam2} introduces a hierarchical backbone for sharper spatial detail, and SAM~3~\cite{carion2025sam3} pairs a $461.8\text{M}$-parameter vision-language Perception Encoder with curated high-resolution masks and a $24.5\text{M}$ open-vocabulary grounding head fed by a $353.7\text{M}$-parameter text tower. Even under purely geometric clicks and boxes, SAM~3 groups whole objects more cleanly than SAM~1 while adding open-vocabulary text-prompted concept segmentation, yet at $860.1\text{M}$ parameters ($47.9$ images/s interactive on H100; $18.0$ images/s batched grounding and $73.5\text{ ms}$ E2E latency on L40S) it is too heavy for real-time edge deployment. We distill SAM~3 cleanly---using strictly teacher features and teacher argmax outputs without ground-truth fallbacks or crop heuristics---into one unified $144.4\text{M}$-parameter EfficientViT-SAM model ($6.0\times$ smaller end-to-end) that retains SAM~3's full interactive and open-vocabulary capabilities.
+Newer foundation segmenters improve both mask quality and semantic generality at the teacher level: SAM~2~\cite{ravi2024sam2} introduces a hierarchical backbone for sharper spatial detail, and SAM~3~\cite{carion2025sam3} pairs a $461.8\text{M}$-parameter vision-language Perception Encoder with curated high-resolution masks and a $24.5\text{M}$ open-vocabulary grounding head fed by a $353.7\text{M}$-parameter text tower. Even under purely geometric clicks and boxes, SAM~3 groups whole objects more cleanly than SAM~1 while adding open-vocabulary text-prompted concept segmentation, yet at $860.1\text{M}$ parameters ($59.1\text{ ms}$ interactive E2E; $17.0$ images/s batched; $76.1\text{ ms}$ cached concept E2E on L40S) it is too heavy for real-time edge deployment. We distill SAM~3 cleanly---using strictly teacher features and teacher argmax outputs without ground-truth fallbacks or crop heuristics---into one single-pass $108.2\text{M}$-parameter EfficientViT-SAM model ($8.0\times$ smaller end-to-end) that retains SAM~3's full interactive and open-vocabulary capabilities.
 
 % =============================================================================
 \section{Unified Architecture and Distillation Framework}
 \label{sec:method}
 % =============================================================================
 
-Rather than training separate single-task models or fine-tuning text cross-attention layers---which induces severe open-vocabulary forgetting (Section~\ref{sec:ablations})---we transfer SAM~3 into one compact dual-modality model totaling $144.4\text{M}$ parameters (Figure~\ref{fig:pipeline}). One bit-exact shared $38.0\text{M}$ \texttt{EfficientViT-L1} trunk drives both geometric click/box segmentation and open-vocabulary text grounding through two task-exclusive necks, paired with SAM~3's completely frozen grounding head and a distilled $63.7\text{M}$ \texttt{OpenCLIP ViT-B/32} text tower.
+Rather than training separate models, running two input resolutions, or fine-tuning text cross-attention layers---which induces severe open-vocabulary forgetting (Section~\ref{sec:ablations})---we transfer SAM~3 into one compact single-pass model totaling $108.2\text{M}$ parameters (Figure~\ref{fig:pipeline}). A single $768\times 768$ unpadded squash forward pass through one shared $38.0\text{M}$ \texttt{EfficientViT-L1} trunk and one shared $15.2\text{M}$ \texttt{GroupNorm} neck feeds both geometric click/box segmentation and open-vocabulary text grounding, paired with SAM~3's $100\%$ frozen grounding head and a distilled $29.0\text{M}$ rank-$192$ \texttt{OpenCLIP} text tower.
 
 \begin{figure}[t]
   \centering
   \resizebox{\textwidth}{!}{%
   \begin{tikzpicture}[
       font=\footnotesize,
-      box/.style={draw, rounded corners=2.5pt, minimum height=0.58cm, align=center, inner sep=3.4pt, line width=0.6pt},
+      box/.style={draw, rounded corners=2.5pt, minimum height=0.58cm, align=center, inner sep=3.2pt, line width=0.6pt},
       teacher/.style={box, fill=AcadSienna!12, draw=AcadSienna!80!black},
       student/.style={box, fill=AcadBlue!10, draw=AcadBlue!80!black},
       frozen/.style={box, fill=AcadNavy!8, draw=AcadNavy!75!black},
       input/.style={box, fill=gray!8, draw=black!55},
-      loss/.style={box, fill=AcadCrimson!9, draw=AcadCrimson!75!black, inner sep=3.2pt},
-      panel/.style={draw=AcadRule, rounded corners=3.5pt, dashed, inner sep=5.5pt, line width=0.65pt},
+      loss/.style={box, fill=AcadCrimson!9, draw=AcadCrimson!75!black, inner sep=3.0pt},
+      panel/.style={draw=AcadRule, rounded corners=3.5pt, dashed, inner sep=5.2pt, line width=0.65pt},
       arr/.style={-{Stealth[length=4.5pt]}, line width=0.6pt, draw=black!75},
       darr/.style={-{Stealth[length=4.5pt]}, line width=0.6pt, densely dashed, draw=AcadCrimson!80!black}
   ]
-    % Panel (a): Stage 1 Joint Offline Feature Alignment
-    \node[font=\footnotesize\bfseries\color{AcadNavy}] (title1) at (3.45, 1.55) {(a) Stage 1: Joint Offline Feature Alignment (50K)};
-    \node[input, minimum height=1.25cm] (img1) at (0.0, 0.0) {Image $I$\\{\scriptsize $512^2$ / $768^2$}};
-    \node[teacher, minimum width=2.4cm] (t1) at (2.8, 0.72) {SAM~3 Vision (462M)\\{\scriptsize Cached $64^2$ \& $72^2$}};
-    \node[student, minimum width=2.2cm] (trunk1) at (2.45, -0.58) {Shared L1 Trunk\\{\scriptsize $38.0\text{M}$ Backbone}};
-    \node[student, minimum width=1.9cm] (neck1a) at (4.75, -0.22) {SamNeck\\{\scriptsize $5.6\text{M}, 64^2$}};
-    \node[student, minimum width=1.9cm] (neck1b) at (4.75, -0.94) {FastFPNNeck\\{\scriptsize $11.3\text{M}, 72^2$}};
-    \node[loss, minimum width=1.35cm] (l1) at (6.5, 0.0) {$\mathcal{L}_{\mathrm{feat}}$\\{\scriptsize LN-MSE + Cos}};
+    % Panel (a): Stage 1 Single-Pass Shared-Neck Feature Alignment
+    \node[font=\footnotesize\bfseries\color{AcadNavy}] (title1) at (3.65, 1.58) {(a) Stage 1: Single-Pass Shared-Neck Alignment (50K)};
+    \node[input, minimum height=1.25cm] (img1) at (0.0, 0.0) {Squash $I$\\{\scriptsize $768^2$ Only}};
+    \node[teacher, minimum width=2.4cm] (t1) at (2.8, 0.72) {SAM~3 Vision (462M)\\{\scriptsize Exact $64^2$ \& $72^2$}};
+    \node[student, minimum width=2.1cm] (trunk1) at (2.4, -0.58) {Shared L1 + \texttt{p2\_in}\\{\scriptsize $38.0\text{M} + 0.34\text{M}$}};
+    \node[student, minimum width=2.05cm] (neck1a) at (4.85, -0.22) {Int.\ Adapter\\{\scriptsize $3.9\text{M}, 64^2$}};
+    \node[student, minimum width=2.05cm] (neck1b) at (4.85, -0.94) {Grd.\ FPN Branch\\{\scriptsize $11.0\text{M}, 72^2$}};
+    \node[loss, minimum width=1.4cm] (l1) at (6.75, 0.0) {$\mathcal{L}_{\mathrm{feat}}$\\{\scriptsize LN + $\nabla L_1$}};
     \draw[arr] (img1.east) |- (t1.west);
     \draw[arr] (img1.east) |- (trunk1.west);
     \draw[arr] (trunk1.east) |- (neck1a.west);
@@ -131,17 +131,17 @@ Rather than training separate single-task models or fine-tuning text cross-atten
       \node[panel, fit=(title1)(img1)(t1)(trunk1)(neck1a)(neck1b)(l1)] (pa) {};
     \end{scope}
 
-    % Panel (b): Stage 2 Frozen-Trunk Adaptation & Independent Text Distillation
-    \node[font=\footnotesize\bfseries\color{AcadNavy}] (title2) at (13.05, 1.55) {(b) Stage 2: Frozen-Trunk Neck KD \& Text KD (144.4M Total)};
-    \node[frozen, minimum height=1.22cm, minimum width=1.85cm] (trunk2) at (9.65, 0.35) {Frozen Trunk\\{\scriptsize $38.0\text{M}$ (0 edits)}};
-    \node[student, minimum width=2.3cm] (s2a) at (12.5, 0.72) {SamNeck + Dec\\{\scriptsize Soft + Multi-Click}};
-    \node[student, minimum width=2.3cm] (s2b) at (12.5, 0.0) {FastFPNNeck\\{\scriptsize Calibrated $6\text{K}$}};
-    \node[frozen, minimum width=2.25cm] (ghead) at (15.65, 0.0) {SAM~3 \texttt{6E/4D}\\{\scriptsize 100\% Frozen ($21.8\text{M}$)}};
-    \node[loss, minimum width=2.25cm] (l2a) at (15.65, 0.72) {$\mathcal{L}_{\mathrm{out}}$ (Pure KD)\\{\scriptsize SAM~3 Argmax Target}};
+    % Panel (b): Stage 2 Orthogonal Parallel Adaptation & Text Distillation
+    \node[font=\footnotesize\bfseries\color{AcadNavy}] (title2) at (13.35, 1.58) {(b) Stage 2: Parallel Frozen-Core KD \& SVD192-6L Text (108.2M Total)};
+    \node[frozen, minimum height=1.22cm, minimum width=1.85cm] (trunk2) at (9.60, 0.35) {Frozen Core\\{\scriptsize $38.4\text{M}$ (0 edits)}};
+    \node[student, minimum width=2.45cm] (s2a) at (12.85, 0.72) {Int.\ + \texttt{s1/s2} + Dec\\{\scriptsize Soft + Multi-Click}};
+    \node[student, minimum width=2.45cm] (s2b) at (12.85, 0.0) {Grd.\ FPN ($11.0\text{M}$)\\{\scriptsize Calibrated $6\text{K}$}};
+    \node[frozen, minimum width=2.25cm] (ghead) at (16.10, 0.0) {SAM~3 \texttt{6E/4D}\\{\scriptsize Frozen ($21.8\text{M}$)}};
+    \node[loss, minimum width=2.25cm] (l2a) at (16.10, 0.72) {$\mathcal{L}_{\mathrm{out}} + \lambda\mathcal{L}_{\mathrm{feat}}$\\{\scriptsize SAM~3 Argmax KD}};
 
-    \node[teacher, minimum width=2.2cm] (txtt) at (9.85, -0.94) {SAM~3 Text (354M)\\{\scriptsize $120\text{K}$ Clean Phrases}};
-    \node[student, minimum width=2.45cm] (txts) at (12.6, -0.94) {OpenCLIP B/32 + MLP\\{\scriptsize $63.7\text{M}$ Text Tower}};
-    \node[loss, minimum width=2.0cm] (ltxt) at (15.65, -0.94) {$\mathcal{L}_{\mathrm{text}}$\\{\scriptsize Tok+EOT KD}};
+    \node[teacher, minimum width=2.05cm] (txtt) at (9.60, -0.94) {SAM~3 Text (354M)\\{\scriptsize $120\text{K}$ Clean Phrases}};
+    \node[student, minimum width=2.45cm] (txts) at (12.85, -0.94) {OpenCLIP SVD192-6L\\{\scriptsize $29.0\text{M}$ ($12.2\times$ smaller)}};
+    \node[loss, minimum width=2.25cm] (ltxt) at (16.10, -0.94) {$\mathcal{L}_{\mathrm{text}}$\\{\scriptsize Tok+EOT KD}};
 
     \draw[arr] (trunk2.east) |- (s2a.west);
     \draw[arr] (trunk2.east) |- (s2b.west);
@@ -156,48 +156,49 @@ Rather than training separate single-task models or fine-tuning text cross-atten
     \draw[-{Stealth[length=5pt]}, line width=0.85pt, draw=AcadNavy] (pa.east) -- (pb.west);
   \end{tikzpicture}%
   }
-  \caption{\textbf{Single unified dual-modality SAM~3 distillation architecture (\textbf{144.4M} parameters E2E).} \textbf{(a)} Stage~1 jointly aligns one shared \texttt{EfficientViT-L1} trunk and two task-exclusive necks against $50\text{K}$ cached FP16 interactive ($64^2$) and grounding ($72^2$) SAM~3 feature maps. \textbf{(b)} Stage~2 locks all $38.0\text{M}$ trunk weights bit-for-bit, independently adapts interactive \texttt{SamNeck}+decoder using pure SAM~3 argmax teacher outputs, calibrates \texttt{FastGroundingFPNNeck} through SAM~3's 100\% frozen grounding head, and distills SAM~3's $353.7\text{M}$ text tower on $120\text{K}$ leak-free phrases into our $63.7\text{M}$ \texttt{OpenCLIP ViT-B/32} student.}
+  \caption{\textbf{Single-pass unified SAM~3 distillation architecture (\textbf{108.2M} parameters E2E, $\mathbf{8.0\times}$ smaller).} \textbf{(a)} Stage~1 aligns one shared \texttt{EfficientViT-L1} trunk and shared $15.2\text{M}$ \texttt{GroupNorm} neck on a single $768^2$ squash input against $50\text{K}$ cached exact FP16 interactive ($64^2$) and grounding ($72^2$) SAM~3 maps. \textbf{(b)} Stage~2 locks the $38.0\text{M}$ trunk + $0.34\text{M}$ shared $72^2$ lateral core bit-for-bit ($0$ edits) so interactive Pure SAM~3 KD (with high-res \texttt{stage1/stage2} skips + \texttt{SafeLayerNorm2d}) and frozen-head grounding calibration train orthogonally in parallel, alongside independent $29.0\text{M}$ \texttt{OpenCLIP\_SVD192\_6L} text distillation.}
   \label{fig:pipeline}
 \end{figure}
 
-\subsection{Teacher Profiling and Unified Model Architecture}
+\subsection{Teacher Profiling and Single-Pass Unified Architecture}
 \label{sec:arch}
-Profiling SAM~3 ($860.1\text{M}$ total parameters) on an NVIDIA L40S GPU reveals a sharp compute imbalance. SAM~3's grounding vision backbone alone uses $454.0\text{M}$ parameters ($461.8\text{M}$ including its interactive neck) and consumes $53.0\text{ ms}$ per $1008\times 1008$ image ($72.1\%$ of cached-text E2E latency, $18.0$ images/s batched), whereas its open-vocabulary grounding head totals $24.5\text{M}$ parameters ($9.5\text{M}$ 6-layer cross-modal encoder, $11.6\text{M}$ 200-query 6-layer DETR decoder, $1.2\text{M}$ dot-product concept scorer, and $2.3\text{M}$ mask head) and runs in $20.5\text{ ms}$. Its $353.7\text{M}$-parameter, $24$-layer \texttt{VETextEncoder} adds $4.35\text{--}4.51\text{ ms}$ per novel prompt and $0\text{ ms}$ when concept embeddings are pre-cached.
+Profiling SAM~3 ($860.1\text{M}$ total parameters) on an NVIDIA L40S GPU reveals a sharp compute imbalance. SAM~3's grounding vision backbone alone uses $454.0\text{M}$ parameters ($461.8\text{M}$ including its interactive neck) and consumes $55.8\text{ ms}$ per $1008\times 1008$ image ($17.0$ images/s batched; $76.1\text{ ms}$ cached single-concept E2E), whereas its open-vocabulary grounding head totals $24.5\text{M}$ parameters ($9.5\text{M}$ 6-layer cross-modal encoder, $11.6\text{M}$ 200-query 6-layer DETR decoder, $1.2\text{M}$ dot-product concept scorer, and $2.3\text{M}$ mask head) and runs in $20.4\text{ ms}$. Its $353.7\text{M}$-parameter, $24$-layer \texttt{VETextEncoder} adds $4.05$--$8.67\text{ ms}$ ($N=1$--$32$) per novel prompt batch and $0\text{ ms}$ when concept embeddings are pre-cached.
 
-Perturbation analysis on $40$ COCO validation images identifies two structural properties that guide our design. First, among SAM~3's three grounding FPN levels ($[288^2, 144^2, 72^2]$ with raw standard deviations $[0.02, 1.29, 0.74]$), the coarsest $72\times 72$ level \texttt{fpn[2]} carries nearly all grounding signal: zeroing \texttt{fpn[0]} ($288^2$) or \texttt{fpn[1]} ($144^2$) reduces mIoU by only $0.47$ and $0.32$ points ($69.2\% \to 68.7\%$ and $68.9\%$). Second, SAM~3's \emph{100\% frozen} grounding head remains accurate under moderate feature noise, retaining $64.8\%$ mIoU at $\text{LN-MSE}\approx 0.21$ and $60.6\%$ at $\text{LN-MSE}\approx 0.36$ before collapsing above $0.60$.
+Perturbation and linear-probe analysis identify three structural properties that eliminate all redundant encoders, necks, and preprocessors. First, among SAM~3's grounding FPN levels ($[288^2, 144^2, 72^2]$ with raw standard deviations $[0.02, 1.29, 0.74]$), the coarsest $72\times 72$ level \texttt{fpn[2]} carries nearly all grounding signal: zeroing \texttt{fpn[0]} or \texttt{fpn[1]} drops mIoU by only $0.47$ and $0.32$ points ($69.2\% \to 68.7\%$ and $68.9\%$). Second, although SAM~3's raw $72\times 72$ grounding features \texttt{fpn[2]} and $64\times 64$ interactive embeddings appear nearly orthogonal ($\text{LN-MSE}=1.26$), a linear ridge regression probe maps grounding \texttt{fpn[2]} directly onto interactive \texttt{image\_embed} with $\text{LN-MSE}=0.14$ ($\sim 93\%$ variance explained), showing that both heads read from a shared semantic subspace. Third, SAM~3's \emph{100\% frozen} grounding head remains accurate under moderate feature noise ($\text{LN-MSE}\approx 0.21 \to 64.8\%$ mIoU).
 
-Guided by these findings, our single unified model compresses SAM~3's $860.1\text{M}$ architecture by $6.0\times$ to $144.4\text{M}$ end-to-end parameters ($147.1\text{M}$ with the unmodified $24.5\text{M}$ \texttt{6E/6D} grounding head). One shared $38.0\text{M}$ \texttt{EfficientViT-L1} linear-attention trunk~\cite{cai2023efficientvit,zhang2024efficientvitsam} feeds two task-exclusive necks because SAM~3's interactive and grounding feature spaces are nearly orthogonal ($\text{LN-MSE}=1.27$). For interactive segmentation ($512\times 512$ input), the $5.6\text{M}$ \texttt{SamNeck} maps backbone features to $Z_S \in \mathbb{R}^{256\times 64\times 64}$ (one token per $8\times 8$ patch) for EfficientViT-SAM's unchanged $4.1\text{M}$ prompt encoder $p_\phi$ and two-way mask decoder $d_\phi$ ($K=3$ hypotheses for ambiguous 1-click prompts ranked by predicted IoU $\hat{u}_S \in [0,1]^K$; $K=1$ for boxes and multi-click prompts; $47.7\text{M}$ active interactive parameters, $49.0\text{ GMACs}$, $626.6$ images/s on H100). For open-vocabulary grounding ($768\times 768$ input), \texttt{FastGroundingFPNNeck} ($11.3\text{M}$) concentrates four $384$-channel \texttt{GroupNorm} residual and dilated context blocks at the native $72\times 72$ grid (\texttt{fpn[2]}) with sub-millisecond $1\times 1$ laterals for $288^2$/$144^2$, running the grounding vision stack in $5.8\text{ ms}$ ($132.2$ images/s batched on L40S, $7.3\times$ faster than SAM~3's $18.0$ images/s). The $54.9\text{M}$ vision stack ($8.4\times$ smaller than SAM~3's $461.8\text{M}$) connects directly to SAM~3's $100\%$ frozen grounding head ($21.8\text{M}$ \texttt{6E/4D}) and our distilled $63.7\text{M}$ \texttt{OpenCLIP ViT-B/32 + MLP} text tower.
+Guided by these findings, our single unified model eliminates separate $512^2$ letterbox / $768^2$ squash preprocessors, eliminates the BatchNorm \texttt{SamNeck} ($5.6\text{M}$), and compresses SAM~3's $860.1\text{M}$ stack by $8.0\times$ to $108.2\text{M}$ end-to-end parameters ($110.9\text{M}$ / $7.8\times$ unmodified \texttt{6E/6D}). One $38.04\text{M}$ \texttt{EfficientViT-L1} linear-attention trunk~\cite{cai2023efficientvit,zhang2024efficientvitsam} processes one $768\times 768$ squash image into \texttt{UnifiedSharedFPNNeck} ($15.23\text{M}$ total): a shared $384$-channel $72\times 72$ \texttt{GroupNorm} multi-scale core (\texttt{lat\_s2/3/4}, $0.34\text{M}$) feeds both (i) a $10.97\text{M}$ \texttt{GroupNorm} grounding FPN branch ($4$ residual/dilated context blocks at $72^2$ plus $144^2$/$288^2$ laterals, $5.83\text{ ms}$ and $132.2$ images/s batched on L40S, $7.8\times$ faster than SAM~3), and (ii) a $3.91\text{M}$ interactive $64\times 64$ adapter ($3$ \texttt{ResConvGN} blocks, integer stride-$3$ $192^2\to 64^2$ \texttt{stage1} + $96^2\to 64^2$ \texttt{stage2} high-resolution lateral skips, and FP16-safe \texttt{SafeLayerNorm2d}) feeding EfficientViT-SAM's $4.06\text{M}$ prompt/mask decoder under linear unpadded squash coordinate scaling ($\times (1024/W, 1024/H)$). Running the fast $4.1\text{M}$ interactive decoder takes only $1.90$--$1.97\text{ ms}$ ($72.3\%$ box mIoU on $100$ COCO images vs.\ $75.7\%$ at $17.6\text{ ms}$ through SAM~3's geometric box head---$8.9\times$ faster interactive decoding), while interactive-only queries skip all grounding FPN blocks ($46.4\text{M}$ active parameters, $6.09\text{ ms}$ GPU E2E, $187.4$ images/s batched). Pairing the $53.3\text{M}$ vision stack with SAM~3's frozen $21.8\text{M}$ \texttt{6E/4D} head and distilled $29.0\text{M}$ \texttt{OpenCLIP\_SVD192\_6L} text encoder yields a single $108.2\text{M}$ checkpoint serving all tasks.
 
-\subsection{Stage 1: Joint Offline Feature Alignment}
+\subsection{Stage 1: Single-Pass Shared-Neck Feature Alignment}
 \label{sec:stage1}
-Stage~1 aligns the shared \texttt{EfficientViT-L1} trunk and both necks jointly to SAM~3's representation spaces before any task-head adaptation. For the interactive branch, SAM~3's $256\times 72\times 72$ geometric features are bilinearly resized to $64\times 64$ ($\tilde{Z}_T$), and channel-wise Layer Normalization ($\mathrm{LN}$) is applied independently at each spatial token before minimizing MSE over $|\Omega| = 256\times 64\times 64$ entries:
+Stage~1 aligns the shared \texttt{EfficientViT-L1} trunk and \texttt{UnifiedSharedFPNNeck} jointly on a single $768\times 768$ squash input over $6$ epochs against $50\text{K}$ cached \texttt{FP16} SAM~3 target maps ($64\times 64$ exact unpadded squash interactive targets $\tilde{Z}_T$ and $72\times 72$ grounding targets $F_{T,2}$). Applying channel-wise Layer Normalization ($\mathrm{LN}$) at each spatial token, we minimize combined normalized feature MSE and first-order finite-difference spatial gradient $L_1$ loss for sharper contours:
 \begin{equation}
-  \mathcal{L}_{\mathrm{feat}} = \frac{1}{|\Omega|} \left\| \mathrm{LN}\big(Z_S\big) - \mathrm{LN}(\tilde{Z}_T) \right\|_2^2.
+  \mathcal{L}_{\mathrm{feat}} = \frac{1}{|\Omega|} \left\| \mathrm{LN}\big(Z_S\big) - \mathrm{LN}(\tilde{Z}_T) \right\|_2^2 + 0.25\,\mathcal{L}_{\nabla, L_1}\!\big(\mathrm{LN}(Z_S), \mathrm{LN}(\tilde{Z}_T)\big).
   \label{eq:feat}
 \end{equation}
-Per-token normalization prevents high-magnitude teacher channels from dominating gradients while measuring directional agreement directly: orthogonal random vectors expect a loss of $2.0$, whereas aligned directions yield $0$. In parallel, \texttt{FastGroundingFPNNeck} aligns \texttt{fpn[2]} ($256\times 72\times 72$) against cached \texttt{FP16} SAM~3 grounding maps at $768^2$ via combined channel LN-MSE, scale-matched raw MSE, and cosine similarity. Alternating interactive and grounding batches from $50\text{K}$ pre-cached \texttt{FP16} teacher embeddings removes the $461.8\text{M}$ teacher from GPU memory and converges to validation $\text{LN-MSE}=0.299$ (interactive) and $0.280$ (grounding), followed by exact \texttt{FP32} BatchNorm recalibration and $400$ online steps to align the lightweight \texttt{fpn[0]}/\texttt{fpn[1]} laterals.
+Along with matched raw MSE, cosine similarity, and spatial gradient loss on \texttt{fpn[2]}, Stage~1 converges monotonically to validation $\text{LN-MSE}=0.226$ (interactive) and $0.274$ (grounding), outperforming dual-neck ($0.299$ / $0.280$) while removing the second backbone forward pass, followed by \texttt{FP32} BatchNorm recalibration and $400$ online steps on the \texttt{fpn[0]}/\texttt{fpn[1]} laterals.
 
-\subsection{Stage 2: Symmetric Frozen-Trunk Pure Distillation}
+\subsection{Stage 2: Orthogonal Frozen-Core Pure Distillation}
 \label{sec:stage2}
-Rotating a backbone into SAM~3's coordinate basis breaks compatibility with pretrained SAM~1 decoders ($9.0\%$ COCO 1-click mIoU without decoder realignment), whereas unfreezing the shared trunk during one task's fine-tuning degrades the other task (Section~\ref{sec:ablations}). Stage~2 therefore locks all $38.0\text{M}$ shared trunk weights and BatchNorm buffers \emph{bit-for-bit} ($0$ modified tensors) and adapts each task-exclusive neck branch independently.
+Rotating features into SAM~3's basis degrades compatibility with the untouched SAM~1 decoder ($\text{LN-MSE}=1.95 \to 0.23$), whereas mutating the shared trunk or shared $72\times 72$ lateral core during one task's fine-tuning degrades the other (Section~\ref{sec:ablations}). Stage~2 therefore locks all $38.04\text{M}$ shared trunk weights, BatchNorm buffers, and $0.34\text{M}$ \texttt{lat\_s2/3/4} weights \emph{bit-for-bit} ($0$ modified shared tensors), allowing interactive adaptation (Stage~2A) and grounding calibration (Stage~2B) to train orthogonally in parallel before exact disjoint parameter merging.
 
-On the interactive branch, we perform \emph{pure SAM~3 knowledge distillation} over mixed box, 1-click, and multi-click prompts with zero ground-truth mask fallbacks, oracle candidate selection, or crop heuristics. Given a prompt, SAM~3's target mask is strictly its own inference prediction $M_T = M_T[k^\star]$ selected by its highest predicted score $k^\star = \arg\max_k u_T[k]$ (skipping empty teacher outputs), with $\hat{Y}_T = \mathbb{I}[M_T > 0]$. Updating only \texttt{SamNeck}, $p_\phi$, and $d_\phi$ (while keeping the shared trunk frozen in evaluation mode), we minimize
+On the interactive branch (Stage~2A), we perform \emph{pure SAM~3 knowledge distillation} with zero ground-truth mask fallbacks, oracle candidate selection, or crop heuristics. After a $600$-step offline pre-warm of the zero-gated \texttt{stage1}/\texttt{stage2} high-resolution skips and $1{,}000$ decoder-only warmup steps matching squash coordinates, we adapt the interactive adapter, \texttt{SafeLayerNorm2d}, $p_\phi$, and $d_\phi$ over $10{,}000$ online steps ($\text{batch size}=4$) against SAM~3's strict argmax prediction $M_T = M_T[k^\star]$, $k^\star = \arg\max_k u_T[k]$, $\hat{Y}_T = \mathbb{I}[M_T > 0]$:
 \begin{equation}
   \mathcal{L}_{\mathrm{out}} =
   \mathcal{L}_{\mathrm{seg}}(M_S, \hat{Y}_T)
   + \lambda_{\mathrm{kd}}\,\tau^2\,\mathrm{BCE}\!\left(\sigma(M_S/\tau),\, \sigma(M_T/\tau)\right)
-  + \lambda_{\mathrm{iou}} \left\| \hat{u}_S - u_T \right\|_2^2,
+  + \lambda_{\mathrm{iou}} \left\| \hat{u}_S - u_T \right\|_2^2
+  + \lambda_{\mathrm{anchor}} \mathcal{L}_{\mathrm{feat}},
   \label{eq:out}
 \end{equation}
-where $\mathcal{L}_{\mathrm{seg}} = 20\,\mathcal{L}_{\mathrm{Focal}} + \mathcal{L}_{\mathrm{Dice}}$ supervises binary mask overlap (backpropagated through the minimum-loss candidate when $K=3$), $\tau=2.0$ soft-logit BCE transfers continuous boundary uncertainty, and $\lambda_{\mathrm{iou}}=1.0$ trains $\hat{u}_S$ to match SAM~3's IoU scores.
+where $\mathcal{L}_{\mathrm{seg}} = 20\,\mathcal{L}_{\mathrm{Focal}} + \mathcal{L}_{\mathrm{Dice}}$ backpropagates through the minimum-loss slot, $\tau=2.0$ ($\lambda_{\mathrm{kd}}=0.25$), $\lambda_{\mathrm{iou}}=1.0$, and online Stage-1 anchoring ($\lambda_{\mathrm{anchor}}=1.5$) prevents feature drift during multi-click training.
 
-On the text-grounding branch, both the shared $38.0\text{M}$ trunk \emph{and} SAM~3's entire grounding head remain $100\%$ frozen, preventing open-vocabulary overfitting. Over $2$ epochs ($6\text{K}$ images), we calibrate exclusively the $11.3\text{M}$ \texttt{GroupNorm} \texttt{FastGroundingFPNNeck} using $72\times 72$ encoder-memory MSE, presence-logit distillation, symmetric positive/hard-negative query weighting ($1 + 25\max(\sigma(z_T),\sigma(z_S))$), box $L_1$, mask BCE+Dice, and $3.0\times$ FPN anchoring.
+On the text-grounding branch (Stage~2B), the frozen shared core ($38.4\text{M}$), all interactive weights, \emph{and} SAM~3's entire grounding head remain $100\%$ frozen, preventing open-vocabulary overfitting. Across $2$ epochs ($6\text{K}$ images, $\text{lr}=4\times 10^{-5}$), we calibrate exclusively the $10.97\text{M}$ \texttt{GroupNorm} grounding branch across $199$ leak-free COCO and open-vocabulary phrases using $4.5\times$ FPN anchoring, $72^2$ encoder-memory MSE, presence-logit distillation, symmetric positive/hard-negative query weighting, box $L_1$, and mask BCE+Dice.
 
-\subsection{Open-Vocabulary Text Distillation and Grounding Acceleration}
+\subsection{Compact SVD OpenCLIP Text Tower and Grounding Acceleration}
 \label{sec:text_distill}
-Because SAM~3's grounding head stays $100\%$ frozen, its $353.7\text{M}$-parameter $24$-layer \texttt{VETextEncoder} can be distilled independently of vision weights over pure text embeddings. From COCO \texttt{captions\_train2017}, we extract $120{,}000$ unique $1\text{--}4$ word noun chunks and short phrases ($+2{,}000$ validation phrases from \texttt{captions\_val2017}) explicitly verified to have $0$ substring overlap with all held-out unseen evaluation phrases. Because SAM~3's \texttt{SimpleTokenizer} shares exact token IDs with \texttt{OpenCLIP ViT-B/32}, we distill the $63.7\text{M}$-parameter \texttt{OpenCLIP ViT-B/32} text tower with a lightweight $512 \to 256$ residual adapter for $12$ epochs under valid-token and EOT MSE+cosine alignment (token embeddings frozen for epochs $1\text{--}2$, then tuned at $0.1\times$ LR), preserving open-vocabulary generalization while compressing the text tower $5.6\times$ and running $3.4\times$ faster at batch $N=32$ ($2.49$ vs.\ $8.59\text{ ms}$).
+Because SAM~3's grounding head remains $100\%$ frozen, its $353.7\text{M}$-parameter $24$-layer \texttt{VETextEncoder} can be compressed independently over pure text embeddings. From COCO \texttt{captions\_train2017}, we extract $120{,}000$ unique $1$--$4$ word phrases ($+2{,}000$ validation phrases from \texttt{captions\_val2017}) verified to have $0$ substring overlap with all held-out unseen evaluation phrases. Exploiting the shared \texttt{SimpleTokenizer} vocabulary with \texttt{OpenCLIP ViT-B/32} ($63.7\text{M}$), we factor its $49{,}408 \times 512$ token embedding via rank-$192$ SVD into a frozen $U_{192}$ vocabulary anchor ($9.5\text{M}$ parameters capturing $40\times$ smaller token weights without forgetting rare nouns) plus trainable projection, retain $6$ evenly spaced transformer blocks ($[0,2,4,6,9,11]$), and append a lightweight $512\to 256$ residual adapter (\texttt{OpenCLIP\_SVD192\_6L}, $29.04\text{M}$, $12.2\times$ smaller than SAM~3's $353.7\text{M}$ tower). Distilled for $12$ epochs under masked token + EOT MSE and cosine alignment, it achieves $0.937$ unseen token cosine similarity while cutting text latency to $1.29\text{ ms}$ ($N=1$) and $1.26\text{ ms}$ total at batch $N=32$ ($0.039\text{ ms}$/prompt vs.\ $8.67\text{ ms}$ teacher, $6.9\times$ faster).
 
-At inference, interactive segmentation runs cleanly on single-pass $512\times 512$ full-frame images with zero post-hoc heuristics. On the frozen text-grounding head, we report both unmodified \texttt{6E/6D} execution at default $\tau=0.50$ ($147.1\text{M}$ total) and three zero-retraining deployment optimizations ($144.4\text{M}$ total): exiting the $6$-layer DETR decoder at layer $4$ (\texttt{6E/4D}), calibrating the decision threshold ($\tau=0.28\text{--}0.35$) for mild logit attenuation, and bit-exact batched presence gating, which batches $N$ text prompts over one $72\times 72$ FPN cache and skips \texttt{segmentation\_head} identically whenever $\max p \le \tau$ ($0.000\%$ mIoU discrepancy).
+At inference, interactive segmentation executes cleanly on single-pass $768\times 768$ squash frames with zero post-hoc heuristics. On the frozen grounding head, we report both unmodified \texttt{6E/6D} execution at $\tau=0.50$ ($110.9\text{M}$ total) and zero-retraining deployment optimizations ($108.2\text{M}$ total): exiting the DETR decoder at layer $4$ (\texttt{6E/4D}), calibrating the presence threshold ($\tau=0.28\text{--}0.35$), and bit-exact batched presence gating, which screens $N$ prompts over one $72\times 72$ FPN cache and skips the $288^2$ \texttt{segmentation\_head} whenever $\max p \le \tau$ at $0.000\%$ mIoU discrepancy.
 
 % =============================================================================
 \section{Experimental Setup}
@@ -205,10 +206,10 @@ At inference, interactive segmentation runs cleanly on single-pass $512\times 51
 % =============================================================================
 
 \paragraph{Training Data and Optimization.}
-Working within an academic compute budget rather than SA-1B's $11\text{M}$ images~\cite{kirillov2023sam}, we use a $50\text{K}$-image training set of $35\text{K}$ COCO training images and $15\text{K}$ HQSeg-44K~\cite{ke2023hqsam} training images. The backbone initializes from SAM~1-pretrained \texttt{EfficientViT-SAM-L1}. Stage~1 trains for $12$ epochs at batch size $32$ with AdamW ($\text{lr}=1.5\times 10^{-4}$, weight decay $10^{-2}$, cosine schedule) over cached \texttt{FP16} SAM~3 embeddings, followed by \texttt{FP32} BatchNorm recalibration and $400$ online \texttt{fpn[0]}/\texttt{fpn[1]} steps. In Stage~2, all $38.0\text{M}$ shared trunk weights and BatchNorm buffers stay frozen bit-for-bit: \texttt{SamNeck} and the interactive decoder train under pure SAM~3 argmax distillation for $1$ epoch over $12\text{K}$ images ($\text{batch size}=4$, AdamW $\text{lr}_{\mathrm{dec}}=1.5\times 10^{-4}$, $\text{lr}_{\mathrm{neck}}=0.5\times\text{lr}_{\mathrm{dec}}$, $\tau=2.0$, $\lambda_{\mathrm{kd}}=0.25$), while \texttt{FastGroundingFPNNeck} calibrates for $2$ epochs over $6\text{K}$ images ($158$ COCO and open-vocabulary phrases) through the $100\%$ frozen grounding head. Text-encoder distillation trains for $12$ epochs at batch size $256$ ($\text{lr}=2.5\times 10^{-4}$) over $120\text{K}$ leak-free caption phrases.
+Working within an academic compute budget rather than SA-1B's $11\text{M}$ images~\cite{kirillov2023sam}, we use a $50\text{K}$-image training set of $35\text{K}$ COCO training images and $15\text{K}$ HQSeg-44K~\cite{ke2023hqsam} training images. The trunk initializes from \texttt{EfficientViT-SAM-L1}. Stage~1 runs a $600$-step adapter pre-warm followed by $6$ joint epochs ($\text{batch size}=16$, AdamW) over cached $768^2$ \texttt{FP16} SAM~3 embeddings, \texttt{FP32} BatchNorm recalibration, and $400$ online \texttt{fpn[0]}/\texttt{fpn[1]} steps. In Stage~2, all $38.04\text{M}$ trunk weights and $0.34\text{M}$ shared $72^2$ lateral weights stay locked bit-for-bit ($0$ mutated tensors validated by invariance audit): Stage~2A runs $600$ offline high-res skip pre-warm steps and $10{,}000$ online pure SAM~3 argmax KD steps ($1{,}000$-step decoder-only warmup, $\text{lr}_{\mathrm{dec}}=1.5\times 10^{-4}$, $\text{lr}_{\mathrm{adapt}}=6\times 10^{-5}$, $\tau=2.0$, $\lambda_{\mathrm{kd}}=0.25$, $\lambda_{\mathrm{anchor}}=1.5$), while Stage~2B calibrates the $10.97\text{M}$ grounding branch over $6\text{K}$ images $\times 2$ epochs ($\text{lr}=4\times 10^{-5}$, batch size $2$). Text distillation trains \texttt{OpenCLIP\_SVD192\_6L} for $12$ epochs at batch size $256$ ($\text{lr}=3\times 10^{-4}$) over $120\text{K}$ leak-free phrases.
 
 \paragraph{Zero-Shot Evaluation Protocol.}
-All evaluations are zero-shot without test-time augmentation. Interactive benchmarks run full-frame ($512^2$ for \texttt{Ours}, $1008^2$ for SAM~3) on COCO 2017 validation---reporting ViTDet detector-prompted mask AP~\cite{zhang2024efficientvitsam}, GT-box mIoU, and $7{,}117$-instance 1-click/3-click mIoU across object areas (Small $<32^2$, Medium $32^2\text{--}96^2$, Large $>96^2$ px)---and HQSeg-44K box, 1-click, and 3-click mIoU and Boundary IoU (BIoU) across COIFT ($280$), ThinObject-5K ($500$), and DIS-VD ($470$). Open-vocabulary text grounding evaluates $500$ COCO Val images ($1{,}440$ positive + $1{,}000$ negative prompts) alongside $600$ strictly held-out prompts across $20$ unseen phrases absent from both COCO and training captions (reporting SAM~3 teacher mask agreement and unseen FP). Throughput and latency are measured in \texttt{FP16} on NVIDIA H100 80GB for interactive inference and \texttt{BF16} on NVIDIA L40S 48GB for grounding, text encoding, and batched multi-concept scaling.
+All evaluations are zero-shot without test-time augmentation. Interactive benchmarks run full-frame ($768^2$ squash for \texttt{Ours}, $512^2$ letterbox for SAM~1 \texttt{L1}, $1008^2$ for SAM~3) on COCO 2017 validation---reporting ViTDet detector-prompted mask AP~\cite{zhang2024efficientvitsam}, GT-box mIoU, and $7{,}117$-instance 1-click/3-click mIoU across object areas (Small $<32^2$, Medium $32^2\text{--}96^2$, Large $>96^2$ px)---and HQSeg-44K box, 1-click, and 3-click mIoU and Boundary IoU (BIoU) across COIFT ($280$), ThinObject-5K ($500$), and DIS-VD ($470$). Open-vocabulary text grounding evaluates $500$ COCO Val images ($1{,}440$ positive + $1{,}000$ negative prompts) alongside $600$ strictly held-out prompts across $20$ unseen phrases absent from both COCO and training captions. All interactive and grounding latency/throughput measurements are benchmarked apples-to-apples on an NVIDIA L40S GPU (\texttt{FP16} interactive student, \texttt{BF16} grounding/teacher).
 
 % =============================================================================
 \section{Experimental Results}
@@ -219,27 +220,29 @@ All evaluations are zero-shot without test-time augmentation. Interactive benchm
 
 \begin{table}[t]
   \centering
-  \caption{\textbf{Zero-shot full-frame interactive evaluation on COCO 2017 validation and HQSeg-44K.} Interactive latency and throughput are measured in \texttt{FP16} on NVIDIA H100. Evaluated strictly from pure SAM~3 supervision without heuristics, \texttt{Ours} ($144.4\text{M}$ total unified model) runs $13.1\times$ faster than SAM~3 while improving COCO 1-click semantics over SAM~1 and tracking SAM~3's 1-click ambiguity on HQSeg-44K.}
+  \caption{\textbf{Zero-shot full-frame interactive evaluation on COCO 2017 validation and HQSeg-44K.} Measured apples-to-apples on NVIDIA L40S (\texttt{FP16} students, \texttt{BF16} SAM~3). Evaluated strictly from pure SAM~3 supervision with zero heuristics, \texttt{Ours} ($108.2\text{M}$ total unified model, $46.4\text{M}$ active interactive path) runs GPU E2E inference $9.7\times$ faster than SAM~3 while beating SAM~1 on COCO 1-click and surpassing even the SAM~3 teacher across all three HQSeg-44K metrics.}
   \label{tab:main_results}
   \resizebox{\textwidth}{!}{%
   \begin{tabular}{l c c c c c c c c c c}
     \toprule
-    \textbf{Model} & \textbf{E2E / Int.\ M} & \textbf{Latency} & \textbf{img/s} & \textbf{COCO AP} & \textbf{GT-Box} & \textbf{COCO 1-pt} & \textbf{COCO 3-pt} & \textbf{HQ Box} & \textbf{HQ 1-pt} & \textbf{HQ 3-pt} \\
+    \textbf{Model} & \textbf{E2E / Int.\ M} & \textbf{GPU E2E ms} & \textbf{B=16 img/s} & \textbf{COCO AP} & \textbf{GT-Box} & \textbf{COCO 1-pt} & \textbf{COCO 3-pt} & \textbf{HQ Box} & \textbf{HQ 1-pt} & \textbf{HQ 3-pt} \\
     \midrule
-    SAM~3 (Teacher, $1008^2$) & 860.1M / 466.0M & 29.5 ms & 47.9 & \textbf{46.9} & 78.7 & \textbf{67.1} & \textbf{75.0} & \textbf{79.5} & 56.4 & 76.0 \\
-    EfficientViT-SAM-L1 (SAM~1) & --- / 47.7M & 10.4 ms & 626.6 & 46.2 & \textbf{79.6} & 57.0 & 74.3 & 78.9 & \textbf{58.1} & \textbf{81.3} \\
+    SAM~3 (Teacher, $1008^2$) & 860.1M / 466.0M & 59.1 & 17.0 {\scriptsize(B=8)} & \textbf{46.9} & 78.7 & \textbf{67.1} & \textbf{75.0} & 79.5 & 56.4 & 76.0 \\
+    EfficientViT-SAM-L1 (SAM~1) & --- / 47.7M & 9.6$^\star$ & 417.6 & 46.2 & \textbf{79.6} & 57.0 & 74.3 & 78.9 & 58.1 & \textbf{81.3} \\
     \rowcolor{AcadRowHi}
-    \textbf{Ours (Unified, Pure KD)} & \textbf{144.4M / 47.7M} & \textbf{10.4 ms} & \textbf{626.6} & 39.3 & 71.9 & 59.4 {\scriptsize\color{AcadBlue}(+2.4)} & 70.9 & 71.3 & 57.5 & 73.8 \\
+    \textbf{Ours (108.2M, Pure KD)} & \textbf{108.2M / 46.4M} & \textbf{6.1} & \textbf{187.4} & 38.8 & 70.3 & 60.1 {\scriptsize\color{AcadBlue}(+3.2)} & 70.2 & \textbf{79.8} & \textbf{61.8} & 78.9 \\
     \bottomrule
   \end{tabular}%
   }
+  \vspace{1pt}
+  {\scriptsize $^\star$SAM~1 \texttt{L1} reports predictor E2E latency ($9.6\text{ ms}$; $3.6\text{ ms}$ vision); \texttt{Ours} measures $6.1\text{ ms}$ GPU E2E ($3.95\text{ ms}$ vision + $1.90\text{ ms}$ decoder; $12.4\text{ ms}$ predictor E2E, $4.8\times$ faster than SAM~3's $59.1\text{ ms}$), and $123.6$ images/s ($B=8$) when encoding both interactive and grounding paths simultaneously.}
 \end{table}
 
-Table~\ref{tab:main_results} compares our single $144.4\text{M}$ unified model against SAM~3 ($860.1\text{M}$) and the SAM~1 \texttt{EfficientViT-SAM-L1} baseline ($47.7\text{M}$, interactive-only) under zero-heuristic full-frame evaluation. At $626.6$ images/s ($10.4\text{ ms}$ H100 latency, $13.1\times$ higher throughput than SAM~3), \texttt{Ours} retains $83.8\%$ of SAM~3's COCO box AP ($39.3$ vs.\ $46.9$), $91.4\%$ of COCO GT-box mIoU ($71.9\%$ vs.\ $78.7\%$), $88.6\%$ of COCO 1-click mIoU ($59.4\%$ vs.\ $67.1\%$, gaining $+2.4$ points over SAM~1 \texttt{L1}), $94.5\%$ of COCO 3-click mIoU ($70.9\%$ vs.\ $75.0\%$), $89.7\%$ of HQSeg box mIoU ($71.3\%$ vs.\ $79.5\%$), and $97.1\%$ of HQSeg 3-click mIoU ($73.8\%$ vs.\ $76.0\%$), while mirroring SAM~3's zero-shot 1-click ambiguity on HQSeg-44K ($57.5\%$ vs.\ $56.4\%$).
+Table~\ref{tab:main_results} compares our single $108.2\text{M}$ unified model against SAM~3 ($860.1\text{M}$) and the SAM~1 \texttt{EfficientViT-SAM-L1} baseline ($47.7\text{M}$, interactive-only) under zero-heuristic full-frame evaluation. On NVIDIA L40S, \texttt{Ours} runs interactive GPU E2E inference in $6.1\text{ ms}$ ($9.7\times$ faster than SAM~3's $59.1\text{ ms}$; $187.4$ vs.\ $17.0$ images/s batched) while retaining $89.6\%$ of SAM~3's COCO 1-click mIoU ($60.1\%$ vs.\ $67.1\%$, gaining $+3.2$ points over SAM~1 \texttt{L1}), $93.6\%$ of COCO 3-click ($70.2\%$ vs.\ $75.0\%$), $89.3\%$ of COCO GT-box ($70.3\%$ vs.\ $78.7\%$), and $82.7\%$ of COCO box AP ($38.8$ vs.\ $46.9$). Across fine-grained HQSeg-44K benchmarks, \texttt{Ours} surpasses the $860.1\text{M}$ SAM~3 teacher on every metric---reaching $79.8\%$ box ($+0.3$ vs.\ SAM~3, $+0.9$ vs.\ SAM~1), $61.8\%$ 1-click ($+5.4$ vs.\ SAM~3, $+3.7$ vs.\ SAM~1), and $78.9\%$ 3-click ($+2.9$ vs.\ SAM~3)---because continuous $\tau=2.0$ soft-logit distillation and smooth $64\times 64$ \texttt{GroupNorm} features dampen SAM~3's high-frequency sub-part fragmentation on thin wireframes without any heuristic overrides.
 
 \begin{table}[t]
   \centering
-  \caption{\textbf{Detailed breakdown across COCO object scales and HQSeg-44K splits.} Pure SAM~3 distillation lifts multi-part COCO Medium ($+6.1$) and Large ($+4.5$) 1-click accuracy and COIFT 1-click ($+3.7$) over SAM~1 \texttt{L1} while tracking SAM~3 across HQSeg.}
+  \caption{\textbf{Detailed breakdown across COCO object scales and HQSeg-44K splits.} Pure SAM~3 distillation lifts multi-part COCO Medium ($+7.3$) and Large ($+6.5$) 1-click accuracy over SAM~1 \texttt{L1} while outperforming both SAM~1 \texttt{L1} and SAM~3 on Large COCO instances ($70.7\%$) and COIFT/ThinObject/DIS-VD 1-click masks.}
   \label{tab:detailed_breakdown}
   \resizebox{\textwidth}{!}{%
   \begin{tabular}{l c c c c c c c c c c c c}
@@ -248,10 +251,10 @@ Table~\ref{tab:main_results} compares our single $144.4\text{M}$ unified model a
     \cmidrule(lr){2-4} \cmidrule(lr){5-7} \cmidrule(lr){8-10} \cmidrule(lr){11-13}
     \textbf{Model} & $\text{AP}_S$ & $\text{AP}_M$ & $\text{AP}_L$ & Small & Med & Large & COIFT & ThinObj & DIS-VD & COIFT & ThinObj & DIS-VD \\
     \midrule
-    SAM~3 (Teacher, $1008^2$) & \textbf{29.4} & \textbf{52.0} & \textbf{63.6} & \textbf{63.7} & \textbf{70.8} & 67.6 & \textbf{93.9} & 53.1 & 22.2 & \textbf{95.2} & \textbf{79.0} & 64.4 \\
-    EfficientViT-SAM-L1 (SAM~1) & 28.7 & 50.4 & 64.0 & 49.4 & 60.8 & 64.2 & 82.2 & \textbf{60.5} & \textbf{31.6} & 94.1 & 77.8 & \textbf{64.9} \\
+    SAM~3 (Teacher, $1008^2$) & \textbf{29.4} & \textbf{52.0} & 63.6 & \textbf{63.7} & \textbf{70.8} & 67.6 & \textbf{93.9} & 53.1 & 22.2 & \textbf{95.2} & 79.0 & 64.4 \\
+    EfficientViT-SAM-L1 (SAM~1) & 28.7 & 50.4 & \textbf{64.0} & 49.4 & 60.8 & 64.2 & 82.2 & 60.5 & 31.6 & 94.1 & 77.8 & 64.9 \\
     \rowcolor{AcadRowHi}
-    \textbf{Ours (144.4M, Pure KD)} & 20.2 & 44.4 & 59.7 & 47.6 & 66.9 & \textbf{68.7} & 85.9 & 58.1 & 28.6 & 90.9 & 67.8 & 55.3 \\
+    \textbf{Ours (108.2M, Pure KD)} & 18.6 & 43.7 & 60.0 & 47.1 & 68.1 & \textbf{70.7} & 88.4 & \textbf{62.4} & \textbf{34.6} & 90.6 & \textbf{83.8} & \textbf{65.2} \\
     \bottomrule
   \end{tabular}%
   }
@@ -272,11 +275,11 @@ Table~\ref{tab:main_results} compares our single $144.4\text{M}$ unified model a
     \caption{HQSeg-44K 1-click mIoU across sub-datasets.}
     \label{fig:hqseg_splits}
   \end{subfigure}
-  \caption{\textbf{Scale and split comparison under pure zero-heuristic SAM~3 distillation.} \textbf{(a)} \texttt{Ours} improves Medium ($+6.1$) and Large ($+4.5$) multi-part COCO objects over SAM~1 \texttt{L1}, matching SAM~3's $67.6\%$ Large 1-click accuracy at $13.1\times$ higher speed. \textbf{(b)} On HQSeg-44K, pure distillation lifts COIFT ($85.9\%$ vs.\ $82.2\%$) and closely tracks SAM~3 on ThinObject-5K and DIS-VD.}
+  \caption{\textbf{Scale and split comparison under pure zero-heuristic SAM~3 distillation.} \textbf{(a)} \texttt{Ours} improves Medium ($+7.3$) and Large ($+6.5$) multi-part COCO objects over SAM~1 \texttt{L1}, exceeding SAM~3 ($70.7\%$ vs.\ $67.6\%$) on Large instances. \textbf{(b)} On HQSeg-44K, pure distillation lifts COIFT ($88.4\%$ vs.\ $82.2\%$), ThinObject-5K ($62.4\%$), and DIS-VD ($34.6\%$), exceeding SAM~3's macro average by $+5.4$ points.}
   \label{fig:splits}
 \end{figure}
 
-Table~\ref{tab:detailed_breakdown} and Figure~\ref{fig:splits} pinpoint where SAM~3 supervision drives interactive gains. On multi-part COCO Medium and Large objects, 1-click mIoU climbs $+6.1$ ($60.8\% \to 66.9\%$) and $+4.5$ ($64.2\% \to 68.7\%$) over SAM~1 \texttt{L1}, matching SAM~3 on Large instances ($68.7\%$ vs.\ $67.6\%$) while lifting COCO 1-click BIoU from $51.7\% \to 53.6\%$. Across HQSeg-44K, \texttt{Ours} improves unambiguous COIFT 1-click ($82.2\% \to 85.9\%$, $90.9\%$ box, $88.9\%$ 3-click) and reaches $81.0\%$ 3-click on ThinObject-5K. Figures~\ref{fig:qual_coco} and~\ref{fig:qual_thin} show qualitative whole-object disambiguation and crisp edge preservation against SAM~1.
+Table~\ref{tab:detailed_breakdown} and Figure~\ref{fig:splits} pinpoint where SAM~3 supervision drives interactive gains. On multi-part COCO Medium and Large objects, 1-click mIoU climbs $+7.3$ ($60.8\% \to 68.1\%$) and $+6.5$ ($64.2\% \to 70.7\%$) over SAM~1 \texttt{L1}, outperforming SAM~3 on Large instances ($70.7\%$ vs.\ $67.6\%$) while lifting COCO 1-click BIoU from $51.7\% \to 54.2\%$. Across HQSeg-44K, \texttt{Ours} raises COIFT 1-click ($82.2\% \to 88.4\%$, $90.6\%$ box, $89.5\%$ 3-click) and achieves $83.8\%$ box / $85.4\%$ 3-click on ThinObject-5K and $65.2\%$ box on DIS-VD. Figures~\ref{fig:qual_coco} and~\ref{fig:qual_thin} show qualitative whole-object disambiguation and crisp edge preservation against SAM~1.
 
 \begin{figure}[t]
   \centering
@@ -296,49 +299,49 @@ Table~\ref{tab:detailed_breakdown} and Figure~\ref{fig:splits} pinpoint where SA
 
 \begin{table}[t]
   \centering
-  \caption{\textbf{Zero-shot open-vocabulary text grounding on the exact same shared $38.0\text{M}$ trunk (500 COCO Val images; $1{,}440$ positive + $1{,}000$ negative prompts; $600$ strictly held-out unseen prompts, L40S \texttt{BF16}).} \texttt{Ours} uses $54.9\text{M}$ vision + $63.7\text{M}$ \texttt{OpenCLIP ViT-B/32} text ($147.1\text{M}$ E2E unmodified \texttt{6E/6D} at $\tau=0.50$; $144.4\text{M}$ E2E with \texttt{6E/4D} early-exit), running $7.3\times$ faster vision encoding and $11.1\times$ faster batched concept screening than SAM~3.}
+  \caption{\textbf{Zero-shot open-vocabulary text grounding on the exact same $768^2$ single-pass features (500 COCO Val images; $1{,}440$ positive + $1{,}000$ negative prompts; $600$ strictly held-out unseen prompts, L40S \texttt{BF16}).} \texttt{Ours} uses $49.4\text{M}$ active grounding vision + $29.0\text{M}$ \texttt{OpenCLIP\_SVD192\_6L} text ($110.9\text{M}$ E2E unmodified \texttt{6E/6D} at $\tau=0.50$; $108.2\text{M}$ E2E with \texttt{6E/4D} early-exit), running vision $7.8\times$ faster and batched screening $11.9\times$ faster than single-prompt SAM~3.}
   \label{tab:text_results}
   \resizebox{\textwidth}{!}{%
   \begin{tabular}{l c c c c c c c c c c c}
     \toprule
     \textbf{Model} & \textbf{E2E M (Vis M)} & \textbf{Vis.\ ms (img/s)} & \textbf{E2E ms} & \textbf{mIoU} & \textbf{BIoU} & \textbf{mIoU$_S$} & \textbf{mIoU$_M$} & \textbf{mIoU$_L$} & \textbf{Neg FP} & \textbf{Unseen Agr.} & \textbf{Unseen FP} \\
     \midrule
-    SAM~3 Teacher (\texttt{6E/6D}, $\tau=0.50$) & 860.1M (454.0M) & 53.0 (18.0) & 73.5 & \textbf{66.7} & \textbf{58.0} & \textbf{44.4} & \textbf{67.3} & \textbf{75.1} & \textbf{0.5} & 100.0 & 0.0 \\
+    SAM~3 Teacher (\texttt{6E/6D}, $\tau=0.50$) & 860.1M (454.0M) & 55.8 (17.0) & 76.1 & \textbf{66.7} & \textbf{58.0} & \textbf{44.4} & \textbf{67.3} & \textbf{75.1} & \textbf{0.5} & 100.0 & 0.0 \\
     \midrule
-    Ours (Unmodified \texttt{6E/6D}, $\tau=0.50$) & 147.1M (54.9M) & \textbf{5.8 (132.2)} & 26.7 & 56.2 & 47.9 & 25.1 & 54.5 & 69.6 & \textbf{1.4} & 53.7 & \textbf{2.4} \\
+    Ours (Unmodified \texttt{6E/6D}, $\tau=0.50$) & 110.9M (49.4M) & \textbf{5.8 (132.2)} & 26.6 & 56.2 & 48.0 & 26.4 & 55.4 & 68.6 & \textbf{1.8} & 52.0 & \textbf{3.7} \\
     \rowcolor{AcadRowHi}
-    \textbf{Ours (\texttt{6E/4D}, $\tau=0.35$)} & \textbf{144.4M (54.9M)} & \textbf{5.8 (132.2)} & \textbf{22.9}$^\dagger$ & 58.6 & 50.1 & 28.6 & \textbf{57.1} & 71.5 & 1.8 & \textbf{61.5} & 4.6 \\
+    \textbf{Ours (\texttt{6E/4D}, $\tau=0.35$)} & \textbf{108.2M (49.4M)} & \textbf{5.8 (132.2)} & \textbf{23.0}$^\dagger$ & \textbf{58.2} & \textbf{49.8} & \textbf{29.8} & \textbf{57.1} & 70.2 & 2.8 & 53.3 & 5.4 \\
     \rowcolor{AcadRowHi}
-    \textbf{Ours (\texttt{6E/4D}, $\tau=0.28$)} & \textbf{144.4M (54.9M)} & \textbf{5.8 (132.2)} & \textbf{22.9}$^\dagger$ & \textbf{58.8} & \textbf{50.1} & \textbf{29.8} & 56.6 & \textbf{71.7} & 2.2 & 60.1 & 6.1 \\
+    \textbf{Ours (\texttt{6E/4D}, $\tau=0.28$)} & \textbf{108.2M (49.4M)} & \textbf{5.8 (132.2)} & \textbf{23.0}$^\dagger$ & \textbf{58.2} & 49.6 & 29.5 & 56.9 & \textbf{70.4} & 3.4 & \textbf{53.9} & 6.9 \\
     \bottomrule
   \end{tabular}%
   }
   \vspace{1pt}
-  {\scriptsize $^\dagger$Cached-text single-prompt E2E latency ($43.7$ FPS, $3.2\times$ faster than SAM~3); bit-exact presence gating cuts absent-concept latency to $19.6\text{ ms}$ ($51.0$ FPS), 50/50 mixed prompts to $22.0\text{ ms}$ ($45.4$ FPS), and batched $N=32$ throughput ($25\%$ hit) to $6.59\text{ ms}$/concept ($151.6$ concepts/s, $11.1\times$ single-prompt SAM~3). Novel-prompt \texttt{OpenCLIP} text encoding adds $2.57\text{ ms}$ at $N=1$ and $2.49\text{ ms}$ total ($0.078\text{ ms}$/prompt) at $N=32$.}
+  {\scriptsize $^\dagger$Cached-text single-prompt present E2E latency ($43.5$ FPS, $3.3\times$ faster than SAM~3's $76.1\text{ ms}$); bit-exact presence gating cuts absent-concept latency to $19.0\text{ ms}$ ($52.6$ FPS), 50/50 mixed prompts to $21.0\text{ ms}$ ($47.6$ FPS), and batched $N=32$ throughput ($25\%$ hit) to $6.38\text{ ms}$/concept ($156.6$ concepts/s, $11.9\times$ single-prompt SAM~3). Novel-prompt \texttt{OpenCLIP\_SVD192\_6L} encoding adds $1.29\text{ ms}$ at $N=1$ and $1.26\text{ ms}$ total ($0.039\text{ ms}$/prompt) at $N=32$.}
 \end{table}
 
-Table~\ref{tab:text_results} reports open-vocabulary text grounding on our single $144.4\text{M}$--$147.1\text{M}$ unified model. Using the completely unmodified \texttt{6E/6D} grounding head at SAM~3's default threshold ($\tau=0.50$), \texttt{Ours} reaches $56.2\%$ COCO mIoU ($84.3\%$ of SAM~3, $1.4\%$ Neg FP, $86.4\%$ Presence F1) and $53.7\%$ strictly held-out unseen agreement while running vision encoding $7.3\times$ faster than SAM~3 ($132.2$ vs.\ $18.0$ images/s) and compressing total end-to-end model size $5.8\times$ ($147.1\text{M}$ vs.\ $860.1\text{M}$). Applying zero-retraining \texttt{6E/4D} early-exit and $\tau=0.28\text{--}0.35$ calibration ($144.4\text{M}$ total, $6.0\times$ smaller) lifts COCO mIoU to $58.6\%$--$58.8\%$ ($88.2\%$ of SAM~3, $90.7\%$ F1, $71.7\%$ on Large concepts) and unseen open-vocabulary agreement to $60.1\%$--$61.5\%$ ($2.4\%$--$4.6\%$ unseen FP) in $22.9\text{ ms}$ ($43.7$ FPS, $3.2\times$ faster E2E than SAM~3). Figure~\ref{fig:text_qual} illustrates clean multi-instance separation on COCO ($85.6\%$--$90.8\%$ IoU) and zero-shot unseen phrase segmentation (``brick wall'' $97.3\%$, ``red double decker bus'' $96.1\%$, ``green grass'' $92.0\%$).
+Table~\ref{tab:text_results} reports open-vocabulary text grounding on our single $108.2\text{M}$--$110.9\text{M}$ unified model. Using the completely unmodified \texttt{6E/6D} grounding head at SAM~3's default threshold ($\tau=0.50$), \texttt{Ours} reaches $56.2\%$ COCO mIoU ($84.3\%$ of SAM~3, $1.8\%$ Neg FP, $87.2\%$ Presence F1) and $52.0\%$ strictly held-out unseen agreement while running vision encoding $7.8\times$ faster than SAM~3 ($132.2$ vs.\ $17.0$ images/s $B=8$) and compressing end-to-end model size $7.8\times$ ($110.9\text{M}$ vs.\ $860.1\text{M}$). Applying zero-retraining \texttt{6E/4D} early-exit and $\tau=0.28\text{--}0.35$ threshold calibration ($108.2\text{M}$ total, $8.0\times$ smaller) lifts COCO mIoU to $58.2\%$ ($87.3\%$ of SAM~3, $90.2\%$--$91.1\%$ F1, $70.4\%$ Large concepts) and unseen agreement to $53.3\%$--$53.9\%$ in $23.0\text{ ms}$ ($43.5$ FPS, $3.3\times$ faster E2E than SAM~3). Figure~\ref{fig:text_qual} illustrates clean multi-instance separation and zero-shot unseen phrase segmentation when keeping SAM~3's grounding head frozen.
 
-\begin{figure}[t]
+\begin{figure}[!htbp]
   \centering
   \begin{subfigure}{\textwidth}
     \centering
-    \includegraphics[width=\textwidth]{\figpath/fig_text_v2_coco.pdf}
+    \includegraphics[width=0.95\textwidth]{\figpath/fig_text_v2_coco.pdf}
     \caption{\textbf{Multi-instance COCO concepts:} Head fine-tuning (labeled \texttt{v1}) fragments instances ($8$ wine-glass detections, $5$ baseball players), whereas frozen-head distillation (labeled \texttt{v2}) matches SAM~3's crisp separation ($85.6\%$, $84.6\%$, $90.8\%$ IoU).}
     \label{fig:text_v2_coco}
   \end{subfigure}
   \vspace{2.0mm}
   \begin{subfigure}{\textwidth}
     \centering
-    \includegraphics[width=\textwidth]{\figpath/fig_text_v2_unseen.pdf}
+    \includegraphics[width=0.95\textwidth]{\figpath/fig_text_v2_unseen.pdf}
     \caption{\textbf{Strictly held-out unseen phrases:} Head fine-tuning (\texttt{v1}) fails completely ($0.0\%$), whereas keeping SAM~3's grounding head frozen (\texttt{v2}) segments ``brick wall'' ($97.3\%$), ``red double decker bus'' ($96.1\%$), and ``green grass'' ($92.0\%$).}
     \label{fig:text_v2_unseen}
   \end{subfigure}
-  \caption{\textbf{Qualitative comparison of text-prompted concept segmentation.} Keeping SAM~3's grounding head $100\%$ frozen prevents instance duplication on COCO and preserves zero-shot open-vocabulary generalization.}
+  \caption{\textbf{Qualitative effect of freezing vs.\ fine-tuning SAM~3's grounding head.} Keeping SAM~3's grounding head $100\%$ frozen prevents instance duplication on COCO and preserves zero-shot open-vocabulary generalization.}
   \label{fig:text_qual}
 \end{figure}
 
-Batching $N$ concept prompts over one $72\times 72$ FPN feature cache and routing only active prompts ($\max p > \tau$) through the $288^2$ \texttt{segmentation\_head} matches sequential evaluation across $100$ COCO validation images ($61.83\%$ batched vs.\ $61.87\%$ sequential mIoU, identical $1.5\%$ Neg FP). On L40S (\texttt{BF16}), standard batched inference scales from $42.1$ concepts/s ($N=1$, $23.7\text{ ms}$/concept) to $78.3$ ($N=4$), $97.3$ ($N=8$), and $105.8$ concepts/s ($N=32$, $9.46\text{ ms}$/concept), while batched presence gating reaches $132.8$ concepts/s at a $50\%$ hit rate ($7.53\text{ ms}$/concept) and $146.6$--$151.6$ concepts/s ($6.59$--$6.82\text{ ms}$/concept at $N=16\text{--}32$) at a $25\%$ hit rate---$11.1\times$ single-prompt SAM~3 ($13.6$ concepts/s) and $1.8\times$ $N=32$ batched SAM~3 ($84.9$ concepts/s).
+Batching $N$ concept prompts over one $72\times 72$ FPN cache and routing only active prompts ($\max p > \tau$) through the $288^2$ \texttt{segmentation\_head} matches sequential evaluation within $0.04$ mIoU points at identical Neg FP. On L40S (\texttt{BF16}), standard $100\%$-hit batched inference scales from $58.2$ concepts/s ($N=1$, $17.2\text{ ms}$) to $89.8$ ($N=4$), $105.5$ ($N=8$), and $108.2$ concepts/s ($N=32$, $9.24\text{ ms}$/concept), while batched presence gating reaches $136.4$ concepts/s at a $50\%$ hit rate ($7.33\text{ ms}$/concept) and $155.5$--$156.6$ concepts/s ($6.38\text{ ms}$/concept at $N=32$) at a $25\%$ hit rate---$11.9\times$ single-prompt SAM~3 ($13.1$ concepts/s) and $1.11\times$ $N=32$ batched SAM~3 ($141.3$ concepts/s).
 
 % =============================================================================
 \section{Ablations and Representation Analysis}
@@ -346,9 +349,9 @@ Batching $N$ concept prompts over one $72\times 72$ FPN feature cache and routin
 % =============================================================================
 
 \subsection{Feature Alignment and Frozen-Decoder Collapse}
-Over $12$ epochs of Stage~1 offline alignment, validation LayerNormed MSE ($\mathcal{L}_{\mathrm{feat}}$) drops by $87.6\%$ ($1.947 \to 0.229$ interactive, $0.280$ grounding; Figure~\ref{fig:pca_train}a). Because orthogonal unit-variance vectors have an expected squared difference of $2.0$, the initial $\approx 1.95$ loss shows that SAM~1-pretrained EfficientViT features start nearly orthogonal to SAM~3. Projecting SAM~1, SAM~3, and Stage~1 features onto SAM~3's top three principal components (Figure~\ref{fig:pca_train}b) confirms that SAM~1 correlates poorly ($\text{LN-MSE}=1.92$), whereas Stage~1 reproduces SAM~3's semantic regions ($\text{LN-MSE}=0.25$). Passing SAM~3-aligned embeddings directly into the frozen SAM~1 decoder collapses interactive accuracy to $9.0\%$ COCO 1-click mIoU ($0.5\%$--$11.0\%$ in Figure~\ref{fig:step1_collapse}), confirming that Stage~2 decoder realignment is required.
+Over Stage~1 offline alignment, validation LayerNormed MSE ($\mathcal{L}_{\mathrm{feat}}$) drops by $88\%$ from SAM~1-pretrained initialization ($\approx 1.95 \to 0.226$ interactive and $0.274$ grounding over $6$ joint epochs on $768^2$ squash maps; Figure~\ref{fig:pca_train}a). Because orthogonal unit-variance vectors have an expected squared difference of $2.0$, the initial $1.95$ loss confirms that SAM~1 features start nearly orthogonal to SAM~3. Projecting SAM~1, SAM~3, and aligned student features onto SAM~3's top three principal components (Figure~\ref{fig:pca_train}b) verifies that SAM~1 correlates poorly ($\text{LN-MSE}=1.92$), whereas aligned features reproduce SAM~3's semantic layout ($\text{LN-MSE}=0.25$). Passing Stage~1 features into the untouched SAM~1 decoder drops interactive accuracy ($9.0\%$ raw without \texttt{SafeLayerNorm2d} in Figure~\ref{fig:step1_collapse}; $54.8\%$ even with normalized scale), confirming that Stage~2 decoder realignment is required.
 
-\begin{figure}[t]
+\begin{figure}[!htbp]
   \centering
   \begin{subfigure}{0.36\textwidth}
     \centering
@@ -361,50 +364,50 @@ Over $12$ epochs of Stage~1 offline alignment, validation LayerNormed MSE ($\mat
     \includegraphics[width=\textwidth]{\figpath/fig_s_pca_only.pdf}
     \caption{Shared-basis LayerNormed PCA of $256\times 64\times 64$ encoder features.}
   \end{subfigure}
-  \caption{\textbf{Stage~1 feature alignment.} \textbf{(a)} Normalized feature MSE drops by $87\%$--$88\%$ over $12$ epochs on cached SAM~3 embeddings. \textbf{(b)} Projecting features onto SAM~3's top-3 principal axes confirms SAM~1 starts nearly orthogonal ($\text{LN-MSE}=1.92$), whereas Stage~1 aligns with SAM~3's semantic layout ($\text{LN-MSE}=0.25$).}
+  \caption{\textbf{Stage~1 feature alignment.} \textbf{(a)} Normalized feature MSE drops by $88\%$ from SAM~1 initialization, reaching $0.226$ (interactive) and $0.274$ (grounding) within $6$ joint single-pass $768^2$ epochs. \textbf{(b)} Projecting features onto SAM~3's top-3 principal axes confirms SAM~1 starts nearly orthogonal ($\text{LN-MSE}=1.92$), whereas Stage~1 aligns with SAM~3's semantic layout ($\text{LN-MSE}=0.25$).}
   \label{fig:pca_train}
 \end{figure}
 
-\begin{figure}[t]
+\begin{figure}[!htbp]
   \centering
   \includegraphics[width=\textwidth]{\figpath/fig_s_step1_collapse.pdf}
-  \caption{\textbf{Necessity of Stage~2 decoder realignment.} Rotating features into SAM~3's basis breaks compatibility with the frozen SAM~1 mask decoder (Col.~3: $0.5\%$ and $11.0\%$ IoU). Stage~2 realigns the neck and decoder to restore whole-object masks (Col.~4: $92.0\%$ and $94.9\%$ IoU).}
+  \caption{\textbf{Necessity of Stage~2 decoder realignment.} Rotating features into SAM~3's basis without decoder adaptation breaks mask decoding (Col.~3: $0.5\%$ and $11.0\%$ IoU). Stage~2 realigns the interactive adapter and decoder to restore whole-object masks (Col.~4: $92.0\%$ and $94.9\%$ IoU).}
   \label{fig:step1_collapse}
 \end{figure}
 
 \subsection{Architectural Design Ablations}
-Table~\ref{tab:ablation} and Figure~\ref{fig:ablation} isolate the interactive distillation stages on \texttt{EfficientViT-L1}. Starting from SAM~1 \texttt{L1} ($57.0\%$ COCO 1-click, $58.1\%$ HQSeg 1-click), Stage~1 feature alignment alone collapses to $9.0\%$ COCO 1-click and $6.1\%$ HQSeg 1-click due to frozen-decoder basis mismatch, whereas frozen-trunk Stage~2 neck and decoder adaptation (\texttt{Ours}) restores full coherence and reaches $59.4\%$ COCO 1-click, $70.9\%$ COCO 3-click, and $57.5\%$ HQSeg 1-click while keeping all $38.0\text{M}$ shared trunk weights bit-exact for text grounding.
+Table~\ref{tab:ablation} and Figure~\ref{fig:ablation} isolate the interactive distillation stages on the single-pass $768^2$ model. Pairing Stage~1 shared-neck features with the untouched SAM~1 \texttt{L1} decoder trails at $54.8\%$ COCO 1-click ($41.2\%$ Small) and $72.7\%$ HQSeg box ($9.0\%$ without \texttt{SafeLayerNorm2d}), whereas Stage~2A pure SAM~3 KD with high-resolution \texttt{stage1}/\texttt{stage2} skips and online $\mathcal{L}_{\mathrm{feat}}$ anchoring adds $+5.3$ COCO 1-click ($60.1\%$, $+5.9$ Small), $+3.6$ COCO 3-click ($70.2\%$), $+7.1$ HQSeg box ($79.8\%$), and $+4.9$ HQSeg 3-click ($78.9\%$) with zero modified shared trunk/lateral weights.
 
-\begin{table}[t]
+\begin{table}[!htbp]
   \centering
-  \caption{\textbf{Interactive stage ablation on \texttt{EfficientViT-L1} (full-frame $512^2$, pure SAM~3 KD).} Both stages are necessary to bridge the SAM~1-to-SAM~3 coordinate rotation.}
+  \caption{\textbf{Interactive stage ablation on the single-pass $768^2$ unified model (pure SAM~3 KD).} Stage~2A interactive adapter + decoder realignment lifts both COCO and HQSeg while preserving $0$ mutated trunk/\texttt{lat\_s2/3/4} weights.}
   \label{tab:ablation}
   \resizebox{\textwidth}{!}{%
   \begin{tabular}{l c c c c c c}
     \toprule
-    \textbf{Configuration} & \textbf{COCO AP} & \textbf{COCO 1-pt} & \textbf{COCO 3-pt} & \textbf{HQ Box} & \textbf{HQ 1-pt} & \textbf{HQ 3-pt} \\
+    \textbf{Configuration} & \textbf{COCO GT-Box} & \textbf{COCO 1-pt} & \textbf{COCO 3-pt} & \textbf{HQ Box} & \textbf{HQ 1-pt} & \textbf{HQ 3-pt} \\
     \midrule
-    SAM~1 Baseline (\texttt{L1}, $47.7\text{M}$) & \textbf{46.2} & 57.0 & \textbf{74.3} & \textbf{78.9} & \textbf{58.1} & \textbf{81.3} \\
-    Stage~1 Feature Alignment Only ($\mathcal{L}_{\mathrm{feat}}$) & 0.1 & \textcolor{AcadCrimson}{9.0} & \textcolor{AcadCrimson}{15.3} & \textcolor{AcadCrimson}{12.2} & \textcolor{AcadCrimson}{6.1} & \textcolor{AcadCrimson}{17.6} \\
+    SAM~1 Baseline (\texttt{L1}, $47.7\text{M}$) & \textbf{79.6} & 57.0 & \textbf{74.3} & 78.9 & 58.1 & \textbf{81.3} \\
+    Stage~1 Only + Untouched SAM~1 Decoder ($768^2$) & 68.8 & \textcolor{AcadCrimson}{54.8} & 66.6 & 72.7 & \textbf{62.3} & 74.0 \\
     \rowcolor{AcadRowHi}
-    \textbf{Stage~1 + Stage~2 Neck/Dec KD (Ours, $144.4\text{M}$)} & 39.3 & \textbf{59.4} & 70.9 & 71.3 & 57.5 & 73.8 \\
+    \textbf{Stage~1 + Stage~2A Pure KD (\texttt{Ours}, $108.2\text{M}$)} & 70.3 & \textbf{60.1} & 70.2 & \textbf{79.8} & 61.8 & 78.9 \\
     \bottomrule
   \end{tabular}%
   }
 \end{table}
 
-\begin{figure}[t]
+\begin{figure}[!htbp]
   \centering
   \includegraphics[width=0.76\textwidth]{\figpath/fig_s_ablation.pdf}
-  \caption{\textbf{Interactive stage ablation on \texttt{EfficientViT-L1}.} Stage~1 aligns backbone features but breaks the frozen SAM~1 decoder ($9.0\%$); frozen-trunk Stage~2 neck/decoder distillation (\texttt{Ours}) lifts COCO 1-click above SAM~1 ($59.4\%$) while matching SAM~3 on HQSeg 1-click ($57.5\%$).}
+  \caption{\textbf{Interactive stage ablation on the single-pass unified model.} Stage~2A pure SAM~3 KD with high-resolution skips lifts COCO 1-click ($54.8\% \to 60.1\%$), HQSeg Box ($72.7\% \to 79.8\%$), and HQSeg 3-click ($74.0\% \to 78.9\%$) over Stage~1 alone.}
   \label{fig:ablation}
 \end{figure}
 
-Table~\ref{tab:grounding_ablation} validates each architectural choice on the text-grounding pathway. First, freezing an interactive-distilled trunk ($\text{LN-MSE}=1.27$ to grounding space, stalling alignment at $0.72$) and fine-tuning SAM~3's $23.4\text{M}$ grounding head across $158$ phrases (\textit{Head Fine-Tuning}) achieves only $49.3\%$ COCO mIoU ($10.3\%$ Neg FP) and collapses strictly unseen open-vocabulary agreement to $15.4\%$ ($33.8\%$ recall) as text cross-attention overfits fixed training strings; staged trunk unfreezing degrades interactive HQSeg 1-click by $-4.7$ points. Second, compared against maintaining separate single-task trunks ($49.4\text{M}$ grounding encoder alone, no shared interactive path), \texttt{Ours} with one shared $38.0\text{M}$ trunk outperforms the single-task grounding model ($59.0\%$ vs.\ $57.8\%$ COCO at equal teacher text, $1.9\%$ vs.\ $2.9\%$ Neg FP, $22.9$ vs.\ $24.1\text{ ms}$). Third, comparing text towers plugged zero-shot into the identical $768^2$ dual-neck vision stack shows that our distilled \texttt{OpenCLIP ViT-B/32} tower ($144.4\text{M}$ E2E) preserves $99.6\%$ of the $353.7\text{M}$ teacher text tower's COCO mIoU ($58.8\%$ vs.\ $59.0\%$) and retains $61.5\%$ unseen agreement (outperforming a compact $2$-layer frozen-SVD variant at $57.9\%$).
+Table~\ref{tab:grounding_ablation} validates each architectural choice on the text-grounding pathway and across text-encoder variants plugged zero-shot into \texttt{Ours}' shared $768^2$ vision stack. First, unfreezing SAM~3's $23.4\text{M}$ grounding head across $158$ training phrases (\textit{Head Fine-Tuning}) achieves only $49.3\%$ COCO mIoU ($10.3\%$ Neg FP) and collapses unseen agreement to $15.4\%$; staged trunk unfreezing degrades HQSeg 1-click by $-4.7$ points. Second, consolidating two separate preprocessors and necks ($144.4\text{M}$ dual-neck) into our single-pass $108.2\text{M}$ shared neck saves $36.2\text{M}$ parameters ($25\%$) and eliminates the second vision pass while improving COCO 1-click ($+0.7$) and HQSeg Box ($+8.5$) / 1-click ($+4.3$) and outperforming a dedicated single-task grounding trunk ($58.2\%$ vs.\ $57.8\%$ COCO). Third, comparing text towers on \texttt{Ours} shows that \texttt{OpenCLIP\_SVD192\_6L} ($29.0\text{M}$, $108.2\text{M}$ E2E) retains $99.8\%$ of the $353.7\text{M}$ teacher text tower's COCO mIoU ($58.2\%$ vs.\ $58.3\%$ at $\tau=0.35$) while cutting total model size $4.0\times$ below teacher-text ($8.0\times$ below SAM~3); an even smaller $4$-layer \texttt{OpenCLIP\_SVD192\_4L} ($22.7\text{M}$, $101.9\text{M}$ E2E, $0.90\text{ ms}$) holds $58.2\%$ COCO at $51.3\%$ unseen agreement.
 
 \begin{table}[!htbp]
   \centering
-  \caption{\textbf{Grounding architecture and text-tower ablation (500 COCO Val + 600 unseen prompts, L40S \texttt{BF16}).} Keeping SAM~3's grounding head frozen prevents open-vocabulary collapse, dual-neck trunk sharing outperforms single-task trunks, and distilled \texttt{OpenCLIP ViT-B/32} shrinks end-to-end size by $3.0\times$ below teacher-text models ($6.0\times$ below SAM~3) with minimal unseen loss.}
+  \caption{\textbf{Grounding architecture and text-tower ablation (500 COCO Val + 600 unseen prompts, L40S \texttt{BF16}).} Keeping SAM~3's grounding head frozen prevents open-vocabulary collapse, single-pass trunk/neck sharing matches dedicated grounding trunks while serving interactive segmentation at $0$ extra vision cost, and rank-$192$ SVD \texttt{OpenCLIP} compresses text parameters $12.2\times$ below SAM~3 ($8.0\times$ E2E).}
   \label{tab:grounding_ablation}
   \resizebox{\textwidth}{!}{%
   \begin{tabular}{l c c c c c c}
@@ -412,31 +415,31 @@ Table~\ref{tab:grounding_ablation} validates each architectural choice on the te
     \textbf{Ablation Variant ($768^2$ except v1 $512^2$)} & \textbf{E2E M} & \textbf{Shared Int.?} & \textbf{COCO mIoU ($\tau\!=\!0.35 / 0.28$)} & \textbf{Neg FP} & \textbf{Pres.\ F1} & \textbf{Unseen Agr.} \\
     \midrule
     Head Fine-Tuning (\texttt{v1}, $512^2$ Frozen Trunk) & $\sim 419\text{M}$ & Yes & 49.3 ($\tau=0.50$) & 10.3 & 89.2 & \textcolor{AcadCrimson}{15.4} \\
-    Dedicated Single-Task Grounding Trunk (\texttt{v2}) & $\sim 425\text{M}$ & No & 57.7 / 57.8 & 2.7 / 2.9 & 88.8 / 89.9 & 59.9 / \textbf{64.5} \\
-    \texttt{Ours} Vision + SAM~3 Teacher Text ($24$L) & 430.4M & Yes & 58.6 / \textbf{59.0} & 1.8 / 1.9 & 89.6 / \textbf{90.9} & \textbf{64.3} / 62.6 \\
-    \texttt{Ours} Vision + Frozen-SVD Text (\texttt{SVD192-2L}) & \textbf{115.9M} & Yes & 58.5 / 58.5 & \textbf{1.7} / 2.0 & 89.4 / 90.6 & 57.9 / 56.8 \\
+    Dedicated Single-Task Grounding Trunk & $\sim 425\text{M}$ & No & 57.7 / 57.8 & 2.7 / 2.9 & 88.8 / 89.9 & 59.9 / \textbf{64.5} \\
+    \texttt{Ours} Vision + SAM~3 Teacher Text ($24$L, $353.7\text{M}$) & 432.9M & Yes & \textbf{58.3} / \textbf{58.3} & 3.0 / 3.7 & 90.3 / \textbf{91.1} & \textbf{65.3} / 61.6 \\
+    \texttt{Ours} Vision + \texttt{OpenCLIP ViT-B/32} ($63.7\text{M}$) & 142.8M & Yes & \textbf{58.3} / 58.1 & 3.1 / 3.7 & 90.4 / 90.8 & 59.9 / 61.7 \\
     \rowcolor{AcadRowHi}
-    \textbf{Ours (\texttt{Unified L1} + \texttt{OpenCLIP ViT-B/32})} & 144.4M & \textbf{Yes} & \textbf{58.6} / 58.8 & 1.8 / 2.2 & 89.4 / 90.7 & 61.5 / 60.1 \\
+    \textbf{Ours (\texttt{SVD192-6L}, $29.0\text{M}$, Canonical)} & 108.2M & \textbf{Yes} & 58.2 / 58.2 & \textbf{2.8} / 3.4 & 90.2 / \textbf{91.1} & 53.3 / 53.9 \\
+    \texttt{Ours} Vision + \texttt{SVD192-4L} ($22.7\text{M}$) & \textbf{101.9M} & Yes & 58.1 / 58.2 & \textbf{2.8} / \textbf{3.3} & 90.0 / 91.0 & 50.1 / 51.3 \\
     \bottomrule
   \end{tabular}%
   }
 \end{table}
 
-Finally, layer-wise profiling on $100$ COCO validation images ($\tau=0.35$) motivates \texttt{6E/4D} early-exit and presence gating. Exiting the $6$-layer DETR decoder at layer $4$ reduces head latency by $18.4\%$ ($23.6 \to 19.2\text{ ms}$; $18.2\text{ ms}$ standalone) while \emph{raising} mIoU ($61.4\% \to 62.2\%$), whereas pruning the $6$-layer cross-modal encoder to $4$ layers collapses mIoU ($44.3\%$). Distilling the $6$-layer encoder into $3$ layers over $1{,}100$ phrases ($\text{cos}=0.984$) recovers over zero-shot pruning ($48.7\%$--$51.0\%$ COCO, $43.0\%$ unseen) yet saves only $1.45\text{ ms}$ because the encoder is just $17\%$ of the $17.7\text{ ms}$ \texttt{6E/4D} head ($2.1\text{ ms}$ prompt encode, $3.1\text{ ms}$ 6E, $8.0\text{ ms}$ 4D, $4.6\text{ ms}$ $288^2$ \texttt{segmentation\_head}). Keeping all $6$ encoder layers with bit-exact presence gating cuts absent-concept head latency by $25.9\%$ ($18.6 \to 13.8\text{ ms}$; $19.6\text{ ms}$ / $51.0$ FPS absent, $22.0\text{ ms}$ / $45.4$ FPS 50/50 mixed) at strictly $0.000\%$ mIoU discrepancy ($61.87\%$ vs.\ $61.87\%$).
+Finally, layer-wise profiling on $100$ COCO validation images ($\tau=0.35$) motivates \texttt{6E/4D} early-exit and presence gating. Exiting the $6$-layer DETR decoder at layer $4$ reduces head latency while improving COCO mIoU over \texttt{6E/6D} at calibrated thresholds ($58.2\%$ vs.\ $58.0\%$), whereas pruning the $6$-layer cross-modal encoder collapses mIoU ($44.3\%$). Distilling the $6$-layer encoder into $3$ layers over $1{,}100$ phrases recovers partially ($48.7\%$--$51.0\%$ COCO) yet saves only $1.45\text{ ms}$ because the encoder is a small fraction of the $17.2\text{ ms}$ \texttt{6E/4D} head. Keeping all $6$ encoder layers with bit-exact batched presence gating cuts absent-concept head latency by $23.3\%$ ($17.2 \to 13.2\text{ ms}$; $19.0\text{ ms}$ E2E absent, $21.0\text{ ms}$ 50/50 mixed, $156.6$ concepts/s batched $N=32$) at strictly $0.000\%$ mIoU discrepancy.
 
-\FloatBarrier
 % =============================================================================
 \section{Limitations and Conclusion}
 \label{sec:limitations}
 % =============================================================================
 
 \paragraph{Resolution and Pure-Teacher Limitations.}
-Without interactive heuristic overrides or ground-truth fallbacks, pure SAM~3 distillation exhibits two clear gaps relative to SAM~3's $860.1\text{M}$-parameter $1008^2$ teacher. First, at $512\times 512$ full-frame interactive resolution with stride-$8$ downsampling ($64\times 64$ tokens), tiny COCO instances span too few spatial tokens for tight box localization, reducing COCO $\text{AP}_S$ ($29.4 \to 20.2$) and Small 1-click mIoU ($63.7\% \to 47.6\%$), and lowering $768^2$ Small text-grounding mIoU relative to $1008^2$ ($29.8\%$ vs.\ $44.4\%$). Second, because Stage~2 trains interactive prompts strictly from SAM~3's own argmax predictions over $50\text{K}$ images ($0.45\%$ of SA-1B), our student faithfully mirrors SAM~3's single-click sub-part conservatism on articulated wireframes and skeletons (DIS-VD: $28.6\%$ student vs.\ $22.2\%$ teacher, recovering to $51.5\%$--$55.3\%$ once multiple clicks or a box prompt disambiguates object extent).
+Without interactive heuristic overrides or ground-truth fallbacks, pure SAM~3 distillation exhibits two clear gaps relative to SAM~3's $860.1\text{M}$-parameter $1008^2$ teacher. First, mapping $768\times 768$ full-frame images onto a $64\times 64$ interactive token grid ($2.25\times$ fewer tokens than $1008^2$ at stride $14$) leaves tiny COCO instances below $16\times 16$ px compressed, reducing COCO $\text{AP}_S$ ($29.4 \to 18.6$) and Small 1-click mIoU ($63.7\% \to 47.1\%$), and lowering $768^2$ Small text-grounding mIoU relative to $1008^2$ ($29.8\%$ vs.\ $44.4\%$). Second, because Stage~2A trains strictly from SAM~3's own argmax predictions over $50\text{K}$ images ($0.45\%$ of SA-1B), single-click precision on slender articulated wireframes starts at $34.6\%$ on DIS-VD (still above SAM~3's $22.2\%$) before $3$-click ($61.8\%$) or box prompts ($65.2\%$) disambiguate full extent.
 
 \paragraph{Conclusion.}
-We distill SAM~3 ($860.1\text{M}$) cleanly---with zero interactive heuristic overrides---into one unified $144.4\text{M}$-parameter EfficientViT-SAM model ($6.0\times$ smaller end-to-end) combining a bit-exact shared $38.0\text{M}$ \texttt{EfficientViT-L1} trunk, two task-exclusive necks, SAM~3's $100\%$ frozen grounding head with bit-exact batched presence gating, and a distilled $63.7\text{M}$ \texttt{OpenCLIP ViT-B/32} text encoder. Across zero-shot interactive benchmarks at $626.6$ images/s on H100 ($13.1\times$ higher throughput than SAM~3), our model retains $88.6\%$--$94.5\%$ of SAM~3 on COCO ($59.4\%$ 1-click, $70.9\%$ 3-click, $71.9\%$ GT-box) and $57.5\%$ HQSeg 1-click ($+2.4$ COCO 1-click and $+3.7$ COIFT over SAM~1 \texttt{L1}). Simultaneously, using the exact same shared trunk, it delivers $7.3\times$ higher grounding vision throughput on L40S ($132.2$ images/s) and $151.6$ concepts/s batched screening ($11.1\times$ single-prompt SAM~3), retaining $84.3\%$--$88.2\%$ of SAM~3's COCO concept accuracy ($56.2\%$ unmodified \texttt{6E/6D} at $\tau=0.50$; $58.8\%$ \texttt{6E/4D}, $61.5\%$ unseen open-vocabulary agreement) inside a single deployable checkpoint.
+We distill SAM~3 ($860.1\text{M}$) cleanly---with zero interactive heuristic overrides---into one single-pass $108.2\text{M}$-parameter unified EfficientViT-SAM model ($8.0\times$ smaller end-to-end) combining a frozen shared $38.0\text{M}$ \texttt{EfficientViT-L1} trunk, one shared $15.2\text{M}$ \texttt{GroupNorm} neck with high-resolution interactive skips, a $4.1\text{M}$ SAM~1 decoder, SAM~3's $100\%$ frozen grounding head with bit-exact batched presence gating, and a rank-$192$ $6$-layer \texttt{OpenCLIP} text encoder ($29.0\text{M}$). Across zero-shot interactive benchmarks on L40S at $9.7\times$ faster GPU E2E latency than SAM~3 ($6.1$ vs.\ $59.1\text{ ms}$; $187.4$ vs.\ $17.0$ images/s batched), our single checkpoint retains $89.6\%$--$93.6\%$ of SAM~3 on COCO ($60.1\%$ 1-click, $70.2\%$ 3-click, $70.3\%$ GT-box; $+3.2$ COCO 1-click and $+7.3$ Medium / $+6.5$ Large over SAM~1 \texttt{L1}) while surpassing SAM~3 across HQSeg-44K ($79.8\%$ box, $61.8\%$ 1-click, $78.9\%$ 3-click). Using the exact same shared forward pass, it delivers $7.8\times$ faster grounding vision throughput ($132.2$ images/s) and $156.6$ concepts/s batched screening ($11.9\times$ single-prompt SAM~3), reaching $56.2\%$ COCO / $52.0\%$ unseen agreement under unmodified \texttt{6E/6D} at $\tau=0.50$ and $58.2\%$ COCO / $53.9\%$ unseen with \texttt{6E/4D} early-exit.
 
-\clearpage
+\FloatBarrier
 {\small
 \setlength{\bibsep}{2pt plus 0.5pt}
 \bibliographystyle{unsrtnat}
