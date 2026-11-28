@@ -1,9 +1,13 @@
-"""Simplified Single-Pass Unified EfficientViT-SAM3 Student (`Unified v2`):
-- ONE 768x768 squash input preprocessing & ONE shared EfficientViT-L1 trunk (38.04M)
-- ONE shared GroupNorm FPN neck (`UnifiedSharedFPNNeck`, ~15.03M): fuses stages 2/3/4 at 72x72
-  (`p2_in`), branching to SAM 3's grounding FPN [288^2, 144^2, 72^2] and a 64x64 interactive adapter
-- Lightweight SAM 1 prompt+mask decoder (4.06M) for fast interactive segmentation
-  with unpadded linear squash coordinate mapping (zero padding/cropping needed)
+"""Simplified Single-Pass Unified EfficientViT-SAM3 Model (~106.2M E2E):
+- ONE multi-resolution squash input (`768^2` fast default or `1024^2` high-res) & ONE shared
+  EfficientViT-L1 trunk (`38.04M`)
+- ONE shared GroupNorm FPN pyramid (`UnifiedSharedFPNNeck`, `13.05M`):
+  fuses backbone stages 2/3/4 at `p2` (`72^2` at `768^2`) and builds top-down `[p0, p1, p2]`
+  (`[288^2, 144^2, 72^2]`) shared directly by:
+    1) Frozen grounding FPN outputs `[fpn0, fpn1, fpn2]` (`11.32M`)
+    2) Native SAM 3 interactive projections (`1.73M`: `sam_hr0 [32ch, 288^2]`, `sam_hr1 [64ch, 144^2]`,
+       `sam_emb2 [256ch, 72^2]`) feeding SAM 3's own `PromptEncoder` + high-res `MaskDecoder` (`4.22M`).
+Zero legacy SAM 1 `64x64` decoder, zero `3.91M` `int_adapter`, zero `SafeLayerNorm2d`, zero heuristics.
 """
 from __future__ import annotations
 
@@ -14,7 +18,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models_wrapper import channel_layer_norm_2d
+from models_wrapper import ensure_repo_paths
 from text_grounding_student import ResConvGN, preprocess_squash_512
 
 
@@ -41,7 +45,9 @@ def spatial_grad_l1_loss(
     target: torch.Tensor,
     apply_channel_ln: bool = True,
 ) -> torch.Tensor:
-    """First-order finite-difference spatial gradient L1 loss for sharper boundaries."""
+    """First-order finite-difference spatial gradient L1 loss for sharper feature/mask alignment."""
+    from models_wrapper import channel_layer_norm_2d
+
     p = channel_layer_norm_2d(pred.float()) if apply_channel_ln else pred.float()
     t = channel_layer_norm_2d(target.float()) if apply_channel_ln else target.float()
     dx_p = p[:, :, :, 1:] - p[:, :, :, :-1]
@@ -51,33 +57,50 @@ def spatial_grad_l1_loss(
     return 0.5 * (F.l1_loss(dx_p, dx_t) + F.l1_loss(dy_p, dy_t))
 
 
-class SafeLayerNorm2d(nn.Module):
-    """FP16/BF16-safe channel-wise LayerNorm2d with learnable affine matching EfficientViT's `image_encoder.norm`."""
+def build_sam3_interactive_heads(
+    repos_dir: str = "/home/harshila/tinyml_sam3/repos",
+) -> tuple[nn.Module, nn.Module]:
+    """Construct SAM 3's native `PromptEncoder(72^2, 1008^2)` and high-res `MaskDecoder` (`4.22M`) on CPU."""
+    ensure_repo_paths(repos_dir)
+    from sam3.sam.mask_decoder import MaskDecoder
+    from sam3.sam.prompt_encoder import PromptEncoder
+    from sam3.sam.transformer import TwoWayTransformer
 
-    def __init__(self, num_channels: int = 256, eps: float = 1e-6):
-        super().__init__()
-        self.num_channels = num_channels
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(num_channels))
-        self.bias = nn.Parameter(torch.zeros(num_channels))
-
-    @torch.no_grad()
-    def copy_from_evit_norm(self, norm_mod: nn.Module) -> None:
-        self.weight.data.copy_(norm_mod.weight.detach().float().view(-1))
-        self.bias.data.copy_(norm_mod.bias.detach().float().view(-1))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = channel_layer_norm_2d(x.float(), eps=self.eps)
-        y = y * self.weight.float().view(1, -1, 1, 1) + self.bias.float().view(1, -1, 1, 1)
-        return y.to(x.dtype)
+    prompt_encoder = PromptEncoder(
+        embed_dim=256,
+        image_embedding_size=(72, 72),
+        input_image_size=(1008, 1008),
+        mask_in_chans=16,
+    )
+    mask_decoder = MaskDecoder(
+        num_multimask_outputs=3,
+        transformer=TwoWayTransformer(
+            depth=2,
+            embedding_dim=256,
+            mlp_dim=2048,
+            num_heads=8,
+        ),
+        transformer_dim=256,
+        iou_head_depth=3,
+        iou_head_hidden_dim=256,
+        use_high_res_features=True,
+        iou_prediction_use_sigmoid=True,
+        pred_obj_scores=True,
+        pred_obj_scores_mlp=True,
+        use_multimask_token_for_obj_ptr=True,
+        dynamic_multimask_via_stability=True,
+        dynamic_multimask_stability_delta=0.05,
+        dynamic_multimask_stability_thresh=0.98,
+    )
+    return prompt_encoder, mask_decoder
 
 
 class UnifiedSharedFPNNeck(nn.Module):
     """
-    Single shared GroupNorm FPN neck (~15.03M params) replacing separate SamNeck (5.55M BN)
-    and FastGroundingFPNNeck (11.32M GN). Uses exact FastGroundingFPNNeck attribute names on
-    the grounding path so Step-1 weights warm-start cleanly, plus a 3.71M GroupNorm interactive
-    adapter reading from the shared 72x72 multi-scale `p2_in` representation (before `fuse_p2`).
+    Single shared GroupNorm FPN neck (`13.05M` params = `11.32M` shared/grounding pyramid + `1.73M`
+    native interactive projections). Computes `[p0_mid (288^2), p1_mid (144^2), p2_in/p2_mid (72^2)]`
+    once and feeds both open-vocabulary grounding `[fpn0, fpn1, fpn2]` and SAM 3's interactive head
+    `(sam_emb2 [256ch, 72^2], [sam_hr0 [32ch, 288^2], sam_hr1 [64ch, 144^2]])`.
     """
 
     def __init__(
@@ -103,7 +126,7 @@ class UnifiedSharedFPNNeck(nn.Module):
             ResConvGN(mid_dim, num_groups=24, dilation=1),
         )
 
-        # Grounding branch outputs (72^2, 144^2, 288^2)
+        # Shared top-down FPN + grounding projections (72^2, 144^2, 288^2)
         self.norm_p2 = nn.GroupNorm(24, mid_dim)
         self.out_p2 = nn.Conv2d(mid_dim, d_model, kernel_size=1, bias=True)
 
@@ -125,117 +148,103 @@ class UnifiedSharedFPNNeck(nn.Module):
             nn.init.normal_(conv.weight, mean=0.0, std=target_std / (fan_in ** 0.5))
             nn.init.zeros_(conv.bias)
 
-        # Interactive 64x64 adapter (~3.91M GroupNorm) fed by shared p2_in + high-res stage1/stage2 skips
-        self.int_in = nn.Sequential(
-            nn.GroupNorm(24, mid_dim),
-            nn.Conv2d(mid_dim, d_model, kernel_size=1, bias=False),
+        # Native SAM 3 interactive projections (~1.73M params) directly on the shared pyramid
+        self.sam_hr0 = nn.Sequential(
+            nn.Conv2d(128, 32, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, 32),
+            nn.GELU(),
+            nn.Conv2d(32, 32, kernel_size=1, bias=True),
+        )
+        self.sam_hr1 = nn.Sequential(
+            nn.Conv2d(d_model, 64, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(16, 64),
+            nn.GELU(),
+            nn.Conv2d(64, 64, kernel_size=1, bias=True),
+        )
+        self.sam_emb2 = nn.Sequential(
+            nn.Conv2d(mid_dim, d_model, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(16, d_model),
             nn.GELU(),
-        )
-        self.int_lat_s1 = nn.Sequential(
-            nn.Conv2d(c1, 128, kernel_size=3, stride=3, padding=0, bias=False),
-            nn.GroupNorm(16, 128),
+            nn.Conv2d(d_model, d_model, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(16, d_model),
             nn.GELU(),
-            nn.Conv2d(128, d_model, kernel_size=1, bias=False),
-            nn.GroupNorm(16, d_model),
-        )
-        self.int_lat_s2 = nn.Sequential(
-            nn.Conv2d(c2, d_model, kernel_size=1, bias=False),
-            nn.GroupNorm(16, d_model),
-        )
-        # Zero-initialized gate so Step-1 checkpoint starts bit-identical on interactive branch
-        self.int_hr_gate = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-        nn.init.zeros_(self.int_hr_gate.weight)
-        nn.init.zeros_(self.int_hr_gate.bias)
-
-        self.int_blocks = nn.Sequential(
-            ResConvGN(d_model, num_groups=16, dilation=1),
-            ResConvGN(d_model, num_groups=16, dilation=2),
-            ResConvGN(d_model, num_groups=16, dilation=1),
-        )
-        self.int_out = nn.Sequential(
-            nn.GroupNorm(16, d_model),
             nn.Conv2d(d_model, d_model, kernel_size=1, bias=True),
         )
 
-    def interactive_modules(self) -> list[nn.Module]:
-        return [self.int_in, self.int_lat_s1, self.int_lat_s2, self.int_hr_gate, self.int_blocks, self.int_out]
+    def interactive_projection_modules(self) -> list[nn.Module]:
+        return [self.sam_hr0, self.sam_hr1, self.sam_emb2]
 
-    def interactive_new_hr_modules(self) -> list[nn.Module]:
-        return [self.int_lat_s1, self.int_lat_s2, self.int_hr_gate]
-
-    def grounding_calibration_modules(self) -> list[nn.Module]:
-        return [
-            self.fuse_p2, self.norm_p2, self.out_p2,
-            self.lat_s1, self.top_p1, self.norm_p1, self.out_p1,
-            self.lat_s0, self.top_p0, self.norm_p0, self.out_p0,
-        ]
+    @staticmethod
+    def _grid_sizes(backbone_dict: dict[str, torch.Tensor]) -> tuple[int, int, int]:
+        s0_h = int(backbone_dict["stage0"].shape[-2])
+        p2_sz = int(round(s0_h * 72.0 / 384.0))
+        p1_sz = 2 * p2_sz
+        p0_sz = 4 * p2_sz
+        return p2_sz, p1_sz, p0_sz
 
     def forward_shared_in(self, backbone_dict: dict[str, torch.Tensor]) -> torch.Tensor:
+        p2_sz, _, _ = self._grid_sizes(backbone_dict)
         s2, s3, s4 = backbone_dict["stage2"], backbone_dict["stage3"], backbone_dict["stage4"]
         return (
-            F.interpolate(self.lat_s2(s2), size=(72, 72), mode="bilinear", align_corners=False)
-            + F.interpolate(self.lat_s3(s3), size=(72, 72), mode="bilinear", align_corners=False)
-            + F.interpolate(self.lat_s4(s4), size=(72, 72), mode="bilinear", align_corners=False)
+            F.interpolate(self.lat_s2(s2), size=(p2_sz, p2_sz), mode="bilinear", align_corners=False)
+            + F.interpolate(self.lat_s3(s3), size=(p2_sz, p2_sz), mode="bilinear", align_corners=False)
+            + F.interpolate(self.lat_s4(s4), size=(p2_sz, p2_sz), mode="bilinear", align_corners=False)
         )
 
-    def forward_shared_mid(self, backbone_dict: dict[str, torch.Tensor]) -> torch.Tensor:
-        return self.fuse_p2(self.forward_shared_in(backbone_dict))
+    def forward_pyramid_intermediates(
+        self, backbone_dict: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _, p1_sz, p0_sz = self._grid_sizes(backbone_dict)
+        p2_in = self.forward_shared_in(backbone_dict)
+        p2_mid = self.fuse_p2(p2_in)
 
-    def forward_interactive_from_in(
-        self, backbone_dict: dict[str, torch.Tensor], p2_in: torch.Tensor
-    ) -> torch.Tensor:
-        p_64 = F.interpolate(p2_in, size=(64, 64), mode="bilinear", align_corners=False)
-        x = self.int_in(p_64)
-        s1_64 = self.int_lat_s1(backbone_dict["stage1"])
-        if s1_64.shape[-2:] != (64, 64):
-            s1_64 = F.interpolate(s1_64, size=(64, 64), mode="bilinear", align_corners=False)
-        s2_64 = F.interpolate(self.int_lat_s2(backbone_dict["stage2"]), size=(64, 64), mode="bilinear", align_corners=False)
-        x = x + self.int_hr_gate(F.gelu(s1_64 + s2_64))
-        return self.int_out(self.int_blocks(x))
-
-    def forward_grounding_from_mid(
-        self, backbone_dict: dict[str, torch.Tensor], p2_mid: torch.Tensor
-    ) -> list[torch.Tensor]:
-        fpn2 = self.out_p2(self.norm_p2(p2_mid))
         s0, s1 = backbone_dict["stage0"], backbone_dict["stage1"]
-
         p1_in = (
-            F.interpolate(self.lat_s1(s1), size=(144, 144), mode="bilinear", align_corners=False)
-            + F.interpolate(self.top_p1(p2_mid), size=(144, 144), mode="bilinear", align_corners=False)
+            F.interpolate(self.lat_s1(s1), size=(p1_sz, p1_sz), mode="bilinear", align_corners=False)
+            + F.interpolate(self.top_p1(p2_mid), size=(p1_sz, p1_sz), mode="bilinear", align_corners=False)
         )
         p1_mid = F.gelu(self.norm_p1(p1_in))
-        fpn1 = self.out_p1(p1_mid)
 
         p0_in = (
-            F.interpolate(self.lat_s0(s0), size=(288, 288), mode="bilinear", align_corners=False)
-            + F.interpolate(self.top_p0(p1_mid), size=(288, 288), mode="bilinear", align_corners=False)
+            F.interpolate(self.lat_s0(s0), size=(p0_sz, p0_sz), mode="bilinear", align_corners=False)
+            + F.interpolate(self.top_p0(p1_mid), size=(p0_sz, p0_sz), mode="bilinear", align_corners=False)
         )
         p0_mid = F.gelu(self.norm_p0(p0_in))
+        return p2_in, p2_mid, p1_mid, p0_mid
+
+    def forward_grounding_from_intermediates(
+        self, p2_mid: torch.Tensor, p1_mid: torch.Tensor, p0_mid: torch.Tensor
+    ) -> list[torch.Tensor]:
+        fpn2 = self.out_p2(self.norm_p2(p2_mid))
+        fpn1 = self.out_p1(p1_mid)
         fpn0 = self.out_p0(p0_mid)
         return [fpn0, fpn1, fpn2]
 
-    def forward_fpn2_and_int(self, backbone_dict: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-        p2_in = self.forward_shared_in(backbone_dict)
-        p2_mid = self.fuse_p2(p2_in)
-        fpn2 = self.out_p2(self.norm_p2(p2_mid))
-        int_embed = self.forward_interactive_from_in(backbone_dict, p2_in)
-        return fpn2, int_embed
+    def forward_interactive_from_intermediates(
+        self, p2_in: torch.Tensor, p2_mid: torch.Tensor, p1_mid: torch.Tensor, p0_mid: torch.Tensor
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        emb2 = self.sam_emb2(p2_in + p2_mid)
+        hr0 = self.sam_hr0(p0_mid)
+        hr1 = self.sam_hr1(p1_mid)
+        return emb2, [hr0, hr1]
 
-    def forward_both(self, backbone_dict: dict[str, torch.Tensor]) -> tuple[list[torch.Tensor], torch.Tensor]:
-        p2_in = self.forward_shared_in(backbone_dict)
-        p2_mid = self.fuse_p2(p2_in)
-        grounding_fpn = self.forward_grounding_from_mid(backbone_dict, p2_mid)
-        int_embed = self.forward_interactive_from_in(backbone_dict, p2_in)
-        return grounding_fpn, int_embed
+    def forward_both(
+        self, backbone_dict: dict[str, torch.Tensor]
+    ) -> tuple[list[torch.Tensor], tuple[torch.Tensor, list[torch.Tensor]]]:
+        p2_in, p2_mid, p1_mid, p0_mid = self.forward_pyramid_intermediates(backbone_dict)
+        grounding_fpn = self.forward_grounding_from_intermediates(p2_mid, p1_mid, p0_mid)
+        int_feats = self.forward_interactive_from_intermediates(p2_in, p2_mid, p1_mid, p0_mid)
+        return grounding_fpn, int_feats
 
     def forward_grounding(self, backbone_dict: dict[str, torch.Tensor]) -> list[torch.Tensor]:
-        p2_mid = self.forward_shared_mid(backbone_dict)
-        return self.forward_grounding_from_mid(backbone_dict, p2_mid)
+        _, p2_mid, p1_mid, p0_mid = self.forward_pyramid_intermediates(backbone_dict)
+        return self.forward_grounding_from_intermediates(p2_mid, p1_mid, p0_mid)
 
-    def forward_interactive(self, backbone_dict: dict[str, torch.Tensor]) -> torch.Tensor:
-        p2_in = self.forward_shared_in(backbone_dict)
-        return self.forward_interactive_from_in(backbone_dict, p2_in)
+    def forward_interactive(
+        self, backbone_dict: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        p2_in, p2_mid, p1_mid, p0_mid = self.forward_pyramid_intermediates(backbone_dict)
+        return self.forward_interactive_from_intermediates(p2_in, p2_mid, p1_mid, p0_mid)
 
     def forward(self, backbone_dict: dict[str, torch.Tensor]) -> list[torch.Tensor]:
         return self.forward_grounding(backbone_dict)
@@ -243,63 +252,57 @@ class UnifiedSharedFPNNeck(nn.Module):
 
 class UnifiedStudentModel(nn.Module):
     """
-    Single-pass unified EfficientViT-SAM3 vision + interactive model:
-      - backbone: EfficientViT-L1 trunk (38.04M), single 768x768 squash input
-      - shared_neck: UnifiedSharedFPNNeck (15.03M), replaces both SamNeck & FastGroundingFPNNeck
-      - prompt_encoder + mask_decoder: EfficientViT-SAM's lightweight SAM 1 interactive head (4.06M)
-    Total vision+interactive parameters: ~57.13M (SamNeck 5.55M eliminated).
+    Single-pass unified EfficientViT-SAM3 vision + interactive model (`55.31M`):
+      - `backbone`: EfficientViT-L1 trunk (`38.04M`), unpadded squash input (`768^2` or `1024^2`)
+      - `shared_neck`: `UnifiedSharedFPNNeck` (`13.05M`), shared `[288^2, 144^2, 72^2]` FPN
+      - `prompt_encoder` + `mask_decoder`: SAM 3's native high-res interactive head (`4.22M`)
     """
 
-    def __init__(self, evit_sam_model: nn.Module, shared_neck: UnifiedSharedFPNNeck | None = None):
+    def __init__(
+        self,
+        evit_sam_model: nn.Module,
+        shared_neck: UnifiedSharedFPNNeck | None = None,
+        repos_dir: str = "/home/harshila/tinyml_sam3/repos",
+    ):
         super().__init__()
         self.backbone = evit_sam_model.image_encoder.backbone
         self.shared_neck = shared_neck if shared_neck is not None else UnifiedSharedFPNNeck()
-        self.int_norm = SafeLayerNorm2d(256)
-        self.int_norm.copy_from_evit_norm(evit_sam_model.image_encoder.norm)
-        self.prompt_encoder = evit_sam_model.prompt_encoder
-        self.mask_decoder = evit_sam_model.mask_decoder
+        self.prompt_encoder, self.mask_decoder = build_sam3_interactive_heads(repos_dir=repos_dir)
 
-    def encode_image(self, x_768: torch.Tensor) -> tuple[list[torch.Tensor], torch.Tensor]:
-        bb_dict = self.backbone(x_768)
-        grounding_fpn, raw_int = self.shared_neck.forward_both(bb_dict)
-        return grounding_fpn, self.int_norm(raw_int)
+    def encode_image(
+        self, x_sq: torch.Tensor
+    ) -> tuple[list[torch.Tensor], tuple[torch.Tensor, list[torch.Tensor]]]:
+        bb_dict = self.backbone(x_sq)
+        return self.shared_neck.forward_both(bb_dict)
 
-    def forward_grounding_fpn(self, x_768: torch.Tensor) -> list[torch.Tensor]:
-        bb_dict = self.backbone(x_768)
+    def forward_grounding_fpn(self, x_sq: torch.Tensor) -> list[torch.Tensor]:
+        bb_dict = self.backbone(x_sq)
         return self.shared_neck.forward_grounding(bb_dict)
 
-    def forward_interactive_raw_and_norm(self, x_768: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        bb_dict = self.backbone(x_768)
-        raw_int = self.shared_neck.forward_interactive(bb_dict)
-        return raw_int, self.int_norm(raw_int)
-
-    def forward_interactive_embed(self, x_768: torch.Tensor) -> torch.Tensor:
-        bb_dict = self.backbone(x_768)
-        raw_int = self.shared_neck.forward_interactive(bb_dict)
-        return self.int_norm(raw_int)
-
-    def forward_fpn2_and_int(self, x_768: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        bb_dict = self.backbone(x_768)
-        return self.shared_neck.forward_fpn2_and_int(bb_dict)
+    def forward_interactive_embed(self, x_sq: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        bb_dict = self.backbone(x_sq)
+        return self.shared_neck.forward_interactive(bb_dict)
 
     def forward_prompts_squash(
         self,
-        int_embed_64: torch.Tensor,
+        int_feats: tuple[torch.Tensor, list[torch.Tensor]],
         orig_hw: tuple[int, int],
         point_coords: torch.Tensor | None = None,
         point_labels: torch.Tensor | None = None,
         boxes: torch.Tensor | None = None,
         multimask_output: bool = True,
-        out_mask_size: tuple[int, int] = (256, 256),
+        out_mask_size: tuple[int, int] | None = (256, 256),
         return_all_slots: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Differentiable interactive prompt decoding under unpadded squash geometry.
-        Scales pixel coords linearly by (1024/W, 1024/H) and decodes raw unpadded logits.
+        Scales pixel coords linearly by `(1008/W, 1008/H)` to match SAM 3's `PromptEncoder`
+        and decodes native `[288^2, 144^2, 72^2]` high-resolution mask logits.
         """
+        emb2, high_res = int_feats
         orig_h, orig_w = orig_hw
-        scale_x = 1024.0 / float(orig_w)
-        scale_y = 1024.0 / float(orig_h)
+        scale_x = 1008.0 / float(orig_w)
+        scale_y = 1008.0 / float(orig_h)
 
         points_tuple = None
         if point_coords is not None and point_labels is not None:
@@ -320,23 +323,44 @@ class UnifiedStudentModel(nn.Module):
             boxes=boxes_scaled,
             masks=None,
         )
+        gh, gw = emb2.shape[-2:]
+        image_pe = self.prompt_encoder.get_dense_pe().to(device=emb2.device, dtype=emb2.dtype)
+        if (gh, gw) != image_pe.shape[-2:]:
+            image_pe = F.interpolate(image_pe, size=(gh, gw), mode="bilinear", align_corners=False)
+        if (gh, gw) != dense_emb.shape[-2:]:
+            dense_emb = F.interpolate(dense_emb, size=(gh, gw), mode="bilinear", align_corners=False)
+        dense_emb = dense_emb.to(device=emb2.device, dtype=emb2.dtype)
+        sparse_emb = sparse_emb.to(device=emb2.device, dtype=emb2.dtype)
+
+        n_prompts = sparse_emb.shape[0]
+        if emb2.shape[0] == 1 and n_prompts > 1:
+            emb_in = emb2.expand(n_prompts, -1, -1, -1)
+            hr_in = [h.expand(n_prompts, -1, -1, -1) for h in high_res]
+        else:
+            emb_in = emb2
+            hr_in = high_res
+
         if return_all_slots:
-            low_res_masks, iou_preds = self.mask_decoder.predict_masks(
-                image_embeddings=int_embed_64,
-                image_pe=self.prompt_encoder.get_dense_pe(),
+            low_res_masks, iou_preds, _, _ = self.mask_decoder.predict_masks(
+                image_embeddings=emb_in,
+                image_pe=image_pe,
                 sparse_prompt_embeddings=sparse_emb,
                 dense_prompt_embeddings=dense_emb,
+                repeat_image=False,
+                high_res_features=hr_in,
             )
         else:
-            low_res_masks, iou_preds = self.mask_decoder(
-                image_embeddings=int_embed_64,
-                image_pe=self.prompt_encoder.get_dense_pe(),
+            low_res_masks, iou_preds, _, _ = self.mask_decoder(
+                image_embeddings=emb_in,
+                image_pe=image_pe,
                 sparse_prompt_embeddings=sparse_emb,
                 dense_prompt_embeddings=dense_emb,
                 multimask_output=multimask_output,
+                repeat_image=False,
+                high_res_features=hr_in,
             )
 
-        if low_res_masks.shape[-2:] != out_mask_size:
+        if out_mask_size is not None and low_res_masks.shape[-2:] != out_mask_size:
             low_res_masks = F.interpolate(
                 low_res_masks, size=out_mask_size, mode="bilinear", align_corners=False
             )
@@ -345,9 +369,9 @@ class UnifiedStudentModel(nn.Module):
 
 class UnifiedSquashPredictor:
     """
-    Drop-in interactive + grounding predictor for UnifiedStudentModel.
-    Encodes each image ONCE at 768x768 squash and serves both interactive clicks/boxes
-    (via SAM 1 decoder) and text grounding FPN from the cached single-pass features.
+    Drop-in interactive + grounding predictor for `UnifiedStudentModel`.
+    Encodes each image ONCE at `img_size x img_size` squash (`768^2` or `1024^2`) and serves
+    both interactive clicks/boxes (SAM 3 high-res decoder) and grounding FPN from one pass.
     """
 
     def __init__(self, model: UnifiedStudentModel, img_size: int = 768, device: str = "cuda"):
@@ -356,7 +380,7 @@ class UnifiedSquashPredictor:
         self.device = device
         self.orig_hw: tuple[int, int] | None = None
         self.grounding_fpn: list[torch.Tensor] | None = None
-        self.int_embed: torch.Tensor | None = None
+        self.int_embed: tuple[torch.Tensor, list[torch.Tensor]] | None = None
 
     @torch.inference_mode()
     def set_image(self, image_rgb: np.ndarray, compute_grounding: bool = False) -> None:
@@ -377,7 +401,7 @@ class UnifiedSquashPredictor:
             self.orig_hw,
             boxes=boxes_t,
             multimask_output=multimask_output,
-            out_mask_size=(256, 256),
+            out_mask_size=None,
         )
         best_idx = int(torch.argmax(iou_preds[0]).item())
         full_mask = (
@@ -404,7 +428,7 @@ class UnifiedSquashPredictor:
             point_coords=c_t,
             point_labels=l_t,
             multimask_output=multimask_output,
-            out_mask_size=(256, 256),
+            out_mask_size=None,
         )
         best_idx = int(torch.argmax(iou_preds[0]).item())
         full_mask = (
@@ -416,41 +440,69 @@ class UnifiedSquashPredictor:
         return full_mask, float(iou_preds[0, best_idx].item())
 
 
+def warmstart_sam3_interactive_heads(
+    student: UnifiedStudentModel,
+    sam3_ckpt_path: str = "/home/harshila/orcd/pool/tinyml_sam3/checkpoints/sam3.pt",
+) -> None:
+    """Load `tracker.sam_prompt_encoder`, `tracker.sam_mask_decoder`, and fold `no_mem_embed` into `sam_emb2`."""
+    ck = torch.load(str(sam3_ckpt_path), map_location="cpu", weights_only=True)
+    msd = ck.get("model", ck)
+
+    pe_sd = {k[len("tracker.sam_prompt_encoder.") :]: v for k, v in msd.items() if k.startswith("tracker.sam_prompt_encoder.")}
+    md_sd = {k[len("tracker.sam_mask_decoder.") :]: v for k, v in msd.items() if k.startswith("tracker.sam_mask_decoder.")}
+    assert len(pe_sd) > 0 and len(md_sd) > 0, "Failed to find tracker.sam_{prompt_encoder,mask_decoder} in sam3.pt!"
+
+    student.prompt_encoder.load_state_dict(pe_sd, strict=True)
+    student.mask_decoder.load_state_dict(md_sd, strict=True)
+    if "tracker.no_mem_embed" in msd:
+        with torch.no_grad():
+            nme = msd["tracker.no_mem_embed"].detach().float().view(-1)
+            student.shared_neck.sam_emb2[-1].bias.data.copy_(nme.to(student.shared_neck.sam_emb2[-1].bias.dtype))
+
+
 def build_unified_student_from_ckpt(
     unified_ckpt_path: str,
     init_evit_ckpt: str,
     repos_dir: str = "/home/harshila/tinyml_sam3/repos",
     evit_model: str = "efficientvit-sam-l1",
     device: str = "cuda",
+    sam3_ckpt_path: str = "/home/harshila/orcd/pool/tinyml_sam3/checkpoints/sam3.pt",
 ) -> tuple[UnifiedStudentModel, dict[str, Any]]:
-    """Build UnifiedStudentModel and load unified_v2 checkpoint (or Step-1 warm-start)."""
+    """Build `UnifiedStudentModel` and load a unified_v3 (`strict=True`) or legacy grounding-trunk checkpoint."""
     from models_wrapper import EfficientViTSamWrapper
 
     wrap = EfficientViTSamWrapper(evit_model, init_evit_ckpt, repos_dir, device)
     wrap.model.float()
-    student = UnifiedStudentModel(wrap.model, UnifiedSharedFPNNeck().float()).to(device)
+    student = UnifiedStudentModel(wrap.model, UnifiedSharedFPNNeck().float(), repos_dir=repos_dir).to(device)
     ck = torch.load(str(unified_ckpt_path), map_location="cpu", weights_only=False)
-    if "unified_state_dict" in ck:
-        missing, unexpected = student.load_state_dict(ck["unified_state_dict"], strict=False)
-        assert len(unexpected) == 0, f"Unexpected keys in unified_state_dict: {unexpected[:5]}"
-        allowed_prefixes = (
-            "shared_neck.int_lat_s1.",
-            "shared_neck.int_lat_s2.",
-            "shared_neck.int_hr_gate.",
-            "int_norm.",
+
+    sd = ck.get("unified_state_dict", ck.get("state_dict"))
+    if sd is not None and any(k.startswith("mask_decoder.transformer.") and "prompt_encoder.pe_layer." in sd for k in sd):
+        # Native unified_v3 checkpoint: strict load
+        missing, unexpected = student.load_state_dict(sd, strict=True)
+        assert not missing and not unexpected
+        return student, ck
+
+    if sd is not None:
+        # Warm-start frozen backbone + shared grounding FPN from unified_v2_final.pt
+        filtered = {
+            k: v
+            for k, v in sd.items()
+            if k.startswith("backbone.")
+            or (k.startswith("shared_neck.") and ".int_" not in k)
+        }
+        missing, unexpected = student.load_state_dict(filtered, strict=False)
+        assert len(unexpected) == 0, f"Unexpected keys during trunk warm-start: {unexpected[:5]}"
+        allowed_missing = (
+            "shared_neck.sam_hr0.",
+            "shared_neck.sam_hr1.",
+            "shared_neck.sam_emb2.",
+            "prompt_encoder.",
+            "mask_decoder.",
         )
-        bad_missing = [k for k in missing if not k.startswith(allowed_prefixes)]
-        assert len(bad_missing) == 0, f"Disallowed missing keys in unified_state_dict: {bad_missing[:5]}"
-    else:
-        if "backbone_state_dict" in ck:
-            student.backbone.load_state_dict(ck["backbone_state_dict"], strict=True)
-        if "shared_neck_state_dict" in ck:
-            student.shared_neck.load_state_dict(ck["shared_neck_state_dict"], strict=True)
-        elif "grounding_neck_state_dict" in ck:
-            student.shared_neck.load_state_dict(ck["grounding_neck_state_dict"], strict=False)
-        if "prompt_encoder_state_dict" in ck:
-            student.prompt_encoder.load_state_dict(ck["prompt_encoder_state_dict"], strict=True)
-        if "mask_decoder_state_dict" in ck:
-            student.mask_decoder.load_state_dict(ck["mask_decoder_state_dict"], strict=True)
-    student.eval()
-    return student, ck
+        bad = [k for k in missing if not k.startswith(allowed_missing)]
+        assert len(bad) == 0, f"Unexpected missing keys in unified trunk warm-start: {bad[:5]}"
+        warmstart_sam3_interactive_heads(student, sam3_ckpt_path=sam3_ckpt_path)
+        return student, ck
+
+    raise KeyError(f"Unrecognized unified checkpoint format in {unified_ckpt_path}: keys={list(ck.keys())}")

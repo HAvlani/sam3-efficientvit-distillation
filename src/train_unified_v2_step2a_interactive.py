@@ -289,7 +289,7 @@ def validate_unified_fp16(student, val_items: list[dict[str, Any]], img_size: in
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--step1_ckpt", type=str, default="/home/harshila/orcd/pool/tinyml_sam3/checkpoints/unified_v2/step1_ready.pt")
-    parser.add_argument("--init_evit_ckpt", type=str, default="/home/harshila/orcd/pool/tinyml_sam3/checkpoints/dereg_kd_l1/dereg_kd_best.pt")
+    parser.add_argument("--init_evit_ckpt", type=str, default="/home/harshila/orcd/pool/tinyml_sam3/checkpoints/efficientvit_sam_l1.pt")
     parser.add_argument("--data_dir", type=str, default="/home/harshila/orcd/pool/tinyml_sam3")
     parser.add_argument("--repos_dir", type=str, default="/home/harshila/tinyml_sam3/repos")
     parser.add_argument("--out_dir", type=str, default="/home/harshila/orcd/pool/tinyml_sam3/checkpoints/unified_v2")

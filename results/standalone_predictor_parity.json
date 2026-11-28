@@ -1,0 +1,14 @@
+{
+  "standalone_ckpt": "/home/harshila/orcd/pool/tinyml_sam3/checkpoints/unified_efficientvit_sam3_fp16.pt",
+  "size_MB": 216.67,
+  "total_params_M": 113.43,
+  "vision_int_params_M": 55.33,
+  "text_params_M": 29.04,
+  "grounding_head_params_M": 29.06,
+  "interactive_ref_mIoU": 58.913,
+  "interactive_standalone_mIoU": 58.967,
+  "interactive_abs_diff": 0.0545,
+  "grounding_ref_mIoU": 55.325,
+  "grounding_standalone_mIoU": 54.702,
+  "grounding_abs_diff": 0.623
+}

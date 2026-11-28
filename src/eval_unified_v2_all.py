@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -71,7 +72,7 @@ def eval_sam3_geometric_box_diag(
         for img_id in eval_ids:
             rgb = reader.read_rgb(f"val2017/{im2info[img_id]['file_name']}")
             h, w = rgb.shape[:2]
-            with torch.autocast("cuda", dtype=torch.float16):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
                 predictor.set_image(rgb, compute_grounding=True)
             fpn = predictor.grounding_fpn
             with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -85,7 +86,7 @@ def eval_sam3_geometric_box_diag(
                 bx, by, bw, bh = a["bbox"]
                 xyxy = np.array([bx, by, bx + bw, by + bh], dtype=np.float32)
 
-                with torch.autocast("cuda", dtype=torch.float16):
+                with torch.autocast("cuda", dtype=torch.bfloat16):
                     fm, _ = predictor.predict_box(xyxy, multimask_output=True)
                 fast_ious.append(compute_iou(fm, gt))
                 fast_bious.append(compute_boundary_iou(fm, gt))
@@ -125,6 +126,13 @@ def eval_sam3_geometric_box_diag(
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--unified_ckpt", type=str, default="/home/harshila/orcd/pool/tinyml_sam3/checkpoints/unified_v3/unified_v3_final.pt")
+    parser.add_argument("--text_ckpt_v2p", type=str, default="/home/harshila/orcd/pool/tinyml_sam3/checkpoints/unified_v2_plus/text/OpenCLIP_SVD192_6L_best.pt")
+    parser.add_argument("--img_size", type=int, default=0)
+    parser.add_argument("--out_json", type=str, default="/home/harshila/orcd/pool/tinyml_sam3/results/eval_unified_v2_all.json")
+    args = parser.parse_args()
+
     os.environ["HF_HUB_OFFLINE"] = "1"
     cache_dir = "/home/harshila/orcd/pool/tinyml_sam3/checkpoints/openclip_cache"
     os.environ["HF_HOME"] = cache_dir
@@ -137,27 +145,25 @@ def main() -> None:
     from sam3.model_builder import build_sam3_image_model
 
     device = "cuda"
-    base_l1 = data_dir / "checkpoints" / "dereg_kd_l1" / "dereg_kd_best.pt"
-    ckpt_path = data_dir / "checkpoints" / "unified_v2" / "unified_v2_final.pt"
+    base_l1 = data_dir / "checkpoints" / "efficientvit_sam_l1.pt"
+    ckpt_path = Path(args.unified_ckpt)
     student, meta = build_unified_student_from_ckpt(str(ckpt_path), str(base_l1), repos_dir, "efficientvit-sam-l1", device)
-    img_size = int(meta.get("img_size", 768))
+    img_size = int(args.img_size) if args.img_size > 0 else int(meta.get("img_size", 768))
 
     # 1. Exact Parameter Accounting
     bb_m = sum(p.numel() for p in student.backbone.parameters()) / 1e6
     nk_tot_m = sum(p.numel() for p in student.shared_neck.parameters()) / 1e6
-    int_norm_m = sum(p.numel() for p in student.int_norm.parameters()) / 1e6
-    int_neck_m = sum(
-        p.numel() for m in student.shared_neck.interactive_modules() for p in m.parameters()
+    int_proj_m = sum(
+        p.numel() for m in student.shared_neck.interactive_projection_modules() for p in m.parameters()
     ) / 1e6
-    int_adapt_m = int_neck_m + int_norm_m
     dec_m = (sum(p.numel() for p in student.prompt_encoder.parameters()) + sum(p.numel() for p in student.mask_decoder.parameters())) / 1e6
-    vision_int_m = bb_m + nk_tot_m + int_norm_m + dec_m
+    vision_int_m = bb_m + nk_tot_m + dec_m
 
     param_summary = {
         "backbone_M": round(bb_m, 2),
-        "shared_neck_total_M": round(nk_tot_m + int_norm_m, 2),
-        "shared_neck_grounding_M": round(nk_tot_m - int_neck_m, 2),
-        "shared_neck_int_adapter_M": round(int_adapt_m, 2),
+        "shared_neck_total_M": round(nk_tot_m, 2),
+        "shared_neck_grounding_M": round(nk_tot_m - int_proj_m, 2),
+        "shared_neck_int_proj_M": round(int_proj_m, 2),
         "interactive_decoder_M": round(dec_m, 2),
         "vision_plus_interactive_M": round(vision_int_m, 2),
     }
@@ -207,7 +213,7 @@ def main() -> None:
 
     txt_specs = [
         ("OpenCLIP_ViTB32", lambda: OpenCLIPStudentTextEncoder(cache_dir), text_dir_v1 / "OpenCLIP_ViTB32_best.pt"),
-        ("OpenCLIP_SVD192_6L", lambda: CompactOpenCLIPTextEncoder(cache_dir, rank=192, layer_indices=(0, 2, 4, 6, 9, 11)), text_dir_v2 / "OpenCLIP_SVD192_6L_best.pt"),
+        ("OpenCLIP_SVD192_6L", lambda: CompactOpenCLIPTextEncoder(cache_dir, rank=192, layer_indices=(0, 2, 4, 6, 9, 11)), Path(args.text_ckpt_v2p)),
         ("OpenCLIP_SVD192_4L", lambda: CompactOpenCLIPTextEncoder(cache_dir, rank=192, layer_indices=(0, 4, 8, 11)), text_dir_v2 / "OpenCLIP_SVD192_4L_best.pt"),
     ]
     for name, ctor, pth in txt_specs:
@@ -393,7 +399,7 @@ def main() -> None:
             int0 = student.forward_interactive_embed(dx_768)
             pos0 = [sam3.backbone.vision_backbone.position_encoding(f).to(f.dtype) for f in fpn0]
             bb0 = {"vision_features": fpn0[-1], "vision_pos_enc": pos0, "backbone_fpn": fpn0}
-            ms_sam1_dec = time_fn(lambda: student.forward_prompts_squash(int0, (640, 480), boxes=bx_t, multimask_output=True))
+            ms_sam3_dec = time_fn(lambda: student.forward_prompts_squash(int0, (640, 480), boxes=bx_t, multimask_output=True, out_mask_size=None))
             lf32 = torch.cat([utxt_by_m["Teacher_354M"][UNSEEN_EVAL_PHRASES[i % 20]]["language_features"] for i in range(32)], dim=1)
             lm32 = torch.cat([utxt_by_m["Teacher_354M"][UNSEEN_EVAL_PHRASES[i % 20]]["language_mask"] for i in range(32)], dim=0)
             ms_head_n1 = time_fn(lambda: sam3.forward_grounding(backbone_out={**bb0, **ctxt_by_m["Teacher_354M"]["person"]}, find_input=proc.find_stage, geometric_prompt=sam3._get_dummy_prompt(), find_target=None))
@@ -406,7 +412,7 @@ def main() -> None:
         "grounding_vision_ms": round(ms_vis_grd_n1, 2),
         "grounding_vision_b8_img_s": round(8000.0 / t_b8_grd, 1),
         "interactive_vision_ms": round(ms_vis_int_n1, 2),
-        "fast_sam1_decoder_ms": round(ms_sam1_dec, 2),
+        "sam3_int_decoder_ms": round(ms_sam3_dec, 2),
         "grounding_head_4L_n1_ms": round(ms_head_n1, 2),
         "grounding_head_4L_n32_25hit_ms": round(ms_head_n32_25, 2),
         "batched_concepts_per_sec_32_25hit": round(32000.0 / ms_head_n32_25, 1),
@@ -429,7 +435,8 @@ def main() -> None:
         "speed_l40s": speed_bench,
         "geo_box_diag_100": geo_diag,
     }
-    out_p = data_dir / "results" / "eval_unified_v2_all.json"
+    out_p = Path(args.out_json)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(full_report, indent=2))
     print("Saved complete Unified v2 evaluation report to", out_p)
 

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -54,6 +55,14 @@ def masks_from_out_multi_tau(
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--unified_ckpt", type=str, default="/home/harshila/orcd/pool/tinyml_sam3/checkpoints/unified_v3/unified_v3_final.pt")
+    parser.add_argument("--stage1_ckpt", type=str, default="/home/harshila/orcd/pool/tinyml_sam3/checkpoints/unified_v3/step1_sam3_int.pt")
+    parser.add_argument("--text_ckpt_v2p", type=str, default="/home/harshila/orcd/pool/tinyml_sam3/checkpoints/unified_v2_plus/text/OpenCLIP_SVD192_6L_best.pt")
+    parser.add_argument("--img_size", type=int, default=0)
+    parser.add_argument("--out_json", type=str, default="/home/harshila/orcd/pool/tinyml_sam3/results/eval_unified_v2_supp.json")
+    args = parser.parse_args()
+
     os.environ["HF_HUB_OFFLINE"] = "1"
     cache_dir = "/home/harshila/orcd/pool/tinyml_sam3/checkpoints/openclip_cache"
     os.environ["HF_HOME"] = cache_dir
@@ -66,13 +75,13 @@ def main() -> None:
     from sam3.model_builder import build_sam3_image_model
 
     device = "cuda"
-    base_l1 = data_dir / "checkpoints" / "dereg_kd_l1" / "dereg_kd_best.pt"
+    base_l1 = data_dir / "checkpoints" / "efficientvit_sam_l1.pt"
     orig_l1 = data_dir / "checkpoints" / "efficientvit_sam_l1.pt"
-    ckpt_final = data_dir / "checkpoints" / "unified_v2" / "unified_v2_final.pt"
-    ckpt_s1 = data_dir / "checkpoints" / "unified_v2" / "step1_ready.pt"
+    ckpt_final = Path(args.unified_ckpt)
+    ckpt_s1 = Path(args.stage1_ckpt)
 
     student, meta = build_unified_student_from_ckpt(str(ckpt_final), str(base_l1), repos_dir, "efficientvit-sam-l1", device)
-    img_size = int(meta.get("img_size", 768))
+    img_size = int(args.img_size if args.img_size > 0 else meta.get("img_size", 768))
     vision_int_m = sum(p.numel() for p in student.parameters()) / 1e6
 
     # -------------------------------------------------------------------------
@@ -98,7 +107,7 @@ def main() -> None:
     text_models: list[tuple[str, Any, float]] = [("Teacher_354M", teacher_lb, 353.72)]
     txt_specs = [
         ("OpenCLIP_ViTB32", lambda: OpenCLIPStudentTextEncoder(cache_dir), text_dir_v1 / "OpenCLIP_ViTB32_best.pt"),
-        ("OpenCLIP_SVD192_6L", lambda: CompactOpenCLIPTextEncoder(cache_dir, rank=192, layer_indices=(0, 2, 4, 6, 9, 11)), text_dir_v2 / "OpenCLIP_SVD192_6L_best.pt"),
+        ("OpenCLIP_SVD192_6L", lambda: CompactOpenCLIPTextEncoder(cache_dir, rank=192, layer_indices=(0, 2, 4, 6, 9, 11)), Path(args.text_ckpt_v2p)),
         ("OpenCLIP_SVD192_4L", lambda: CompactOpenCLIPTextEncoder(cache_dir, rank=192, layer_indices=(0, 4, 8, 11)), text_dir_v2 / "OpenCLIP_SVD192_4L_best.pt"),
     ]
     for name, ctor, pth in txt_specs:
@@ -292,13 +301,13 @@ def main() -> None:
     pt_l = torch.tensor([[1]], device=device, dtype=torch.int32)
 
     with torch.inference_mode():
-        with torch.autocast("cuda", dtype=torch.float16):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
             ms_uv2_pred_e2e = time_fn(lambda: (uv2_pred.set_image(dummy_rgb, False), uv2_pred.predict_box(dummy_box)), warmup=10, iters=40)
             ms_uv2_int_vis = time_fn(lambda: student.forward_interactive_embed(dx_768), warmup=12, iters=60)
             int0 = student.forward_interactive_embed(dx_768)
-            ms_uv2_int_dec = time_fn(lambda: student.forward_prompts_squash(int0, (640, 480), boxes=bx_t, multimask_output=True), warmup=12, iters=60)
+            ms_uv2_int_dec = time_fn(lambda: student.forward_prompts_squash(int0, (640, 480), boxes=bx_t, multimask_output=True, out_mask_size=None), warmup=12, iters=60)
             ms_uv2_int_gpu_e2e = time_fn(
-                lambda: student.forward_prompts_squash(student.forward_interactive_embed(dx_768), (640, 480), point_coords=pt_c, point_labels=pt_l, multimask_output=True),
+                lambda: student.forward_prompts_squash(student.forward_interactive_embed(dx_768), (640, 480), point_coords=pt_c, point_labels=pt_l, multimask_output=True, out_mask_size=None),
                 warmup=12, iters=60,
             )
             t_b16_int = time_fn(lambda: student.forward_interactive_embed(dx_768.repeat(16, 1, 1, 1)), warmup=6, iters=25)
@@ -419,9 +428,9 @@ def main() -> None:
     print("=== 2. L40S Speed Results ===", json.dumps(l40s_speed, indent=2))
 
     # -------------------------------------------------------------------------
-    # 3. Exact Stage-1-Only (Frozen SAM 1 L1 Decoder) Ablation on Unified v2
+    # 3. Exact Stage-1-Only (Frozen SAM 3 Decoder) Ablation
     # -------------------------------------------------------------------------
-    print("=== 3. Evaluating Stage-1-Only Unified v2 w/ Untouched SAM 1 Decoder ===")
+    print("=== 3. Evaluating Stage-1-Only Unified Student w/ Frozen SAM 3 Decoder ===")
     del student
     torch.cuda.empty_cache()
     stu_s1, _ = build_unified_student_from_ckpt(str(ckpt_s1), str(orig_l1), repos_dir, "efficientvit-sam-l1", device)
@@ -444,7 +453,8 @@ def main() -> None:
         "l40s_speed": l40s_speed,
         "stage1_frozen_decoder": s1_ablation,
     }
-    out_p = data_dir / "results" / "eval_unified_v2_supp.json"
+    out_p = Path(args.out_json)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(out, indent=2) + "\n")
     print("Saved supplemental report to", out_p)
 
