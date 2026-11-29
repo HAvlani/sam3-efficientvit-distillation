@@ -1,85 +1,87 @@
-# Distilling SAM 3 Without Concept Labels: Unified Multi-Prompt Segmentation via a Frozen Cross-Modal Interface
+# Distilling SAM 3 Without Concept Labels: Single-Pass Multi-Prompt Unification via a Frozen Cross-Modal Interface
 
 **Authors:** Nicole Lipschitz, Arjun Melwani, Harshil Avlani (MIT)
 
-We study whether a single compact model (`105.5M` active parameters, `8.2×` smaller than `860.1M` SAM 3) can distill both high-resolution geometric prompting (clicks, boxes, exemplars) and open-vocabulary concept segmentation **purely from a frozen SAM 3 teacher** (`160,870` unlabeled images, zero ground-truth mask or proprietary SA-Co concept-label supervision).
+We study whether a single compact model at one canonical `768²` resolution (`108.9M` text-active / `117.1M` 4-modality bundled parameters, `7.9× / 7.3×` smaller than `860.1M` SAM 3) can inherit SAM 3's four prompt modalities—**spatial clicks, bounding boxes, open-vocabulary text, and visual exemplars**—**purely from a frozen SAM 3 teacher** (`160,870` unlabeled images, zero ground-truth mask labels, zero proprietary SA-Co concept annotations, and zero auxiliary resolution adapters or ensemble heuristics).
 
 ---
 
 ## Research Question & What This Work Establishes
 
-1. **Teacher Error vs. Student Capacity:** Benchmarking `641.1M` SAM-ViT-H alongside `47.7M` `EfficientViT-SAM-L1` demonstrates that single-click part confusion (`17.4%` vs. `17.0%` IoU) and missed thin structures (`25.2%` vs. `26.2%` BIoU) originate in the SAM 1 teacher rather than compact student capacity.
-2. **Interface-Preserving Unification (`0.00%` Drift Across Tasks & Resolutions):** Unlike concurrent SAM 3 compressions requiring proprietary SA-Co supervision (`EfficientSAM3`) or keeping SAM 3's `860M` graph (`Mix-QSAM3`, `SAM3-UNet`), we treat SAM 3's `20.8M` `6E/4D` grounding head as a **frozen cross-modal coordinate system**. Unfreezing the grounding head collapses unseen generalization (`15.4%`), and co-training a shared vision trunk during interactive KD induces `-6.92%` unseen grounding drift despite feature anchoring. Locking the `49.4M` shared pyramid while training a disjoint `6.0M` 4-slot interactive branch and a zero-initialized `0.31M` resolution-conditioned residual adapter achieves `0.00%` drift across `768²` and `1024²` (`54.7% → 57.1%` COCO grounding recovery at `1024²`, exact `0.00 ms` identity at `768²`).
-3. **Coupling Grounding and Interactive Decoding in SRAM:** Because interactive skip features (`int_embed`) and grounding FPN maps co-reside in SRAM from one shared `6.74 ms` pass, routing DETR proposals into `MaskDecoder` either *replaces* SAM 3's `2.3M` text `segmentation_head` (`mask_mode="unified_decoder"`, `1.82 ms` faster on L40S at `99.2%–99.9%` mIoU parity) or *refines* boundaries (`mask_mode="synergistic"`, `+0.8` to `+1.3` unseen mIoU across every text tower), while bit-exact presence gating reaches `156.9 concepts/s` (`0.000%` mIoU loss).
-4. **Vocabulary Rank vs. Transformer Depth (`5` Towers, `500K` Phrases):** Across `4L` (`22.7M`), `6L` (`29.0M`), `12L-SVD` (`48.0M`), `12L-Raw` (`63.7M`), and `24L` (`353.7M`), `40×` rank-192 SVD token compression is **100% lossless** (`48.0M` `12L-SVD` reaches `62.1%`/`64.0%` unseen vs. `61.8%`/`63.5%` for `63.7M` full-vocab `OpenCLIP`), category grounding holds down to `4L` (`58.2%–58.4%`), and transformer depth alone governs compositional modifier binding (`53.5% → 56.2% → 62.1% → 66.0%`).
+1. **Teacher Error vs. Naive SAM 1-Student Collapse:** Benchmarking `641.1M` SAM-ViT-H alongside `47.7M` `EfficientViT-SAM-L1` shows that single-click part confusion (`17.4%` vs. `17.0%` IoU) and blurred thin boundaries (`25.2%` vs. `26.2%` BIoU) originate in the SAM 1 teacher itself. However, naively swapping SAM 1 for SAM 3 inside an unchanged `EfficientViT-SAM-L1` (`512²`, skip-free `64×64` decoder) lifts Large 1-click `+10.6` (`64.2% → 74.8%`) and HQSeg 1-click `+8.3` (`58.1% → 66.4%`) **yet crashes COCO ViTDet Box AP from `46.2 → 37.4` (`AP_S: 28.7 → 18.0`)** while discarding text and visual-exemplar grounding.
+2. **Single-Pass Frozen-Interface Unification (`0.00%` Drift Across All 4 Modalities):** Unlike concurrent SAM 3 compressions requiring supervised SA-Co fine-tuning (`EfficientSAM3`), replacing SAM 3's detector (`EOVSAM`), or retaining SAM 3's `860M` graph (`Mix-QSAM3`, `SAM3-UNet`), we treat SAM 3's intact `6E/6D` grounding transformer (`24.53M`) and `geometry_encoder` (`8.22M`) as a **frozen cross-modal coordinate system**. Unfreezing the grounding head collapses unseen generalization (`15.4%`), unfrozen trunk co-training causes `-6.92%` unseen grounding drift, and task-specific trunk LoRA breaks single-pass sharing. Locking our aligned `49.36M` `[288², 144², 72²]` pyramid and distilling a disjoint `5.95M` pure-`u_T` 4-slot interactive branch achieves `0.00%` drift in one `7.10 ms` shared pass—recovering `43.5` COCO AP (`+7.6` `AP_S` over naive KD), running `6.4×` faster interactively (`9.07 ms` vs. `58.3 ms`), **surpassing `860M` SAM 3 on HQSeg-44K 1-click by `+10.1` mIoU (`66.5%` vs. `56.4%`)**, and transferring zero-shot to 1-box multi-instance visual-exemplar discovery (`65.6%` union mIoU, `15.1%` non-seed discovery vs. `0.0%` for box-only segmenters).
+3. **Exact Vision-Stride Attribution:** Evaluating SAM 3's uncompressed `353.7M` text encoder directly atop our `768²` pyramid proves that small-concept grounding (`26.1%` `mIoU_S` vs. `25.8%` with our `29.0M` `6L` text student) and `7×7` `roi_align` non-seed exemplar discovery are **100% vision-stride-bound**, with zero category-level loss from `12.2×` text compression (`56.5% / 57.9%` vs. `56.1% / 58.1%` COCO mIoU).
+4. **Three-Axis Text Scaling Law (`9` Towers, `500K` Clean Phrases, Image-Free):** Pure 1-stage image-free token alignment outperforms 2-stage hidden-trajectory + image calibration by `+3.4` to `+4.5` unseen mIoU (`60.3% / 64.4%` vs. `57.0% / 59.8%`). Across SVD rank `r ∈ {64, 128, 192, 512}`, depth `{4L, 6L, 12L, 24L}`, and weight-shared looped `6L×2` (`12` sequential passes at `29.0M` params), category nouns hold flat down to `r=64` (`7.9×` smaller vs. `OpenCLIP`, `15.9×` vs. SAM 3) and `4L` (`22.7M`), rank-`192` SVD (`2.64×` vs. `OpenCLIP`, `5.28×` vs. SAM 3) is completely lossless (`66.4%` vs. `65.1%` full-vocab `12L`), and **weight-shared `Looped 6L×2` (`63.7%`) proves compositional modifier binding requires distinct higher-layer parameters rather than recurrent attention hops**.
 
 ---
 
-## Single-Pyramid Unified Architecture (`105.5M` Active E2E)
+## Single-Resolution (`768²`) Unified Architecture
 
 | Module | Params | Role |
 | :--- | :---: | :--- |
-| **Shared Trunk** (`EfficientViT-L1` backbone) | 38.04M | Single multi-resolution (`768²` / `1024²`) squash pass shared across all prompt types |
-| **Shared `GroupNorm` Pyramid** (`UnifiedSharedFPNNeck`) | 13.36M | `11.32M` shared/grounding `[fpn0..2]` + `0.31M` zero-init scale-covariant `1024²` grounding adapter + `1.73M` native SAM 3 projections (`sam_hr0/1`, `sam_emb2`) |
-| **Interactive Head** (SAM 3 `PromptEncoder` + High-Res `MaskDecoder`) | 4.22M | 4-slot SAM 3 high-res (`288²`/`384²`) mask decoding + iterative `mask_input` refinement (`55.62M` vision+interactive; `7.16 ms` GPU E2E at `768²` on L40S) |
-| **Grounding Head** (SAM 3 `6E/4D` Frozen) | 20.84M *(24.53M `6E/6D`)* | 100%-frozen cross-modal transformer + bit-exact presence gating (`+8.22M` live `geometry_encoder` bundled standalone: `113.75M` / `217.82 MB` `BF16`) |
-| **Text Encoder** (`OpenCLIP_SVD192_6L` / `12L` Optional) | 29.04M *(47.96M `12L`)* | Rank-192 SVD + trajectory/Stage-B distilled tower (`500K` leak-free LVIS+RefCOCO+COCO phrases; `12.2×` / `7.4×` smaller than `353.7M` teacher) |
-| **Total Unified Model (`Ours`)** | **105.5M** *(109.2M `6E/6D`)* | **`8.2×` smaller active end-to-end than SAM 3 (`860.1M`)** |
+| **Shared Trunk** (`EfficientViT-L1` backbone) | 38.04M | Canonical `768²` unpadded squash pass shared across all 4 prompt modalities |
+| **Shared `GroupNorm` Pyramid** (`UnifiedSharedFPNNeck`) | 13.05M | `11.32M` locked `[288², 144², 72²]` shared/grounding FPN + `1.73M` interactive projections (`sam_hr0/1`, `sam_emb2`; `0` scale adapters) |
+| **Interactive Head** (SAM 3 `PromptEncoder` + High-Res `MaskDecoder`) | 4.22M | Pure-`u_T` 4-slot high-res (`288²`) mask decoding + stateful `mask_input` refinement (`55.31M` vision+interactive; `9.07 ms` GPU E2E on L40S) |
+| **Intact Grounding Head + Exemplar Encoder** (SAM 3 Frozen) | 32.75M | `24.53M` intact `6E/6D` DETR + `segmentation_head` (`20.84M` optional `6E/4D`) + `8.22M` `geometry_encoder` for 1-box visual exemplars |
+| **1-Stage SVD Text Encoder** (`OpenCLIP_SVD192_6L` / `12L`) | 29.04M *(47.96M `12L`)* | Image-free rank-192 SVD tower (`9.58M` vocab: `2.64×` vs. `OpenCLIP`, `5.28×` vs. SAM 3; `12.2×` / `7.4×` smaller than `353.7M` teacher) |
+| **Total Unified Model (`Ours`)** | **108.9M text-active** *(117.1M 4-modality)* | **`7.9×` smaller text-active (`7.3×` bundled, `224.28 MB` `BF16`) than SAM 3 (`860.1M`)** |
 
 ---
 
-## Standalone Deployment (`UnifiedSAM3Predictor`)
+## Standalone 4-Modality Deployment (`UnifiedSAM3Predictor`)
 
-Self-contained native `BF16` checkpoint (`checkpoints/unified_efficientvit_sam3_bf16.pt`, `217.82 MB`, `>=2D` weights in `BF16` + `1D` norms/biases/running stats in `FP32`; verified `0.012%` interactive, `0.007%` text-grounding, and `0.028%` exemplar-box mIoU parity vs. in-memory reference with ZERO dependency on `sam3.pt` or OpenCLIP downloads):
+Self-contained native `BF16` checkpoint (`checkpoints/unified_efficientvit_sam3_bf16.pt`, `224.28 MB`, verified `0.015%` box, `0.002%` text, and `0.003%` visual-exemplar mIoU parity vs. reference with ZERO dependency on `sam3.pt` or OpenCLIP downloads):
 
 ```python
 from predictor import UnifiedSAM3Predictor
 
-pred = UnifiedSAM3Predictor.from_pretrained("checkpoints/unified_efficientvit_sam3_bf16.pt", device="cuda", img_size=768)
-pred.set_image(rgb_image, compute_grounding=True)  # pass img_size=1024 for high-detail mode
-box_mask, iou = pred.predict_box(box_xyxy)         # pixel xyxy across all prompt APIs
-click_mask, iou, lr_logits = pred.predict_points(coords, labels, return_logits=True)
-refined_mask, iou = pred.predict_points(coords_3pt, labels_3pt, mask_input=lr_logits)
-text_results = pred.predict_text(["red double decker bus", "brick wall"], threshold=0.35, mask_mode="synergistic")
+pred = UnifiedSAM3Predictor.from_pretrained("checkpoints/unified_efficientvit_sam3_bf16.pt", device="cuda")
+pred.set_image(rgb_image, compute_grounding=True)          # single 7.1 ms shared 768^2 pass
+box_mask, iou = pred.predict_box(box_xyxy)                 # 1. Interactive bounding boxes
+click_mask, iou, lr = pred.predict_points(pts, lbls, return_logits=True)
+refined_mask, iou = pred.predict_points(pts3, lbls3, mask_input=lr)  # 2. Stateful clicks
+text_out = pred.predict_text(["red double decker bus", "brick wall"], threshold=0.35)  # 3. Open-vocab text
+exemplar_out = pred.predict_exemplar(seed_box_xyxy, threshold=0.35)  # 4. 1-box visual-exemplar discovery
 ```
 
 ---
 
-## Zero-Shot Results vs. SAM 3 & SAM-ViT-H (NVIDIA L40S, Zero Heuristics)
+## Zero-Shot Results Across All 4 Modalities (NVIDIA L40S)
 
-### 1. Interactive Geometric Segmentation (COCO 2017 Val & HQSeg-44K)
+### 1. Interactive Points & Boxes (Fair Stateful `mask_input` 3-Click Protocol Across All Models)
 
-| Model | E2E / Int. Params | L40S GPU Latency | COCO AP (`AP_S`) | GT-Box | COCO 1-pt (`S / M / L`) | COCO 3-pt *(Refined)* | HQSeg Box | HQSeg 1-pt | HQSeg 3-pt *(Refined)* |
+| Model | E2E / Int. Params | L40S GPU Latency | COCO AP (`AP_S`) | GT-Box | COCO 1-pt (`S / M / L`) | COCO 3-pt *(Stateless)* | HQSeg Box | HQSeg 1-pt | HQSeg 3-pt *(Stateless)* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **SAM 3 (Teacher, `1008²`)** | 860.1M / 461.8M | 58.3 ms (`17.2 img/s` B=8) | **46.9** (29.4) | 78.7 | **67.1** (**63.7** / 70.8 / 67.6) | 75.0 | 79.5 | 56.4 | 76.0 |
-| **SAM-ViT-H (`1024²`)** | 641.1M / 641.1M | 126.5 ms (`7.2 img/s` E2E) | 46.6 (**30.4**) | 78.3 | 59.0 (57.3 / 61.9 / 57.9) | 73.9 | 73.8 | 53.4 | 79.3 |
-| **EfficientViT-SAM-L1 (SAM 1)** | — / 47.7M | 9.6 ms\* (`418.6 img/s` B=16) | 46.2 (28.7) | **79.6** | 57.0 (49.4 / 60.8 / 64.2) | 74.3 | 78.9 | 58.1 | 81.3 |
-| **Ours (`768²` Default)** | **105.5M / 55.6M** | **7.16 ms** (`121.4 img/s` B=8) | 43.6 (25.1) | 76.1 | 64.8 (56.2 / 70.7 / **70.9**) | 74.9 *(78.0)* | 78.1 | **62.5** | 78.7 *(83.5)* |
-| **Ours (`1024²` Multi-Res)** | **105.5M / 55.6M** | 14.0 ms (`50.2 img/s` B=8) | **44.5** (**26.8**) | **77.0** | **66.2** (**59.3** / **71.4** / 70.6) | **75.4 *(78.7)*** | **79.6** | 62.4 | **79.8 *(84.9)*** |
+| **SAM 3 Teacher (`1008²`)** | 860.1M / 461.8M | 58.3 ms (`17.2 img/s` B=8) | **46.9** (29.4) | 78.7 | **67.1** (**63.7** / **70.8** / 67.6) | **80.8** *(75.0)* | **79.5** | 56.4 | **84.7** *(76.0)* |
+| **SAM-ViT-H (`1024²`)** | — / 641.1M | 126.5 ms (`7.2 img/s` E2E) | 46.6 (**30.4**) | 78.3 | 59.0 (57.3 / 61.9 / 57.9) | 78.2 *(73.9)* | 73.8 | 53.4 | 83.2 *(79.3)* |
+| **EfficientViT-SAM-L1 (SAM 1)** | — / 47.7M | 9.6 ms (`418.6 img/s` B=16) | 46.2 (28.7) | **79.6** | 57.0 (49.4 / 60.8 / 64.2) | 74.1 *(74.3)* | 78.9 | 58.1 | 79.5 *(81.3)* |
+| **Unchanged `L1` + SAM 3 KD** | — / 47.7M | **7.4 ms** (`488.7 img/s` B=16) | 37.4 (18.0) | 70.8 | 58.8 (42.2 / 67.1 / **74.8**) | — *(69.1)* | 71.7 | 66.4 | — *(73.8)* |
+| **Ours (Canonical `768²`)** | **108.9M / 55.3M** | **9.07 ms** (`119.5 img/s` B=8) | 43.5 (25.6) | 76.3 | **64.7** (53.6 / 70.7 / 74.7) | **77.7** *(72.7)* | **79.2** | **66.5** | **82.7** *(77.4)* |
 
-\*`9.62 ms` predictor E2E (`3.59 ms` GPU vision) for `L1`; `Ours` (`768²`) measures `7.16 ms` pipelined interactive GPU E2E (`6.32 ms` vision + `1.93 ms` high-res decoder; `8.1×` faster than SAM 3 and `17.7×` faster than SAM-ViT-H). At `1024²`, `Ours` retains **`98.7%` of `860.1M` SAM 3's COCO 1-Click (`66.2%` vs. `67.1%`; `+9.2` over `L1` and `+7.2` over SAM-ViT-H)**, beats SAM 3 on Medium/Large COCO 1-Click and 3-Click (`75.4%` stateless / `78.7%` `mask_input` refined), and surpasses both SAM 3 and SAM-ViT-H across all HQSeg-44K metrics (`79.6%` Box, `62.4%` 1-Click, `84.9%` refined 3-Click).
+### 2. Open-Vocabulary Text, Zero-Shot Visual Exemplars & 9-Tower Scaling (`768²`, Intact `6E/6D`)
 
-### 2. Open-Vocabulary Grounding, Rank-vs-Depth Scaling & Cross-Head Synergy (`768²`, L40S `BF16`)
-
-| Configuration (`500` COCO Val + `600` Unseen Prompts) | Active E2E | L40S Vis Thr. | Cached E2E Latency | COCO mIoU | Neg FP | Pres. F1 | Unseen mIoU |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| SAM 3 Teacher (`24L` Text `353.7M`, `6E/6D`, `τ=0.50`) | 860.1M (`1.0×`) | `17.2 img/s` | `75.5 ms` (`141.7 c/s` `N=32`) | **66.7** | **0.5%** | **93.8** | 100.0% *(ref)* |
-| Ours (`SVD192-6L`, Unmodified `6E/6D`, `τ=0.50`) | 109.2M (`7.9×`) | **`132.4 img/s` (`7.7×`)** | `26.7 ms` | 56.4 | **1.9%** | 87.3 | 51.2% |
-| **Ours (`SVD192-6L` `29.0M`, `6E/4D`, `τ=0.35`, DETR / Synergistic)** | **105.5M (`8.2×`)** | **`132.4 img/s` (`7.7×`)** | **`23.1 / 25.4 ms` (`156.9 c/s` `N=32`)** | **58.4 / 58.6** | 3.0% | 90.4 | **56.2% / 57.0%** |
-| **Ours (`SVD192-12L` `48.0M`, `6E/4D`, `τ=0.35`, DETR / Synergistic)** | 123.9M (`6.9×`) | **`132.4 img/s` (`7.7×`)** | `23.1 / 25.4 ms` | 58.3 / 58.4 | **2.7%** | **90.5** | **62.1% / 63.1%** *(64.0% `τ=0.28`)* |
-| Ours (`SVD192-4L` `22.7M`, `6E/4D`, `τ=0.35`) | **98.7M (`8.7×`)** | **`132.4 img/s` (`7.7×`)** | **`23.1 ms`** | 58.4 | 2.8% | 90.1 | 53.5% |
+| Configuration (`500` COCO + `600` Unseen + `1,432` Exemplars) | Text-Act. M | L40S E2E (`N=32` c/s) | COCO (`τ=.50 / .35`) | Neg FP (`τ=.50`) | Unseen (`τ=.50 / .35`) | Exemplar Union (`All / Multi / Non-Seed`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| SAM 3 Teacher (`24L` `353.7M`, `1008²`, `6E/6D`) | 860.1M (`1.0×`) | `75.5 ms` (`84.9 c/s`) | **66.7** *(τ=.50)* | **0.5%** | 100.0% *(ref)* | **74.7% / 70.2% / 54.0%** |
+| Ours + Exact `24L` Teacher Text (`6E/6D` Upper Bound) | 433.6M (`2.0×`) | `27.2 ms` (`136.3 c/s`) | 56.1 / 58.1 | 1.7% | 63.6% / **70.1%** | — |
+| `OpenCLIP_Full_12L` (`63.7M`, `25.3M` Full-512 Vocab) | 143.5M (`6.0×`) | `27.2 ms` (`136.3 c/s`) | **56.7** / 58.0 | **1.4%** | 62.5% / 65.1% | — |
+| **`OpenCLIP_SVD192_12L` (`48.0M`, `9.58M` Lossless SVD)** | 127.8M (`6.7×`) | `27.2 ms` (`136.3 c/s`) | 56.5 / 58.0 | 1.5% | **63.1% / 66.4%** | **65.6% / 51.4% / 15.1%** |
+| `OpenCLIP_SVD64_12L` (`41.6M`, `3.19M` `7.9×` Smaller Vocab) | 121.4M (`7.1×`) | `27.2 ms` (`136.3 c/s`) | 56.4 / **58.1** | **1.4%** | 59.6% / 58.7% | — |
+| `OpenCLIP_SVD192_6Lx2` (`29.0M`, Weight-Shared `12` Hops) | 108.9M (`7.9×`) | `27.2 ms` (`136.3 c/s`) | 56.6 / 58.0 | 1.7% | 59.3% / 63.7% | — |
+| **`OpenCLIP_SVD192_6L` (`29.0M`, 1-Stage Default, `6E/6D`)** | **108.9M (`7.9×`)** | **`27.2 ms` (`136.3 c/s`)** | 56.5 / 57.9 | 1.7% | **60.3% / 64.4%** | **65.6% / 51.4% / 15.1%** |
+| `OpenCLIP_SVD192_6L` (`6E/4D` Early-Exit Speed Ablation) | **105.2M (`8.2×`)** | **`23.5 ms` (`151.1 c/s`)** | 56.2 / 58.1 | 1.7% | 59.7% / 64.4% | 63.7% / 49.4% / 13.8% |
 
 ---
 
 ## Reproducing Figures & Builds
 
 ```bash
-# Regenerate quantitative STIX-serif PDF/PNG figures from results/*.json
+# Regenerate clean STIX-serif PDF/PNG figures from canonical JSONs in results/
 python3 src/generate_single_purpose_plots_cpu.py
 
-# Compile final report (NeurIPS 2025) and 36x24 conference poster
+# Compile final NeurIPS report and 36x24 conference poster
 pdflatex report.tex && bibtex report && pdflatex report.tex && pdflatex report.tex
 pdflatex poster.tex && pdflatex poster.tex
 ```
 
-> **Note:** Checkpoints and raw dataset archives are excluded via `.gitignore`; active training/evaluation/benchmark scripts live in `src/`, ORCD Slurm scripts in `cluster_scripts/`, and earlier experimental iterations in `archive/`.
+> **Note:** Checkpoints and raw dataset archives are excluded via `.gitignore`; active training/evaluation/export scripts live in `src/`, ORCD Slurm scripts in `cluster_scripts/`, and earlier experimental iterations in `archive/`.

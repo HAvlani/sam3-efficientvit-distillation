@@ -1,11 +1,11 @@
-"""Self-Contained Canonical 106.1M Active / 113.4M Bundled Unified EfficientViT-SAM3 (`UnifiedSAM3Predictor`).
-Loads from ONE portable BF16 checkpoint (`unified_efficientvit_sam3_bf16.pt`) with ZERO dependency
-on `sam3.pt` or OpenCLIP weight downloads, serving:
-  - Single-pass multi-resolution vision encoding (`768^2` fast default or `1024^2` high-res mode)
-  - Geometric interactive segmentation via SAM 3's native high-res decoder with iterative `mask_input`
-    refinement & fast batched box decoding: `predict_points(...)`, `predict_box(...)`, `predict_boxes_batch(...)`
-  - Open-vocabulary text & exemplar-box concept grounding (live `geometry_encoder` + bit-exact batched
-    presence gating): `predict_text(...)`
+"""Self-Contained Unified EfficientViT-SAM3 (`UnifiedSAM3Predictor`, Single `768^2` Pass).
+Unifies all four SAM 3 image prompt modalities from ONE shared `[288^2, 144^2, 72^2]` vision pass
+around SAM 3's 100%-intact frozen grounding interface (`6E/6D` DETR + `segmentation_head` + `geometry_encoder`):
+  1. Interactive points (`predict_points`, supporting stateful `mask_input` refinement)
+  2. Interactive bounding boxes (`predict_box`, `predict_boxes_batch`)
+  3. Zero-shot visual exemplars (`predict_exemplar`: 1 exemplar box -> all instances of that visual concept)
+  4. Open-vocabulary text (`predict_text`, with optional bit-exact presence gating)
+Zero `ScaleAdapterBlock`, zero `0.5/0.5` ensemble heuristics.
 """
 from __future__ import annotations
 
@@ -25,15 +25,17 @@ from unified_student import (
     UnifiedSharedFPNNeck,
     UnifiedSquashPredictor,
     UnifiedStudentModel,
-    preprocess_image,
     reset_leaked_cuda_autocast,
 )
 
 
 class StandaloneCompactTextEncoder(nn.Module):
-    """Rank-192 SVD + N-layer OpenCLIP ViT-B-32 text tower + residual MLP adapter (29.04M for 6L)."""
+    """
+    Rank-`r` SVD + `num_layers` OpenCLIP ViT-B-32 text tower (`num_loops=1` standard, `num_loops=2`
+    weight-shared recursive `6L x 2` executing `2 * num_layers` sequential self-attention passes).
+    """
 
-    def __init__(self, rank: int = 192, num_layers: int = 6):
+    def __init__(self, rank: int = 192, num_layers: int = 6, num_loops: int = 1):
         super().__init__()
         import open_clip
 
@@ -42,6 +44,10 @@ class StandaloneCompactTextEncoder(nn.Module):
 
         vocab_size = clip_m.token_embedding.weight.shape[0]
         width = clip_m.token_embedding.weight.shape[1]
+        self.rank = rank
+        self.num_layers = num_layers
+        self.num_loops = num_loops
+
         self.emb_u = nn.Embedding(vocab_size, rank)
         self.emb_u.weight.requires_grad_(False)
         self.emb_v = nn.Linear(rank, width, bias=False)
@@ -54,6 +60,11 @@ class StandaloneCompactTextEncoder(nn.Module):
         self.ln_final = clip_m.ln_final
         self.register_buffer("attn_mask", clip_m.attn_mask[:32, :32].detach().clone(), persistent=False)
 
+        if num_loops > 1:
+            self.loop_embed = nn.Parameter(torch.zeros(num_loops, 1, width))
+        else:
+            self.register_parameter("loop_embed", None)
+
         self.skip_proj = nn.Linear(width, 256)
         self.mlp_adapter = nn.Sequential(
             nn.Linear(width, width),
@@ -63,30 +74,39 @@ class StandaloneCompactTextEncoder(nn.Module):
         nn.init.zeros_(self.mlp_adapter[-1].weight)
         nn.init.zeros_(self.mlp_adapter[-1].bias)
 
+    @staticmethod
+    def _fast_svd_factors(w_emb: torch.Tensor, rank: int) -> tuple[torch.Tensor, torch.Tensor]:
+        w64 = w_emb.detach().to(torch.float64).cpu()
+        gram = w64.T @ w64
+        evals, evecs = torch.linalg.eigh(gram)
+        idx = torch.argsort(evals, descending=True)[:rank]
+        v_r = evecs[:, idx]
+        s_r = torch.sqrt(torch.clamp(evals[idx], min=1e-12))
+        u_r = (w64 @ v_r) / s_r.unsqueeze(0)
+        sv_t = (v_r * s_r.unsqueeze(0)).to(torch.float32).contiguous()
+        return u_r.to(torch.float32).contiguous(), sv_t
+
     @classmethod
     def from_openclip_svd(
         cls,
         cache_dir: str,
         rank: int = 192,
         layer_indices: tuple[int, ...] | list[int] = (0, 2, 4, 6, 9, 11),
+        num_loops: int = 1,
     ) -> "StandaloneCompactTextEncoder":
-        """Construct and warm-initialize from OpenCLIP ViT-B-32 weights + rank-`r` SVD factor."""
+        """Construct and warm-initialize from OpenCLIP ViT-B-32 weights + exact rank-`r` SVD."""
         import open_clip
 
-        inst = cls(rank=rank, num_layers=len(layer_indices))
+        inst = cls(rank=rank, num_layers=len(layer_indices), num_loops=num_loops)
         clip_m, _, _ = open_clip.create_model_and_transforms(
             "ViT-B-32", pretrained="laion2b_s34b_b79k", cache_dir=cache_dir
         )
         del clip_m.visual
 
-        w_emb = clip_m.token_embedding.weight.detach().float().cpu()
-        u_mat, s_vals, vh_mat = torch.linalg.svd(w_emb, full_matrices=False)
-        u_r = u_mat[:, :rank].contiguous()
-        sv_r = (s_vals[:rank].unsqueeze(1) * vh_mat[:rank, :]).contiguous()
-
+        u_r, sv_t = cls._fast_svd_factors(clip_m.token_embedding.weight, rank=rank)
         inst.emb_u.weight.data.copy_(u_r)
         inst.emb_u.weight.requires_grad_(False)
-        inst.emb_v.weight.data.copy_(sv_r.T)
+        inst.emb_v.weight.data.copy_(sv_t)
 
         inst.positional_embedding.data.copy_(clip_m.positional_embedding[:32].detach().clone())
         inst.transformer.resblocks = nn.ModuleList([copy.deepcopy(clip_m.transformer.resblocks[i]) for i in layer_indices])
@@ -100,25 +120,16 @@ class StandaloneCompactTextEncoder(nn.Module):
         attn_mask_pad = tok_ids == 0
         x = self.emb_v(self.emb_u(tok_ids)) + self.positional_embedding[:seq_len]
         cmask = self.attn_mask[:seq_len, :seq_len].to(x.dtype)
-        x = self.transformer(x, attn_mask=cmask)
+        if self.num_loops == 1:
+            x = self.transformer(x, attn_mask=cmask)
+        else:
+            for lp in range(self.num_loops):
+                x = x + self.loop_embed[lp].to(x.dtype)
+                for blk in self.transformer.resblocks:
+                    x = blk(x, attn_mask=cmask)
         x = self.ln_final(x)
         h = self.skip_proj(x) + self.mlp_adapter(x)
         return h.transpose(0, 1), attn_mask_pad
-
-    def forward_tokens_with_hidden(
-        self, tok_ids: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
-        seq_len = tok_ids.shape[1]
-        attn_mask_pad = tok_ids == 0
-        x = self.emb_v(self.emb_u(tok_ids)) + self.positional_embedding[:seq_len]
-        cmask = self.attn_mask[:seq_len, :seq_len].to(x.dtype)
-        hiddens: list[torch.Tensor] = []
-        for blk in self.transformer.resblocks:
-            x = blk(x, attn_mask=cmask)
-            hiddens.append(x)
-        x = self.ln_final(x)
-        h = self.skip_proj(x) + self.mlp_adapter(x)
-        return h.transpose(0, 1), attn_mask_pad, hiddens
 
 
 CompactTextEncoder = StandaloneCompactTextEncoder
@@ -136,8 +147,8 @@ class _DummyVLBackbone(nn.Module):
         self.vision_backbone = _DummyVisionBackbone(pos_enc)
 
 
-def build_standalone_sam3_head(num_dec_layers: int = 4) -> nn.Module:
-    """Construct SAM 3's `6E/4D` (`21.8M`) or `6E/6D` (`24.5M`) grounding head + `8.2M` `geometry_encoder`."""
+def build_standalone_sam3_head(num_dec_layers: int = 6) -> nn.Module:
+    """Construct SAM 3's intact `6E/6D` (`24.53M` text-active) + `8.22M` `geometry_encoder` (`32.75M` total)."""
     from sam3.model.sam3_image import Sam3Image
     from sam3.model_builder import (
         _create_dot_product_scoring,
@@ -177,19 +188,22 @@ class StandaloneUnifiedSAM3(nn.Module):
     def __init__(
         self,
         evit_model: nn.Module,
-        num_dec_layers: int = 4,
+        num_dec_layers: int = 6,
         text_rank: int = 192,
         text_layers: int = 6,
+        text_loops: int = 1,
         repos_dir: str = DEFAULT_REPOS_DIR,
     ):
         super().__init__()
         self.vision_int = UnifiedStudentModel(evit_model, UnifiedSharedFPNNeck().float(), repos_dir=repos_dir)
-        self.text_encoder = StandaloneCompactTextEncoder(rank=text_rank, num_layers=text_layers)
+        self.text_encoder = StandaloneCompactTextEncoder(
+            rank=text_rank, num_layers=text_layers, num_loops=text_loops
+        )
         self.grounding_head = build_standalone_sam3_head(num_dec_layers=num_dec_layers)
 
 
 class UnifiedSAM3Predictor:
-    """Canonical single-pass interactive + open-vocabulary + exemplar-box predictor."""
+    """Canonical single-pass (`768^2`) predictor across points, boxes, visual exemplars, and text."""
 
     def __init__(
         self,
@@ -224,7 +238,6 @@ class UnifiedSAM3Predictor:
         ckpt_path: str | Path,
         repos_dir: str | Path = DEFAULT_REPOS_DIR,
         device: str = "cuda",
-        img_size: int | None = None,
     ) -> "UnifiedSAM3Predictor":
         ensure_repo_paths(repos_dir)
         import pkg_resources
@@ -235,9 +248,10 @@ class UnifiedSAM3Predictor:
         evit_sam = create_efficientvit_sam_model("efficientvit-sam-l1", pretrained=False)
         model = StandaloneUnifiedSAM3(
             evit_sam,
-            num_dec_layers=int(ck.get("num_dec_layers", 4)),
+            num_dec_layers=int(ck.get("num_dec_layers", 6)),
             text_rank=int(ck.get("text_rank", 192)),
             text_layers=int(ck.get("text_layers", 6)),
+            text_loops=int(ck.get("text_loops", 1)),
             repos_dir=str(repos_dir),
         )
         reset_leaked_cuda_autocast()
@@ -248,8 +262,7 @@ class UnifiedSAM3Predictor:
 
         bpe_path = pkg_resources.resource_filename("sam3", "assets/bpe_simple_vocab_16e6.txt.gz")
         tokenizer = SimpleTokenizer(bpe_path=bpe_path)
-        use_sz = int(img_size if img_size is not None else ck.get("img_size", 768))
-        return cls(model=model, tokenizer=tokenizer, img_size=use_sz, device=device)
+        return cls(model=model, tokenizer=tokenizer, img_size=768, device=device)
 
     def _ctx(self):
         if self.device.startswith("cuda"):
@@ -257,9 +270,9 @@ class UnifiedSAM3Predictor:
         return torch.autocast("cpu", enabled=False)
 
     @torch.inference_mode()
-    def set_image(self, image_rgb: np.ndarray, compute_grounding: bool = True, img_size: int | None = None) -> None:
+    def set_image(self, image_rgb: np.ndarray, compute_grounding: bool = True) -> None:
         with self._ctx():
-            self._vis_pred.set_image(image_rgb, compute_grounding=compute_grounding, img_size=img_size)
+            self._vis_pred.set_image(image_rgb, compute_grounding=compute_grounding)
         if compute_grounding and self._vis_pred.grounding_fpn is not None and self.device.startswith("cuda"):
             self._vis_pred.grounding_fpn = [f.to(torch.bfloat16) for f in self._vis_pred.grounding_fpn]
 
@@ -318,32 +331,42 @@ class UnifiedSAM3Predictor:
         return lf, lm
 
     @torch.inference_mode()
+    def predict_exemplar(
+        self,
+        boxes_xyxy: np.ndarray,
+        box_labels: list[int | bool] | np.ndarray | None = None,
+        threshold: float = 0.50,
+        use_presence_gating: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Zero-shot visual-exemplar concept segmentation matching SAM 3's `Sam3Processor.add_geometric_prompt`:
+        prompts `geometry_encoder` with one or more exemplar boxes (in pixel `xyxy` format) plus `"visual"`
+        token placeholder to detect and segment ALL instances of that visual concept in the image.
+        """
+        res = self.predict_text(
+            prompts=["visual"],
+            threshold=threshold,
+            boxes_xyxy=boxes_xyxy,
+            box_labels=box_labels,
+            use_presence_gating=use_presence_gating,
+        )
+        return res[0]
+
+    @torch.inference_mode()
     def predict_text(
         self,
         prompts: str | list[str],
-        threshold: float = 0.35,
+        threshold: float = 0.50,
         boxes_xyxy: np.ndarray | None = None,
-        box_labels: list[int] | np.ndarray | None = None,
+        box_labels: list[int | bool] | np.ndarray | None = None,
         use_presence_gating: bool = True,
-        mask_mode: str = "detr",
     ) -> list[dict[str, Any]]:
-        """
-        Open-vocabulary text and optional exemplar-box concept detection using SAM 3's grounding head,
-        live `geometry_encoder` (`boxes_xyxy` in pixel xyxy format), and optional cross-head routing:
-          - `mask_mode="detr"`: standard SAM 3 `segmentation_head` (`288^2`)
-          - `mask_mode="unified_decoder"`: skip `segmentation_head` completely and batch-decode DETR
-            `pred_boxes_xyxy` directly through the co-resident high-res interactive `MaskDecoder`
-          - `mask_mode="synergistic"`: feed `(pred_boxes_xyxy, mask_input=pred_masks)` into the
-            co-resident high-res interactive `MaskDecoder` and fuse logits with DETR `pred_masks`
-        """
+        """Open-vocabulary text and visual-exemplar concept segmentation via SAM 3's frozen `6E/6D` head."""
         from sam3.model.data_misc import FindStage
 
-        assert mask_mode in ("detr", "unified_decoder", "synergistic"), f"Unknown mask_mode={mask_mode}"
         assert self.grounding_fpn is not None and self.orig_hw is not None, (
             "Call set_image(..., compute_grounding=True) first."
         )
-        if mask_mode != "detr":
-            assert self.int_embed is not None, "Interactive embeddings required for cross-head mask_mode."
         plist = [prompts] if isinstance(prompts, str) else list(prompts)
         h, w = self.orig_hw
         gh = self.model.grounding_head
@@ -384,7 +407,7 @@ class UnifiedSAM3Predictor:
                         l_t = torch.from_numpy(l_arr).to(device=self.device).unsqueeze(1).expand(k_b, n)
                     geo.append_boxes(b_t, l_t)
 
-            if use_presence_gating or mask_mode == "unified_decoder":
+            if use_presence_gating:
                 prompt, prompt_mask, bb_in = gh._encode_prompt(bb_in, find_in, geo)
                 bb_in, enc_out, _ = gh._run_encoder(bb_in, find_in, prompt, prompt_mask)
                 out: dict[str, Any] = {"encoder_hidden_states": enc_out["encoder_hidden_states"]}
@@ -402,7 +425,7 @@ class UnifiedSAM3Predictor:
                 present_idx = torch.nonzero((probs > threshold).any(dim=1), as_tuple=False).squeeze(-1)
                 k = int(present_idx.numel())
                 seg_masks_present = None
-                if k > 0 and mask_mode != "unified_decoder":
+                if k > 0:
                     seg_out = gh.segmentation_head(
                         backbone_feats=bb_in["backbone_fpn"],
                         obj_queries=hs[-1:, present_idx],
@@ -423,7 +446,7 @@ class UnifiedSAM3Predictor:
             results: list[dict[str, Any]] = []
             for i, ptxt in enumerate(plist):
                 keep = probs[i] > threshold
-                if i not in idx_to_slot or not keep.any() or (mask_mode != "unified_decoder" and seg_masks_present is None):
+                if i not in idx_to_slot or not keep.any() or seg_masks_present is None:
                     results.append({
                         "prompt": ptxt,
                         "present": False,
@@ -436,41 +459,21 @@ class UnifiedSAM3Predictor:
                     continue
 
                 boxes_px = out["pred_boxes_xyxy"][i, keep].float().clamp(0.0, 1.0) * scale_xyxy
-                if mask_mode == "unified_decoder":
-                    lr_int, iou_p = self.model.vision_int.forward_prompts_squash(
-                        self.int_embed, (h, w), boxes=boxes_px, multimask_output=True, out_mask_size=None
-                    )
-                    best_s = torch.argmax(iou_p, dim=1)
-                    ridx = torch.arange(len(best_s), device=lr_int.device)
-                    up_m = F.interpolate(lr_int[ridx, best_s].unsqueeze(1).float(), size=(h, w), mode="bilinear", align_corners=False)
-                    masks = up_m.gt(0.0).squeeze(1).cpu().numpy()
-                elif mask_mode == "synergistic":
-                    slot = idx_to_slot[i]
-                    raw_m = seg_masks_present[slot, keep]
-                    lr_int, _ = self.model.vision_int.forward_prompts_squash(
-                        self.int_embed, (h, w), boxes=boxes_px, mask_inputs=raw_m.unsqueeze(1), multimask_output=False, out_mask_size=None
-                    )
-                    up_int = F.interpolate(lr_int[:, 0:1].float(), size=(h, w), mode="bilinear", align_corners=False)
-                    up_detr = F.interpolate(raw_m.unsqueeze(1).float(), size=(h, w), mode="bilinear", align_corners=False)
-                    masks = (0.5 * up_int + 0.5 * up_detr).gt(0.0).squeeze(1).cpu().numpy()
-                else:
-                    slot = idx_to_slot[i]
-                    raw_m = seg_masks_present[slot, keep]
-                    masks = (
-                        F.interpolate(raw_m.unsqueeze(1).float(), size=(h, w), mode="bilinear", align_corners=False)
-                        .gt(0.0)
-                        .squeeze(1)
-                        .cpu()
-                        .numpy()
-                    )
-
-                union = masks.any(axis=0)
+                slot = idx_to_slot[i]
+                raw_m = seg_masks_present[slot, keep]
+                masks = (
+                    F.interpolate(raw_m.unsqueeze(1).float(), size=(h, w), mode="bilinear", align_corners=False)
+                    .gt(0.0)
+                    .squeeze(1)
+                    .cpu()
+                    .numpy()
+                )
                 results.append({
                     "prompt": ptxt,
                     "present": True,
                     "presence_score": float(pres[i, 0].item()),
                     "masks": masks,
-                    "union_mask": union,
+                    "union_mask": masks.any(axis=0),
                     "scores": probs[i, keep].float().cpu().numpy(),
                     "boxes": boxes_px.cpu().numpy(),
                 })

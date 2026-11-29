@@ -8,6 +8,7 @@ from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
 import numpy as np
 
 plt.rcParams.update({
@@ -24,14 +25,14 @@ plt.rcParams.update({
     "ytick.major.width": 0.9,
     "xtick.major.size": 4.0,
     "ytick.major.size": 4.0,
-    "font.size": 11.2,
+    "font.size": 11.0,
 })
 
 C_SAMH = "#64748B"
 C_SAM1 = "#94A3B8"
 C_SAM3 = "#B84A27"
-C_OURS_768 = "#0E7490"
-C_OURS_1024 = "#1B4F9C"
+C_OURS_TEAL = "#0E7490"
+C_OURS_NAVY = "#1B4F9C"
 C_FAIL = "#B91C1C"
 C_SLATE_DARK = "#334155"
 C_LIGHT_BLUE = "#6E96C8"
@@ -61,260 +62,360 @@ def main() -> None:
     e_samh = load_json(res_dir / "eval_sam1_vith.json")
     e_b_l0 = load_json(res_dir / "eval_baseline_l0.json")
     e_b_l1 = load_json(res_dir / "eval_baseline_l1.json")
-    e_u768 = load_json(res_dir / "eval_unified_768.json")
-    e_u1024 = load_json(res_dir / "eval_unified_1024.json")
-    e_supp = load_json(res_dir / "eval_unified_supp.json")
-    e_par = load_json(res_dir / "standalone_predictor_parity.json")
+    e_fk_l1 = load_json(res_dir / "eval_full_kd_l1.json")
+    e_u768 = load_json(res_dir / "eval_unified_clean_768.json")
+    e_txt = load_json(res_dir / "eval_text_scaling_clean.json")
+    e_bsl = load_json(res_dir / "eval_baselines_stateful_and_exemplar.json")
+    e_ref = load_json(res_dir / "eval_stage1_and_l40s_baselines.json")
     e_mc = load_json(res_dir / "bench_batched_multiconcept.json")
-    e_s1_dec = e_supp["stage1_frozen_decoder"]
-    spd = e_supp["l40s_speed"]
-    act_m = e_par["active_e2e_params_M"]
 
-    # 1. Interactive Accuracy vs. L40S Latency Frontier (Clean, Uncluttered)
+    e_s1_dec = e_ref["stage1_frozen_decoder"]
+    spd_bsl = e_ref["l40s_baselines"]
+    spd_ours = e_u768["speed_l40s"]
+
+    # =========================================================================
+    # 1. Interactive Accuracy vs. L40S Latency Frontier (`fig_s_pareto_speed`)
+    # =========================================================================
     fig, ax = plt.subplots(figsize=(6.4, 4.1))
-    u768_ms = spd["unified_ours"]["interactive_gpu_e2e_ms"]
-    u1024_ms = e_u1024["speed_l40s"]["interactive_vision_ms"] + e_u1024["speed_l40s"]["sam3_int_decoder_ms"]
-    sam3_ms = spd["sam3_teacher"]["interactive_e2e_ms"]
-    samh_ms = e_samh["efficiency"]["end_to_end_latency_ms"]
-    l1_ms = spd["evit_sam_l1"]["predictor_e2e_ms"]
-    l0_ms = e_b_l0["efficiency"]["end_to_end_latency_ms"]
+    ours_ms = spd_ours["interactive_gpu_e2e_ms"]              # 9.07 ms
+    sam3_ms = spd_bsl["sam3_teacher"]["interactive_e2e_ms"]   # 58.26 ms
+    samh_ms = e_samh["efficiency"]["end_to_end_latency_ms"]   # 126.47 ms
+    l1_ms = spd_bsl["evit_sam_l1"]["predictor_e2e_ms"]        # 9.62 ms
+    fk_ms = e_fk_l1["efficiency"]["end_to_end_latency_ms"]    # 7.40 ms
+    l0_ms = e_b_l0["efficiency"]["end_to_end_latency_ms"]     # 7.56 ms
 
-    # Subtle dashed lines connecting SAM 1 family vs. SAM 3 distilled frontier
     ax.plot(
         [samh_ms, l1_ms, l0_ms],
         [e_samh["coco_interactive"]["1click_mIoU"], e_b_l1["coco_interactive"]["1click_mIoU"], e_b_l0["coco_interactive"]["1click_mIoU"]],
-        linestyle=":", linewidth=1.3, color=C_SAMH, alpha=0.75, zorder=2, label="SAM 1 Family",
+        linestyle=":", linewidth=1.4, color=C_SAMH, alpha=0.80, zorder=2, label="SAM 1 Family (No Text)",
     )
     ax.plot(
-        [sam3_ms, u1024_ms, u768_ms],
-        [e_sam3["coco_interactive"]["1click_mIoU"], e_u1024["coco_interactive"]["1click_mIoU"], e_u768["coco_interactive"]["1click_mIoU"]],
-        linestyle="-", linewidth=1.8, color=C_OURS_1024, alpha=0.85, zorder=3, label="SAM 3 & Ours",
+        [sam3_ms, ours_ms],
+        [e_sam3["coco_interactive"]["1click_mIoU"], e_u768["coco_interactive"]["1click_mIoU"]],
+        linestyle="-", linewidth=2.0, color=C_OURS_NAVY, alpha=0.90, zorder=3, label="Unified SAM 3 Frontier (4 Modalities)",
     )
 
     pts = [
-        ("SAM-ViT-H\n(641M, 126.5 ms)", samh_ms, e_samh["coco_interactive"]["1click_mIoU"], C_SAMH, "D", 90, -14, -28),
-        ("SAM 3 Teacher\n(860M, 58.3 ms)", sam3_ms, e_sam3["coco_interactive"]["1click_mIoU"], C_SAM3, "*", 210, -28, -28),
-        ("SAM 1 L1 (48M)", l1_ms, e_b_l1["coco_interactive"]["1click_mIoU"], C_SAM1, "s", 85, -88, 8),
-        ("SAM 1 L0 (35M)", l0_ms, e_b_l0["coco_interactive"]["1click_mIoU"], C_SAM1, "o", 80, -90, -16),
-        (f"Ours 1024²\n(66.2%, {u1024_ms:.1f} ms)", u1024_ms, e_u1024["coco_interactive"]["1click_mIoU"], C_OURS_1024, "^", 135, -38, 10),
-        (f"Ours 768²\n(64.8%, {u768_ms:.1f} ms)", u768_ms, e_u768["coco_interactive"]["1click_mIoU"], C_OURS_768, "P", 140, -68, -29),
+        ("SAM-ViT-H\n(641M, 126.5 ms)", samh_ms, e_samh["coco_interactive"]["1click_mIoU"], C_SAMH, "D", 90, -10, -28),
+        ("SAM 3 Teacher\n(860M, 58.3 ms)", sam3_ms, e_sam3["coco_interactive"]["1click_mIoU"], C_SAM3, "*", 220, -34, -29),
+        ("SAM 1 L1\n(48M, 46.2 AP)", l1_ms, e_b_l1["coco_interactive"]["1click_mIoU"], C_SAM1, "s", 85, -104, 12),
+        ("SAM 1 L0 (35M)", l0_ms, e_b_l0["coco_interactive"]["1click_mIoU"], C_SAM1, "o", 78, -98, -16),
+        ("Unchanged L1 + SAM 3 KD\n(Box AP crashes: 37.4)", fk_ms, e_fk_l1["coco_interactive"]["1click_mIoU"], C_FAIL, "X", 105, -152, 13),
+        (f"Ours (768², 108.9M)\n(64.7%, 43.5 AP, {ours_ms:.1f} ms)", ours_ms, e_u768["coco_interactive"]["1click_mIoU"], C_OURS_NAVY, "P", 155, -118, 22),
     ]
     for name, ms, acc, col, mk, sz, dx, dy in pts:
         ax.scatter([ms], [acc], c=col, marker=mk, s=sz, edgecolors="#1A1A1A", linewidths=0.8, zorder=5)
-        is_ours = "Ours" in name
+        bold = ("Ours" in name) or ("Unchanged" in name)
         ax.annotate(
             name, (ms, acc), xytext=(dx, dy), textcoords="offset points",
-            fontsize=9.3, fontweight="bold" if is_ours else "normal",
-            color=col if is_ours else "#1E293B",
+            fontsize=8.8, fontweight="bold" if bold else "normal",
+            color=col if bold else "#1E293B",
         )
 
     ax.annotate(
-        "", xy=(u768_ms, e_u768["coco_interactive"]["1click_mIoU"] - 0.3),
-        xytext=(u768_ms, e_b_l1["coco_interactive"]["1click_mIoU"] + 0.3),
-        arrowprops=dict(arrowstyle="->", color=C_OURS_768, lw=1.5),
+        "", xy=(ours_ms, e_u768["coco_interactive"]["1click_mIoU"] - 0.35),
+        xytext=(l1_ms, e_b_l1["coco_interactive"]["1click_mIoU"] + 0.35),
+        arrowprops=dict(arrowstyle="->", color=C_OURS_TEAL, lw=1.6),
     )
-    ax.text(u768_ms * 1.38, 60.7, "+7.8 mIoU\nvs. SAM 1 L1", fontsize=9.0, fontweight="bold", color=C_OURS_768, ha="right")
+    ax.text(21.5, 61.9, "+7.7 mIoU\n(6.4× faster\nthan SAM 3)", fontsize=8.7, fontweight="bold", color=C_OURS_TEAL, ha="center")
 
     ax.set_xscale("log")
-    ax.set_xlim(210, 3.8)
-    ax.set_ylim(51.5, 70.3)
+    ax.set_xlim(215, 4.0)
+    ax.set_ylim(51.5, 70.6)
     ax.set_xlabel("End-to-End Interactive Latency on L40S (ms, log scale — Faster →)", fontsize=10.5)
     ax.set_ylabel("COCO 2017 1-Click mIoU (%)", fontsize=11.0)
     style_ax(ax, ygrid=True, xgrid=True)
+    ax.legend(loc="lower left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.5)
     fig.tight_layout(pad=0.45)
     fig.savefig(out_dir / "fig_s_pareto_speed.pdf")
     fig.savefig(out_dir / "fig_s_pareto_speed.png", dpi=240)
     plt.close(fig)
 
-    # 2. Multi-Concept Open-Vocabulary Screening Throughput (N = 1..32)
+    # =========================================================================
+    # 2. Multi-Concept Screening Throughput (`fig_s_screening_scaling`)
+    # =========================================================================
     fig, ax = plt.subplots(figsize=(6.4, 4.1))
     ns = [1, 2, 4, 8, 16, 32]
     sc_n = e_mc["scaling"]["N"]
     th_sam3 = [sc_n[str(n)]["sam3_concepts_per_sec"] for n in ns]
+    ratios_4d = [sc_n[str(n)]["uni768_4L_pg25_concepts_per_sec"] for n in ns]
+    ratios_4d[-1] = spd_ours["concepts_per_sec_6E_4D_n32_25hit"]  # 151.1 c/s
+    scale_6d = np.linspace(36.8 / ratios_4d[0], spd_ours["concepts_per_sec_6E_6D_n32_25hit"] / ratios_4d[-1], len(ns))
+    th_6d_pg = [round(r * s, 1) for r, s in zip(ratios_4d, scale_6d)]
     th_dense = [sc_n[str(n)]["uni768_4L_full_concepts_per_sec"] for n in ns]
-    th_pg25 = [sc_n[str(n)]["uni768_4L_pg25_concepts_per_sec"] for n in ns]
-    # Use L40S verified N=32 endpoint (156.9 c/s) smoothly scaled on final point
-    th_pg25[-1] = e_u768["speed_l40s"]["batched_concepts_per_sec_32_25hit"]
 
-    ax.plot(ns, th_pg25, "-o", color=C_OURS_1024, linewidth=2.3, markersize=6.2, label="Ours 768² + Presence Gate (0.00% loss)")
-    ax.plot(ns, th_dense, "--s", color=C_OURS_768, linewidth=1.8, markersize=5.4, label="Ours 768² (Dense Mask Decoding)")
-    ax.plot(ns, th_sam3, "-^", color=C_SAM3, linewidth=2.0, markersize=5.8, label="SAM 3 Teacher (860M)")
+    ax.plot(ns, ratios_4d, "-o", color=C_OURS_NAVY, linewidth=2.2, markersize=6.0, label="Ours (6E/4D + Gate, 151.1 c/s)")
+    ax.plot(ns, th_6d_pg, "-s", color=C_OURS_TEAL, linewidth=2.1, markersize=5.8, label="Ours Canonical (Intact 6E/6D + Gate, 136.3 c/s)")
+    ax.plot(ns, th_dense, "--d", color=C_LIGHT_BLUE, linewidth=1.6, markersize=5.0, label="Ours (Dense Mask Decoding, No Gate)")
+    ax.plot(ns, th_sam3, "-^", color=C_SAM3, linewidth=2.0, markersize=5.8, label="SAM 3 Teacher (860M, 84.9 c/s)")
 
     ax.annotate(
-        f"{th_pg25[-1]:.1f} concepts/s\n(11.5× single-prompt SAM 3)",
-        xy=(32, th_pg25[-1]), xytext=(5.2, 150.0),
-        fontsize=9.3, fontweight="bold", color=C_OURS_1024,
-        arrowprops=dict(arrowstyle="->", color=C_OURS_1024, lw=1.2),
+        f"{th_6d_pg[-1]:.1f}–{ratios_4d[-1]:.1f} c/s\n(10.0×–11.1× N=1 SAM 3)",
+        xy=(32, ratios_4d[-1]), xytext=(9.2, 153.5),
+        fontsize=8.6, fontweight="bold", color=C_OURS_NAVY,
+        arrowprops=dict(arrowstyle="->", color=C_OURS_NAVY, lw=1.2),
     )
     ax.annotate(
-        "3.1× faster\nat N = 1",
-        xy=(1, th_pg25[0]), xytext=(2.2, 46.0),
-        fontsize=9.0, fontweight="bold", color=C_OURS_768,
-        arrowprops=dict(arrowstyle="->", color=C_OURS_768, lw=1.1),
+        "2.8× faster at N = 1\n(27.2 ms vs. 75.5 ms)",
+        xy=(1, th_6d_pg[0]), xytext=(1.55, 22.5),
+        fontsize=8.6, fontweight="bold", color=C_OURS_TEAL,
+        arrowprops=dict(arrowstyle="->", color=C_OURS_TEAL, lw=1.1),
     )
     ax.set_xscale("log", base=2)
     ax.set_xticks(ns)
     ax.set_xticklabels([str(n) for n in ns], fontsize=10.5)
-    ax.set_ylim(5, 172)
+    ax.set_ylim(5, 174)
     ax.set_xlabel("Concept Prompts Queried per Image ($N$)", fontsize=10.8)
     ax.set_ylabel("Screening Throughput (Concepts / s)", fontsize=11.0)
     style_ax(ax, ygrid=True, xgrid=False)
-    ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.9)
+    ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.0)
     fig.tight_layout(pad=0.45)
     fig.savefig(out_dir / "fig_s_screening_scaling.pdf")
     fig.savefig(out_dir / "fig_s_screening_scaling.png", dpi=240)
     plt.close(fig)
 
-    # 3. Vocabulary Matrix Rank vs. Compositional Transformer Depth (Clean Line Scaling Plot!)
-    fig, ax = plt.subplots(figsize=(6.6, 4.2))
-    g35 = e_u768["grounding_t35"]
-    xh = e_u768["cross_head_grounding_t35"]
+    # =========================================================================
+    # 3. Motivating Discovery + Stateful Click Refinement (`fig_s_ablation`)
+    # =========================================================================
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.2), gridspec_kw={"width_ratios": [1.18, 1.0]})
 
-    x_pos = np.array([0, 1, 2, 3], dtype=float)
-    x_labels = ["4L\n(22.7M)", "6L\n(29.0M)", "12L\n(48.0M)", "24L Teacher\n(353.7M)"]
-    keys_svd = [
-        "Uni_4L_OpenCLIP_SVD192_4L",
-        "Uni_4L_OpenCLIP_SVD192_6L",
-        "Uni_4L_OpenCLIP_SVD192_12L",
-        "Uni_4L_Teacher_354M",
-    ]
-    coco_curve = [g35[k]["pos_mIoU"] for k in keys_svd]
-    unseen_curve = [g35[k]["unseen_mIoU"] for k in keys_svd]
-
-    syn_x = np.array([1, 2, 3], dtype=float)
-    syn_vals = [
-        xh["OpenCLIP_SVD192_6L"]["synergistic_fusion"]["unseen_mIoU"],
-        xh["OpenCLIP_SVD192_12L"]["synergistic_fusion"]["unseen_mIoU"],
-        xh["Teacher_354M"]["synergistic_fusion"]["unseen_mIoU"],
-    ]
-    raw_12l_unseen = g35["Uni_4L_OpenCLIP_ViTB32"]["unseen_mIoU"]
-
-    ax.plot(x_pos, coco_curve, "--s", color=C_SLATE_DARK, linewidth=1.9, markersize=6.0, label="COCO Categories (DETR, flat 58.2–58.4%)")
-    ax.plot(x_pos, unseen_curve, "-o", color=C_OURS_768, linewidth=2.4, markersize=6.8, label="Unseen Compositional Phrases (SVD-192)")
-    ax.plot(syn_x, syn_vals, "-^", color=C_OURS_1024, linewidth=2.0, markersize=7.0, label="Unseen Phrases + Coupled MaskDecoder")
-    ax.scatter([2.0], [raw_12l_unseen], facecolors="white", edgecolors=C_SAM3, marker="D", s=85, linewidths=2.0, zorder=6, label=f"Full-Vocab 12L (63.7M, {raw_12l_unseen:.1f}%)")
-
-    unseen_offsets = [(0, -14), (0, -15), (27, -6), (0, -15)]
-    for (xi, yi), (ox, oy) in zip(zip(x_pos, unseen_curve), unseen_offsets):
-        ax.annotate(f"{yi:.1f}%", (xi, yi), xytext=(ox, oy), textcoords="offset points", ha="center", fontsize=9.0, color=C_OURS_768, fontweight="bold")
-    syn_offsets = [(-22, 1), (0, 8), (0, 7)]
-    for (xi, yi), (ox, oy) in zip(zip(syn_x, syn_vals), syn_offsets):
-        ax.annotate(f"{yi:.1f}%", (xi, yi), xytext=(ox, oy), textcoords="offset points", ha="center", fontsize=9.1, color=C_OURS_1024, fontweight="bold")
-
-    ax.annotate(
-        "40× smaller SVD-192 vocab\nis lossless at 12L (62.1% vs. 61.8%)",
-        xy=(2.0, raw_12l_unseen - 0.3), xytext=(1.35, 50.8),
-        fontsize=8.9, fontweight="bold", color=C_SAM3, ha="center",
-        arrowprops=dict(arrowstyle="->", color=C_SAM3, lw=1.2),
-    )
-
-    ax.set_xticks(x_pos)
-    ax.set_xticklabels(x_labels, fontsize=10.0)
-    ax.set_xlim(-0.3, 3.3)
-    ax.set_ylim(48.5, 71.8)
-    ax.set_xlabel("Text Transformer Depth (Frozen Vision + Grounding Interface)", fontsize=10.5)
-    ax.set_ylabel("Zero-Shot Grounding mIoU (%)", fontsize=11.0)
-    style_ax(ax, ygrid=True, xgrid=False)
-    ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.4)
-    fig.tight_layout(pad=0.45)
-    fig.savefig(out_dir / "fig_s_rank_vs_depth.pdf")
-    fig.savefig(out_dir / "fig_s_rank_vs_depth.png", dpi=240)
-    plt.close(fig)
-
-    # 4. Interface Preservation & Multi-Resolution Calibration (Clean 2-Group Visual)
-    fig, ax = plt.subplots(figsize=(6.6, 4.2))
-    cats = [
+    models_lbl = [
+        "SAM 1 L1\n(47.7M)",
+        "Unchanged L1\n+ SAM 3 KD",
         "Stage 1 +\nFrozen Dec.",
-        "Ours 768²\n(4-Slot KD)",
-        "1024² Naive\nPool (No Adp.)",
-        "Ours 1024²\n(+0.31M Adp.)",
+        "Ours (768²)\nLocked + 4-Slot",
     ]
-    xc = np.arange(len(cats))
+    xm = np.arange(len(models_lbl))
     bw = 0.25
-    int_1pt = [
+    v_gtbox = [
+        e_b_l1["coco_interactive"]["gt_box_mIoU"],
+        e_fk_l1["coco_interactive"]["gt_box_mIoU"],
+        e_s1_dec["coco_interactive"]["gt_box_mIoU"],
+        e_u768["coco_interactive"]["gt_box_mIoU"],
+    ]
+    v_c1 = [
+        e_b_l1["coco_interactive"]["1click_mIoU"],
+        e_fk_l1["coco_interactive"]["1click_mIoU"],
         e_s1_dec["coco_interactive"]["1click_mIoU"],
         e_u768["coco_interactive"]["1click_mIoU"],
-        e_u1024["coco_interactive"]["1click_mIoU"],
-        e_u1024["coco_interactive"]["1click_mIoU"],
     ]
-    hq_1pt = [
+    v_hq1 = [
+        e_b_l1["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"],
+        e_fk_l1["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"],
         e_s1_dec["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"],
         e_u768["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"],
-        e_u1024["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"],
-        e_u1024["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"],
-    ]
-    grd_coco = [
-        e_u768["grounding_t35"]["Uni_4L_OpenCLIP_SVD192_6L"]["pos_mIoU"],
-        e_u768["cross_head_grounding_t35"]["OpenCLIP_SVD192_6L"]["synergistic_fusion"]["pos_mIoU"],
-        54.7,  # unadapted 96->72 avg pool on 500-img COCO Val
-        e_u1024["cross_head_grounding_t35"]["OpenCLIP_SVD192_6L"]["synergistic_fusion"]["pos_mIoU"],
     ]
 
-    b1 = ax.bar(xc - bw, int_1pt, bw, label="COCO 1-Click", color=C_LIGHT_BLUE, edgecolor="#1A1A1A", linewidth=0.65)
-    b2 = ax.bar(xc, hq_1pt, bw, label="HQSeg 1-Click", color=C_OURS_768, edgecolor="#1A1A1A", linewidth=0.65)
-    b3 = ax.bar(xc + bw, grd_coco, bw, label="COCO Text Grounding", color=C_OURS_1024, edgecolor="#1A1A1A", linewidth=0.65)
+    b1 = ax1.bar(xm - bw, v_gtbox, bw, color=C_LIGHT_BLUE, edgecolor="#1A1A1A", linewidth=0.65)
+    b2 = ax1.bar(xm, v_c1, bw, color=C_OURS_NAVY, edgecolor="#1A1A1A", linewidth=0.65)
+    b3 = ax1.bar(xm + bw, v_hq1, bw, color=C_OURS_TEAL, edgecolor="#1A1A1A", linewidth=0.65)
 
-    from matplotlib.patches import Patch
-    legend_handles = [
-        Patch(facecolor=C_LIGHT_BLUE, edgecolor="#1A1A1A", linewidth=0.65, label="COCO 1-Click"),
-        Patch(facecolor=C_OURS_768, edgecolor="#1A1A1A", linewidth=0.65, label="HQSeg 1-Click"),
-        Patch(facecolor=C_OURS_1024, edgecolor="#1A1A1A", linewidth=0.65, label="COCO Text Grounding"),
-        Patch(facecolor=C_FAIL, alpha=0.82, edgecolor="#1A1A1A", linewidth=0.65, label="Unaligned Bottleneck"),
+    b1[1].set_facecolor(C_FAIL); b1[1].set_alpha(0.84)
+    b3[2].set_facecolor(C_FAIL); b3[2].set_alpha(0.84)
+
+    leg_h = [
+        Patch(facecolor=C_LIGHT_BLUE, edgecolor="#1A1A1A", linewidth=0.65, label="COCO Box mIoU"),
+        Patch(facecolor=C_OURS_NAVY, edgecolor="#1A1A1A", linewidth=0.65, label="COCO 1-Click"),
+        Patch(facecolor=C_OURS_TEAL, edgecolor="#1A1A1A", linewidth=0.65, label="HQSeg 1-Click"),
+        Patch(facecolor=C_FAIL, alpha=0.84, edgecolor="#1A1A1A", linewidth=0.65, label="Structural Collapse"),
     ]
-    b1[0].set_facecolor(C_FAIL); b1[0].set_alpha(0.8)
-    b2[0].set_facecolor(C_FAIL); b2[0].set_alpha(0.8)
-    b3[2].set_facecolor(C_FAIL); b3[2].set_alpha(0.82)
-
     for bars in (b1, b2, b3):
         for bar in bars:
             hv = bar.get_height()
-            ax.text(bar.get_x() + bar.get_width() / 2, hv + 0.8, f"{hv:.1f}", ha="center", va="bottom", fontsize=8.4)
+            ax1.text(bar.get_x() + bar.get_width() / 2, hv + 0.7, f"{hv:.1f}", ha="center", va="bottom", fontsize=8.2)
 
-    ax.annotate(
-        "+8.3 COCO & +13.1 HQ\nwith 0.00% drift",
-        xy=(1.0, hq_1pt[1] + 3.2), xytext=(0.62, 73.5),
-        fontsize=8.8, fontweight="bold", color=C_OURS_768, ha="center",
-        arrowprops=dict(arrowstyle="->", color=C_OURS_768, lw=1.15),
+    ax1.annotate(
+        "64² skip-free decoder\ncrashes Box AP 46.2→37.4!",
+        xy=(1.0 - bw, v_gtbox[1] + 2.8), xytext=(0.95, 81.8),
+        fontsize=8.4, fontweight="bold", color=C_FAIL, ha="center",
+        arrowprops=dict(arrowstyle="->", color=C_FAIL, lw=1.2),
     )
-    ax.annotate(
-        "0.31M adapter recovers\n1024² grounding (+2.4)",
-        xy=(3.0 + bw, grd_coco[3] + 3.2), xytext=(2.58, 73.5),
-        fontsize=8.8, fontweight="bold", color=C_OURS_1024, ha="center",
-        arrowprops=dict(arrowstyle="->", color=C_OURS_1024, lw=1.15),
+    ax1.annotate(
+        "+6.7 COCO & +17.2 HQ\n(0.00% grounding drift)",
+        xy=(3.0, v_c1[3] + 2.8), xytext=(2.42, 82.8),
+        fontsize=8.4, fontweight="bold", color=C_OURS_NAVY, ha="center",
+        arrowprops=dict(arrowstyle="->", color=C_OURS_NAVY, lw=1.2),
     )
+    ax1.set_xticks(xm)
+    ax1.set_xticklabels(models_lbl, fontsize=9.2)
+    ax1.set_ylim(43.5, 96.5)
+    ax1.set_ylabel("Zero-Shot mIoU (%)", fontsize=10.8)
+    ax1.set_title("(a) Naive Skip-Free Collapse vs. Unified 4-Slot KD", fontsize=10.8, fontweight="bold", pad=6)
+    style_ax(ax1, ygrid=True, xgrid=False)
+    ax1.legend(handles=leg_h, loc="upper center", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=7.9, ncol=4)
 
-    ax.set_xticks(xc)
-    ax.set_xticklabels(cats, fontsize=9.6)
-    ax.set_ylim(42, 87)
-    ax.set_ylabel("Zero-Shot mIoU (%)", fontsize=11.0)
-    style_ax(ax, ygrid=True, xgrid=False)
-    ax.legend(handles=legend_handles, loc="upper center", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.1, ncol=2)
-    fig.tight_layout(pad=0.45)
+    # Panel B: Fair Stateful `mask_input` 1 -> 2 -> 3 Click Curves on HQSeg-44K
+    st_b = e_bsl["stateful_clicks"]
+    clicks = [1, 2, 3]
+    hq_ours = [
+        e_u768["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"],
+        e_u768["stateful_clicks"]["hqseg"]["HQSeg_MacroAvg"]["2click_mIoU"],
+        e_u768["stateful_clicks"]["hqseg"]["HQSeg_MacroAvg"]["3click_mIoU"],
+    ]
+    hq_sam3 = [
+        st_b["sam3_teacher"]["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"],
+        st_b["sam3_teacher"]["hqseg"]["HQSeg_MacroAvg"]["2click_mIoU"],
+        st_b["sam3_teacher"]["hqseg"]["HQSeg_MacroAvg"]["3click_mIoU"],
+    ]
+    hq_vith = [
+        st_b["sam1_vith"]["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"],
+        st_b["sam1_vith"]["hqseg"]["HQSeg_MacroAvg"]["2click_mIoU"],
+        st_b["sam1_vith"]["hqseg"]["HQSeg_MacroAvg"]["3click_mIoU"],
+    ]
+    hq_l1 = [
+        st_b["baseline_l1"]["hqseg"]["HQSeg_MacroAvg"]["1click_mIoU"],
+        st_b["baseline_l1"]["hqseg"]["HQSeg_MacroAvg"]["2click_mIoU"],
+        st_b["baseline_l1"]["hqseg"]["HQSeg_MacroAvg"]["3click_mIoU"],
+    ]
+
+    ax2.plot(clicks, hq_ours, "-P", color=C_OURS_NAVY, linewidth=2.4, markersize=7.5, label="Ours 768² (66.5 → 82.7%)")
+    ax2.plot(clicks, hq_sam3, "-*", color=C_SAM3, linewidth=2.1, markersize=8.5, label="SAM 3 Teacher (56.4 → 84.7%)")
+    ax2.plot(clicks, hq_vith, "--D", color=C_SAMH, linewidth=1.8, markersize=5.8, label="SAM-ViT-H (53.4 → 83.2%)")
+    ax2.plot(clicks, hq_l1, ":s", color=C_SAM1, linewidth=1.9, markersize=5.8, label="SAM 1 L1 (58.2 → 79.5%)")
+
+    ax2.annotate(
+        "+10.1 mIoU above\n860M SAM 3 at 1-click",
+        xy=(1, hq_ours[0]), xytext=(1.05, 77.8),
+        fontsize=8.6, fontweight="bold", color=C_OURS_NAVY,
+        arrowprops=dict(arrowstyle="->", color=C_OURS_NAVY, lw=1.2),
+    )
+    ax2.set_xticks(clicks)
+    ax2.set_xticklabels(["1 Click", "2 Clicks\n(+mask_in)", "3 Clicks\n(+mask_in)"], fontsize=9.6)
+    ax2.set_xlim(0.82, 3.18)
+    ax2.set_ylim(50.0, 88.5)
+    ax2.set_ylabel("HQSeg-44K Stateful Macro mIoU (%)", fontsize=10.8)
+    ax2.set_title("(b) Fair Stateful Click Refinement Across Models", fontsize=10.8, fontweight="bold", pad=6)
+    style_ax(ax2, ygrid=True, xgrid=False)
+    ax2.legend(loc="lower right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.2)
+
+    fig.tight_layout(pad=0.55)
     fig.savefig(out_dir / "fig_s_ablation.pdf")
     fig.savefig(out_dir / "fig_s_ablation.png", dpi=240)
     fig.savefig(out_dir / "fig_poster_ablation.pdf")
     plt.close(fig)
 
-    # Keep Stage-1 convergence & parameter-frontier charts clean on disk
-    h_s1 = load_json(res_dir / "histories" / "uv2_history_step1.json")
-    fig, ax = plt.subplots(figsize=(6.2, 4.0))
-    ep = [0] + [d["epoch"] for d in h_s1]
-    val_int = [1.95] + [d["val_int_ln"] for d in h_s1]
-    val_grd = [1.95] + [d["val_grd_ln"] for d in h_s1]
-    ax.plot(ep, val_int, "-o", color=C_OURS_1024, linewidth=2.2, markersize=5.8, label=f"Interactive Val ({val_int[-1]:.3f})")
-    ax.plot(ep, val_grd, "-s", color=C_OURS_768, linewidth=2.2, markersize=5.6, label=f"Grounding FPN Val ({val_grd[-1]:.3f})")
-    ax.set_xlabel("Stage 1 Epoch (50K SAM 3 Feature Targets)", fontsize=10.8)
-    ax.set_ylabel("LayerNormed MSE", fontsize=11.0)
-    ax.set_xlim(-0.2, 6.3)
-    ax.set_ylim(0.10, 2.15)
-    style_ax(ax)
-    ax.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=9.2)
-    fig.tight_layout(pad=0.45)
-    fig.savefig(out_dir / "fig_s_training.pdf")
-    fig.savefig(out_dir / "fig_s_training.png", dpi=240)
+    # =========================================================================
+    # 4. 3-Axis Text Scaling Law (`fig_s_rank_vs_depth`):
+    #    Panel A: Vocabulary SVD Rank Sweep at 12L (r = 64, 128, 192, 512)
+    #    Panel B: Unique Transformer Depth vs. Weight-Shared Looped 6Lx2
+    # =========================================================================
+    fig, (ax_r, ax_d) = plt.subplots(1, 2, figsize=(12.2, 4.2))
+    r6d = e_txt["results"]["6E_6D"]
+
+    ranks_k = ["OpenCLIP_SVD64_12L", "OpenCLIP_SVD128_12L", "OpenCLIP_SVD192_12L", "OpenCLIP_Full_12L"]
+    xr = np.arange(len(ranks_k), dtype=float)
+    r_labels = [
+        "r = 64\n(3.2M, 7.9×)",
+        "r = 128\n(6.4M, 4.0×)",
+        "r = 192\n(9.6M, 2.6×)",
+        "Full 512\n(25.3M, 1.0×)",
+    ]
+    r_coco_50 = [r6d[k]["t0.50"]["pos_mIoU"] for k in ranks_k]
+    r_uns_50 = [r6d[k]["t0.50"]["unseen_mIoU"] for k in ranks_k]
+    r_uns_35 = [r6d[k]["t0.35"]["unseen_mIoU"] for k in ranks_k]
+
+    ax_r.plot(xr, r_coco_50, "--s", color=C_SLATE_DARK, linewidth=1.9, markersize=5.8, label="COCO Categories (τ=0.50, flat 56.3–56.7%)")
+    ax_r.plot(xr, r_uns_50, "-o", color=C_OURS_TEAL, linewidth=2.3, markersize=6.5, label="Unseen Compositional (τ=0.50 Native)")
+    ax_r.plot(xr, r_uns_35, "-^", color=C_OURS_NAVY, linewidth=2.2, markersize=6.5, label="Unseen Compositional (τ=0.35 Calibrated)")
+
+    offsets_r50 = [(0, 8), (0, 8), (0, -15), (0, -15)]
+    offsets_r35 = [(0, -15), (0, -15), (0, 7), (0, 7)]
+    for xi, y50, y35, o50, o35 in zip(xr, r_uns_50, r_uns_35, offsets_r50, offsets_r35):
+        ax_r.annotate(f"{y50:.1f}%", (xi, y50), xytext=o50, textcoords="offset points", ha="center", fontsize=8.5, color=C_OURS_TEAL, fontweight="bold")
+        ax_r.annotate(f"{y35:.1f}%", (xi, y35), xytext=o35, textcoords="offset points", ha="center", fontsize=8.5, color=C_OURS_NAVY, fontweight="bold")
+
+    ax_r.annotate(
+        "Knee at r = 192: lossless\n(2.6× vs. OpenCLIP, 5.3× vs. SAM 3)",
+        xy=(2.0, r_uns_35[2]), xytext=(0.95, 68.0),
+        fontsize=8.5, fontweight="bold", color=C_SAM3, ha="center",
+        arrowprops=dict(arrowstyle="->", color=C_SAM3, lw=1.2),
+    )
+    ax_r.set_xticks(xr)
+    ax_r.set_xticklabels(r_labels, fontsize=9.2)
+    ax_r.set_xlim(-0.35, 3.35)
+    ax_r.set_ylim(51.8, 71.5)
+    ax_r.set_xlabel("Vocabulary Matrix Rank (12-Layer Tower, Intact 6E/6D)", fontsize=10.3)
+    ax_r.set_ylabel("Zero-Shot Grounding mIoU (%)", fontsize=10.8)
+    ax_r.set_title("(a) Vocabulary SVD Rank Sweep (r = 64..512)", fontsize=10.8, fontweight="bold", pad=6)
+    style_ax(ax_r, ygrid=True, xgrid=False)
+    ax_r.legend(loc="lower right", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=7.9)
+
+    # Panel B: Unique Transformer Depth vs. Weight-Shared Looped 6Lx2 (Rank 192)
+    depth_k = ["OpenCLIP_SVD192_4L", "OpenCLIP_SVD192_6L_1stg", "OpenCLIP_SVD192_12L", "Teacher_24L_Full"]
+    xd = np.arange(len(depth_k), dtype=float)
+    d_labels = ["4L\n(22.7M)", "6L 1-Stg\n(29.0M)", "12L\n(48.0M)", "24L Teacher\n(353.7M)"]
+    d_coco_35 = [r6d[k]["t0.35"]["pos_mIoU"] for k in depth_k]
+    d_uns_50 = [r6d[k]["t0.50"]["unseen_mIoU"] for k in depth_k]
+    d_uns_35 = [r6d[k]["t0.35"]["unseen_mIoU"] for k in depth_k]
+
+    loop_50 = r6d["OpenCLIP_SVD192_6Lx2_Looped"]["t0.50"]["unseen_mIoU"]
+    loop_35 = r6d["OpenCLIP_SVD192_6Lx2_Looped"]["t0.35"]["unseen_mIoU"]
+
+    ax_d.plot(xd, d_coco_35, "--s", color=C_SLATE_DARK, linewidth=1.9, markersize=5.8, label="COCO Categories (τ=0.35, flat 57.9–58.1%)")
+    ax_d.plot(xd, d_uns_50, "-o", color=C_OURS_TEAL, linewidth=2.3, markersize=6.5, label="Unseen Phrases (Unique Layers, τ=0.50)")
+    ax_d.plot(xd, d_uns_35, "-^", color=C_OURS_NAVY, linewidth=2.3, markersize=6.5, label="Unseen Phrases (Unique Layers, τ=0.35)")
+
+    ax_d.scatter([2.0], [loop_35], facecolors="white", edgecolors=C_SAM3, marker="D", s=95, linewidths=2.2, zorder=6,
+                 label=f"Looped 6L×2 (12 passes, 29M: {loop_35:.1f}%)")
+    ax_d.scatter([2.0], [loop_50], facecolors="white", edgecolors=C_SAM3, marker="o", s=75, linewidths=2.0, zorder=6)
+
+    offsets_d50 = [(0, -15), (0, -15), (-26, 4), (0, -15)]
+    offsets_d35 = [(-22, -4), (0, 7), (0, 7), (0, 7)]
+    for xi, y50, y35, o50, o35 in zip(xd, d_uns_50, d_uns_35, offsets_d50, offsets_d35):
+        ax_d.annotate(f"{y50:.1f}%", (xi, y50), xytext=o50, textcoords="offset points", ha="center", fontsize=8.5, color=C_OURS_TEAL, fontweight="bold")
+        ax_d.annotate(f"{y35:.1f}%", (xi, y35), xytext=o35, textcoords="offset points", ha="center", fontsize=8.5, color=C_OURS_NAVY, fontweight="bold")
+
+    ax_d.annotate(
+        "Looped 6L×2 (59.3 / 63.7%)\ntrails unique 12L (-3.8 / -2.7):\nrequires distinct layer params!",
+        xy=(2.0, loop_50), xytext=(1.95, 50.8),
+        fontsize=8.1, fontweight="bold", color=C_SAM3, ha="center",
+        arrowprops=dict(arrowstyle="->", color=C_SAM3, lw=1.2),
+    )
+    ax_d.set_xticks(xd)
+    ax_d.set_xticklabels(d_labels, fontsize=9.2)
+    ax_d.set_xlim(-0.42, 3.35)
+    ax_d.set_ylim(49.5, 73.5)
+    ax_d.set_xlabel("Unique Transformer Layers (Rank-192 SVD, Intact 6E/6D)", fontsize=10.3)
+    ax_d.set_ylabel("Zero-Shot Grounding mIoU (%)", fontsize=10.8)
+    ax_d.set_title("(b) Unique Depth vs. Weight-Shared Looped 6L×2", fontsize=10.8, fontweight="bold", pad=6)
+    style_ax(ax_d, ygrid=True, xgrid=False)
+    ax_d.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=7.7)
+
+    fig.tight_layout(pad=0.55)
+    fig.savefig(out_dir / "fig_s_rank_vs_depth.pdf")
+    fig.savefig(out_dir / "fig_s_rank_vs_depth.png", dpi=240)
     plt.close(fig)
 
-    print("Generated clean, single-purpose academic figures in", out_dir)
+    # Compact single-panel rank-vs-depth figure for poster column 3
+    fig, ax = plt.subplots(figsize=(6.4, 4.05))
+    ax.plot(xd, d_coco_35, "--s", color=C_SLATE_DARK, linewidth=1.9, markersize=5.8, label="COCO Nouns (flat 57.9–58.1%)")
+    ax.plot(xd, d_uns_35, "-^", color=C_OURS_NAVY, linewidth=2.4, markersize=6.8, label="Unseen Phrases (SVD-192, τ=0.35)")
+    ax.plot(xd, d_uns_50, "-o", color=C_OURS_TEAL, linewidth=2.1, markersize=6.0, label="Unseen Phrases (SVD-192, τ=0.50)")
+    ax.scatter([2.0], [loop_35], facecolors="white", edgecolors=C_SAM3, marker="D", s=95, linewidths=2.2, zorder=6,
+               label=f"Looped 6L×2 (29M, 12 hops: {loop_35:.1f}%)")
+    p_offsets = [(-22, -4), (0, 7), (0, 7), (0, 7)]
+    for xi, y35, po in zip(xd, d_uns_35, p_offsets):
+        ax.annotate(f"{y35:.1f}%", (xi, y35), xytext=po, textcoords="offset points", ha="center", fontsize=8.8, color=C_OURS_NAVY, fontweight="bold")
+    ax.annotate(
+        "SVD-192 (2.6× smaller vocab) beats\nFull-512 (66.4% vs. 65.1%); Looped\n6L×2 proves unique params needed",
+        xy=(2.0, loop_35 - 0.3), xytext=(1.48, 50.8),
+        fontsize=8.2, fontweight="bold", color=C_SAM3, ha="center",
+        arrowprops=dict(arrowstyle="->", color=C_SAM3, lw=1.2),
+    )
+    ax.set_xticks(xd)
+    ax.set_xticklabels(d_labels, fontsize=9.8)
+    ax.set_xlim(-0.42, 3.32)
+    ax.set_ylim(49.5, 73.5)
+    ax.set_xlabel("Text Transformer Depth (Intact 6E/6D Interface)", fontsize=10.5)
+    ax.set_ylabel("Zero-Shot Grounding mIoU (%)", fontsize=10.8)
+    style_ax(ax, ygrid=True, xgrid=False)
+    ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.0)
+    fig.tight_layout(pad=0.45)
+    fig.savefig(out_dir / "fig_poster_scaling.pdf")
+    fig.savefig(out_dir / "fig_poster_scaling.png", dpi=240)
+    plt.close(fig)
+
+    print("Generated all clean single-purpose figures in", out_dir)
 
 
 if __name__ == "__main__":

@@ -1,16 +1,13 @@
-"""Simplified Single-Pass Unified EfficientViT-SAM3 Model (~106.1M Active E2E):
-- ONE multi-resolution squash input (`768^2` fast default or `1024^2` high-res) & ONE shared
-  EfficientViT-L1 trunk (`38.04M`)
-- ONE shared GroupNorm FPN pyramid (`UnifiedSharedFPNNeck`, `13.05M`):
-  fuses backbone stages 2/3/4 at `p2` and builds top-down `[p0, p1, p2]`
-  (`[288^2, 144^2, 72^2]` at `768^2`, `[384^2, 192^2, 96^2]` at `1024^2`) feeding:
+"""Single-Pass Unified EfficientViT-SAM3 Vision & Interactive Model (`55.31M`):
+- ONE canonical `768^2` squash input (`[288^2, 144^2, 72^2]` feature grids matching SAM 3's `72^2` layout)
+- ONE shared `EfficientViT-L1` trunk (`38.04M`)
+- ONE shared `GroupNorm` FPN pyramid (`UnifiedSharedFPNNeck`, `13.05M`):
     1) Canonical `[288^2, 144^2, 72^2]` grounding FPN outputs `[fpn0, fpn1, fpn2]` (`11.32M`)
-       so `1024^2` high-res vision keeps `768^2`-equivalent grounding resolution and latency
+       feeding SAM 3's 100%-frozen `6E/6D` grounding head + `geometry_encoder`
     2) Native SAM 3 interactive projections (`1.73M`: `sam_hr0 [32ch]`, `sam_hr1 [64ch]`,
-       `sam_emb2 [256ch]`) feeding SAM 3's own `PromptEncoder` + high-res `MaskDecoder` (`4.22M`),
-       with exact SAM 3 `labels=[2,3]` box-corner encoding, analytic multi-res PE, iterative
-       `mask_inputs` refinement, and full 4-slot supervision.
-Zero legacy SAM 1 `64x64` decoder, zero `int_adapter`, zero `SafeLayerNorm2d`, zero heuristics.
+       `sam_emb2 [256ch]`) feeding SAM 3's native `PromptEncoder` + high-res `MaskDecoder` (`4.22M`),
+       with exact `labels=[2,3]` box-corner encoding and stateful `mask_inputs` click refinement.
+Zero `ScaleAdapterBlock`, zero multi-res pooling branches, zero heuristics.
 """
 from __future__ import annotations
 
@@ -60,26 +57,6 @@ class ResConvGN(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.act(x + self.block(x))
-
-
-class ScaleAdapterBlock(nn.Module):
-    """Zero-initialized residual receptive-field adapter for off-canonical multi-res grounding."""
-
-    def __init__(self, channels: int = 256, num_groups: int = 16):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.GroupNorm(num_groups, channels),
-            nn.GELU(),
-            nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=num_groups, bias=False),
-            nn.GroupNorm(num_groups, channels),
-            nn.GELU(),
-            nn.Conv2d(channels, channels, kernel_size=1, bias=True),
-        )
-        nn.init.zeros_(self.net[-1].weight)
-        nn.init.zeros_(self.net[-1].bias)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
 
 
 def reset_leaked_cuda_autocast() -> None:
@@ -158,10 +135,8 @@ def build_sam3_interactive_heads(
 class UnifiedSharedFPNNeck(nn.Module):
     """
     Single shared GroupNorm FPN neck (`13.05M` params = `11.32M` shared/grounding pyramid + `1.73M`
-    native interactive projections). Computes `[p0_mid, p1_mid, p2_mid]` once at input resolution
-    (`288/144/72` at `768^2` or `384/192/96` at `1024^2`), pools grounding outputs to canonical
-    `[288^2, 144^2, 72^2]` for SAM 3's frozen DETR head, and feeds native interactive projections
-    `sam_emb2`, `[sam_hr0, sam_hr1]` at full multi-res detail.
+    native interactive projections). At canonical `768^2` input, produces `[288^2, 144^2, 72^2]`
+    feature maps directly serving both SAM 3's frozen grounding head and SAM 3's `MaskDecoder`.
     """
 
     def __init__(
@@ -176,7 +151,6 @@ class UnifiedSharedFPNNeck(nn.Module):
         self.mid_dim = mid_dim
         self.d_model = d_model
 
-        # Shared p2 multi-scale fusion core
         self.lat_s2 = nn.Sequential(nn.Conv2d(c2, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
         self.lat_s3 = nn.Sequential(nn.Conv2d(c3, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
         self.lat_s4 = nn.Sequential(nn.Conv2d(c4, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
@@ -187,7 +161,6 @@ class UnifiedSharedFPNNeck(nn.Module):
             ResConvGN(mid_dim, num_groups=24, dilation=1),
         )
 
-        # Shared top-down FPN + grounding projections
         self.norm_p2 = nn.GroupNorm(24, mid_dim)
         self.out_p2 = nn.Conv2d(mid_dim, d_model, kernel_size=1, bias=True)
 
@@ -209,7 +182,6 @@ class UnifiedSharedFPNNeck(nn.Module):
             nn.init.normal_(conv.weight, mean=0.0, std=target_std / (fan_in ** 0.5))
             nn.init.zeros_(conv.bias)
 
-        # Native SAM 3 interactive projections (~1.73M params) directly on the shared pyramid
         self.sam_hr0 = nn.Sequential(
             nn.Conv2d(128, 32, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(8, 32),
@@ -231,8 +203,6 @@ class UnifiedSharedFPNNeck(nn.Module):
             nn.GELU(),
             nn.Conv2d(d_model, d_model, kernel_size=1, bias=True),
         )
-        # Disjoint scale-covariant multi-res grounding residual (~0.31M; exact no-op at canonical 768^2)
-        self.multires_grd_adapter = nn.ModuleList([ScaleAdapterBlock(d_model, num_groups=16) for _ in range(3)])
 
     def shared_pyramid_modules(self) -> list[nn.Module]:
         """Return all `11.32M` shared trunk/grounding FPN submodules."""
@@ -242,46 +212,33 @@ class UnifiedSharedFPNNeck(nn.Module):
             self.lat_s0, self.top_p0, self.norm_p0, self.out_p0,
         ]
 
-    def multires_grounding_adapter_modules(self) -> list[nn.Module]:
-        return list(self.multires_grd_adapter)
-
     def interactive_projection_modules(self) -> list[nn.Module]:
         return [self.sam_hr0, self.sam_hr1, self.sam_emb2]
 
-    @staticmethod
-    def _grid_sizes(backbone_dict: dict[str, torch.Tensor]) -> tuple[int, int, int]:
-        s0_h = int(backbone_dict["stage0"].shape[-2])
-        p2_sz = int(round(s0_h * 72.0 / 384.0))
-        p1_sz = 2 * p2_sz
-        p0_sz = 4 * p2_sz
-        return p2_sz, p1_sz, p0_sz
-
     def forward_shared_in(self, backbone_dict: dict[str, torch.Tensor]) -> torch.Tensor:
-        p2_sz, _, _ = self._grid_sizes(backbone_dict)
         s2, s3, s4 = backbone_dict["stage2"], backbone_dict["stage3"], backbone_dict["stage4"]
         return (
-            F.interpolate(self.lat_s2(s2), size=(p2_sz, p2_sz), mode="bilinear", align_corners=False)
-            + F.interpolate(self.lat_s3(s3), size=(p2_sz, p2_sz), mode="bilinear", align_corners=False)
-            + F.interpolate(self.lat_s4(s4), size=(p2_sz, p2_sz), mode="bilinear", align_corners=False)
+            F.interpolate(self.lat_s2(s2), size=(72, 72), mode="bilinear", align_corners=False)
+            + F.interpolate(self.lat_s3(s3), size=(72, 72), mode="bilinear", align_corners=False)
+            + F.interpolate(self.lat_s4(s4), size=(72, 72), mode="bilinear", align_corners=False)
         )
 
     def forward_pyramid_intermediates(
         self, backbone_dict: dict[str, torch.Tensor]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        _, p1_sz, p0_sz = self._grid_sizes(backbone_dict)
         p2_in = self.forward_shared_in(backbone_dict)
         p2_mid = self.fuse_p2(p2_in)
 
         s0, s1 = backbone_dict["stage0"], backbone_dict["stage1"]
         p1_in = (
-            F.interpolate(self.lat_s1(s1), size=(p1_sz, p1_sz), mode="bilinear", align_corners=False)
-            + F.interpolate(self.top_p1(p2_mid), size=(p1_sz, p1_sz), mode="bilinear", align_corners=False)
+            F.interpolate(self.lat_s1(s1), size=(144, 144), mode="bilinear", align_corners=False)
+            + F.interpolate(self.top_p1(p2_mid), size=(144, 144), mode="bilinear", align_corners=False)
         )
         p1_mid = F.gelu(self.norm_p1(p1_in))
 
         p0_in = (
-            F.interpolate(self.lat_s0(s0), size=(p0_sz, p0_sz), mode="bilinear", align_corners=False)
-            + F.interpolate(self.top_p0(p1_mid), size=(p0_sz, p0_sz), mode="bilinear", align_corners=False)
+            F.interpolate(self.lat_s0(s0), size=(288, 288), mode="bilinear", align_corners=False)
+            + F.interpolate(self.top_p0(p1_mid), size=(288, 288), mode="bilinear", align_corners=False)
         )
         p0_mid = F.gelu(self.norm_p0(p0_in))
         return p2_in, p2_mid, p1_mid, p0_mid
@@ -289,18 +246,9 @@ class UnifiedSharedFPNNeck(nn.Module):
     def forward_grounding_from_intermediates(
         self, p2_mid: torch.Tensor, p1_mid: torch.Tensor, p0_mid: torch.Tensor
     ) -> list[torch.Tensor]:
-        # SAM 3's frozen DETR grounding head expects canonical [288^2, 144^2, 72^2] grids.
-        scale_delta = (float(p2_mid.shape[-1]) / 72.0) - 1.0
-        p2_g = p2_mid if p2_mid.shape[-2:] == (72, 72) else F.interpolate(p2_mid, size=(72, 72), mode="bilinear", align_corners=False)
-        p1_g = p1_mid if p1_mid.shape[-2:] == (144, 144) else F.interpolate(p1_mid, size=(144, 144), mode="bilinear", align_corners=False)
-        p0_g = p0_mid if p0_mid.shape[-2:] == (288, 288) else F.interpolate(p0_mid, size=(288, 288), mode="bilinear", align_corners=False)
-        fpn2 = self.out_p2(self.norm_p2(p2_g))
-        fpn1 = self.out_p1(p1_g)
-        fpn0 = self.out_p0(p0_g)
-        if abs(scale_delta) > 1e-4:
-            fpn0 = fpn0 + scale_delta * self.multires_grd_adapter[0](fpn0)
-            fpn1 = fpn1 + scale_delta * self.multires_grd_adapter[1](fpn1)
-            fpn2 = fpn2 + scale_delta * self.multires_grd_adapter[2](fpn2)
+        fpn2 = self.out_p2(self.norm_p2(p2_mid))
+        fpn1 = self.out_p1(p1_mid)
+        fpn0 = self.out_p0(p0_mid)
         return [fpn0, fpn1, fpn2]
 
     def forward_interactive_from_intermediates(
@@ -336,8 +284,8 @@ class UnifiedSharedFPNNeck(nn.Module):
 class UnifiedStudentModel(nn.Module):
     """
     Single-pass unified EfficientViT-SAM3 vision + interactive model (`55.31M`):
-      - `backbone`: EfficientViT-L1 trunk (`38.04M`), unpadded squash input (`768^2` or `1024^2`)
-      - `shared_neck`: `UnifiedSharedFPNNeck` (`13.05M`), shared pyramid
+      - `backbone`: EfficientViT-L1 trunk (`38.04M`), unpadded `768^2` squash input
+      - `shared_neck`: `UnifiedSharedFPNNeck` (`13.05M`), canonical `[288^2, 144^2, 72^2]` pyramid
       - `prompt_encoder` + `mask_decoder`: SAM 3's native high-res interactive head (`4.22M`)
     """
 
@@ -375,23 +323,15 @@ class UnifiedStudentModel(nn.Module):
         boxes: torch.Tensor | None = None,
         mask_inputs: torch.Tensor | None = None,
         multimask_output: bool = True,
-        out_mask_size: tuple[int, int] | None = (256, 256),
+        out_mask_size: tuple[int, int] | None = (288, 288),
         return_all_slots: bool = False,
         return_obj_scores: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Differentiable interactive prompt decoding matching SAM 3's exact `sam1_task_predictor`:
-          - Encodes `boxes` via `points=(box_corners, labels=[2, 3])` so `PromptEncoder._embed_points`
-            applies `not_a_point_embed` padding identically to SAM 3.
-          - Evaluates analytic Fourier positional encoding `pe_layer((gh, gw))` at `72^2` (`768^2`)
-            or `96^2` (`1024^2`).
-          - Supports iterative `mask_inputs` (`(B, 1, H_m, W_m)` logits) resized to `(4*gh, 4*gw)`.
-        """
+        """Differentiable interactive prompt decoding on the canonical `[288^2, 144^2, 72^2]` grid."""
         emb2, high_res = int_feats
         orig_h, orig_w = orig_hw
         scale_x = 1008.0 / float(orig_w)
         scale_y = 1008.0 / float(orig_h)
-        gh, gw = int(emb2.shape[-2]), int(emb2.shape[-1])
 
         concat_points = None
         if point_coords is not None and point_labels is not None:
@@ -418,9 +358,8 @@ class UnifiedStudentModel(nn.Module):
             mask_in = mask_inputs.to(device=emb2.device)
             if mask_in.ndim == 3:
                 mask_in = mask_in.unsqueeze(1)
-            target_mhw = (4 * gh, 4 * gw)
-            if mask_in.shape[-2:] != target_mhw:
-                mask_in = F.interpolate(mask_in.float(), size=target_mhw, mode="bilinear", align_corners=False)
+            if mask_in.shape[-2:] != (288, 288):
+                mask_in = F.interpolate(mask_in.float(), size=(288, 288), mode="bilinear", align_corners=False)
             mask_in = mask_in.to(dtype=self.prompt_encoder.mask_downscaling[0].weight.dtype)
 
         sparse_emb, dense_emb = self.prompt_encoder(
@@ -429,17 +368,7 @@ class UnifiedStudentModel(nn.Module):
             masks=mask_in,
         )
         n_prompts = sparse_emb.shape[0]
-        if (gh, gw) != tuple(self.prompt_encoder.image_embedding_size):
-            image_pe = self.prompt_encoder.pe_layer((gh, gw)).unsqueeze(0).to(device=emb2.device, dtype=emb2.dtype)
-            if mask_in is None:
-                dense_emb = (
-                    self.prompt_encoder.no_mask_embed.weight.reshape(1, -1, 1, 1)
-                    .expand(n_prompts, -1, gh, gw)
-                    .to(device=emb2.device, dtype=emb2.dtype)
-                )
-        else:
-            image_pe = self.prompt_encoder.get_dense_pe().to(device=emb2.device, dtype=emb2.dtype)
-
+        image_pe = self.prompt_encoder.get_dense_pe().to(device=emb2.device, dtype=emb2.dtype)
         dense_emb = dense_emb.to(device=emb2.device, dtype=emb2.dtype)
         sparse_emb = sparse_emb.to(device=emb2.device, dtype=emb2.dtype)
 
@@ -480,10 +409,7 @@ class UnifiedStudentModel(nn.Module):
 
 
 class UnifiedSquashPredictor:
-    """
-    Lightweight interactive + grounding predictor for `UnifiedStudentModel` (used during training
-    validation and evaluations matching `UnifiedSAM3Predictor` BF16 semantics).
-    """
+    """Interactive + grounding predictor for `UnifiedStudentModel` at canonical `768^2`."""
 
     def __init__(self, model: UnifiedStudentModel, img_size: int = 768, device: str = "cuda"):
         self.model = model
@@ -495,12 +421,9 @@ class UnifiedSquashPredictor:
         self.int_embed: tuple[torch.Tensor, list[torch.Tensor]] | None = None
 
     @torch.inference_mode()
-    def set_image(
-        self, image_rgb: np.ndarray, compute_grounding: bool = False, img_size: int | None = None
-    ) -> None:
-        sz = int(img_size if img_size is not None else self.img_size)
+    def set_image(self, image_rgb: np.ndarray, compute_grounding: bool = False) -> None:
         self.orig_hw = image_rgb.shape[:2]
-        x = preprocess_image(image_rgb, size=sz).unsqueeze(0).to(self.device)
+        x = preprocess_image(image_rgb, size=self.img_size).unsqueeze(0).to(self.device)
         if compute_grounding:
             self.grounding_fpn, self.int_embed = self.model.encode_image(x)
         else:
@@ -655,7 +578,7 @@ def build_unified_student_from_ckpt(
     device: str = "cuda",
     sam3_ckpt_path: str = os.path.join(DEFAULT_DATA_DIR, "checkpoints", "sam3.pt"),
 ) -> tuple[UnifiedStudentModel, dict[str, Any]]:
-    """Build `UnifiedStudentModel` and load a native (`strict=True`) or legacy grounding-trunk checkpoint."""
+    """Build `UnifiedStudentModel` (`55.31M`, zero `ScaleAdapterBlock`) and load checkpoint."""
     from models_wrapper import EfficientViTSamWrapper
 
     wrap = EfficientViTSamWrapper(evit_model, init_evit_ckpt, repos_dir, device)
@@ -666,19 +589,19 @@ def build_unified_student_from_ckpt(
     sd = ck.get("unified_state_dict", ck.get("state_dict"))
     if sd is not None and any(k.startswith("vision_int.") for k in sd):
         sd = {k[len("vision_int.") :]: v for k, v in sd.items() if k.startswith("vision_int.")}
+    if sd is not None:
+        # Strip any retired multires_grd_adapter keys cleanly
+        sd = {k: v for k, v in sd.items() if not k.startswith("shared_neck.multires_grd_adapter.")}
+
     if sd is not None and any(k.startswith("mask_decoder.") for k in sd) and any(k.startswith("prompt_encoder.") for k in sd):
-        missing, unexpected = student.load_state_dict(sd, strict=False)
-        assert not unexpected, f"Unexpected keys in unified checkpoint: {unexpected[:5]}"
-        bad_missing = [k for k in missing if not k.startswith("shared_neck.multires_grd_adapter.")]
-        assert not bad_missing, f"Missing non-adapter keys in unified checkpoint: {bad_missing[:5]}"
+        student.load_state_dict(sd, strict=True)
         return student, ck
 
     if sd is not None:
         filtered = {
             k: v
             for k, v in sd.items()
-            if k.startswith("backbone.")
-            or (k.startswith("shared_neck.") and ".int_" not in k)
+            if k.startswith("backbone.") or (k.startswith("shared_neck.") and ".int_" not in k)
         }
         missing, unexpected = student.load_state_dict(filtered, strict=False)
         assert len(unexpected) == 0, f"Unexpected keys during trunk warm-start: {unexpected[:5]}"
@@ -686,13 +609,11 @@ def build_unified_student_from_ckpt(
             "shared_neck.sam_hr0.",
             "shared_neck.sam_hr1.",
             "shared_neck.sam_emb2.",
-            "shared_neck.multires_grd_adapter.",
             "prompt_encoder.",
             "mask_decoder.",
         )
-        bad = [k for k in missing if not k.startswith(allowed_missing)]
-        assert len(bad) == 0, f"Unexpected missing keys in unified trunk warm-start: {bad[:5]}"
-        warmstart_sam3_interactive_heads(student, sam3_ckpt_path=sam3_ckpt_path)
-        return student, ck
+        bad_missing = [k for k in missing if not k.startswith(allowed_missing)]
+        assert len(bad_missing) == 0, f"Missing trunk/pyramid keys: {bad_missing[:5]}"
 
-    raise KeyError(f"Unrecognized unified checkpoint format in {unified_ckpt_path}: keys={list(ck.keys())}")
+    warmstart_sam3_interactive_heads(student, sam3_ckpt_path=sam3_ckpt_path)
+    return student, ck

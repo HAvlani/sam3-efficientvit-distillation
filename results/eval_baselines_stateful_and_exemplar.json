@@ -1,0 +1,160 @@
+{
+  "stateful_clicks": {
+    "baseline_l1": {
+      "coco_1click_mIoU": 56.84,
+      "coco_2click_mIoU": 66.46,
+      "coco_3click_mIoU": 74.09,
+      "coco_3click_BIoU": 68.18,
+      "hqseg": {
+        "COIFT": {
+          "1click_mIoU": 82.33,
+          "2click_mIoU": 84.59,
+          "3click_mIoU": 91.43,
+          "3click_BIoU": 85.61
+        },
+        "ThinObject5K-TE": {
+          "1click_mIoU": 60.65,
+          "2click_mIoU": 75.47,
+          "3click_mIoU": 86.06,
+          "3click_BIoU": 75.35
+        },
+        "DIS-VD": {
+          "1click_mIoU": 31.5,
+          "2click_mIoU": 49.57,
+          "3click_mIoU": 60.95,
+          "3click_BIoU": 51.38
+        },
+        "HQSeg_MacroAvg": {
+          "1click_mIoU": 58.16,
+          "2click_mIoU": 69.88,
+          "3click_mIoU": 79.48,
+          "3click_BIoU": 70.78
+        }
+      }
+    },
+    "sam1_vith": {
+      "coco_1click_mIoU": 59.05,
+      "coco_2click_mIoU": 72.45,
+      "coco_3click_mIoU": 78.15,
+      "coco_3click_BIoU": 72.25,
+      "hqseg": {
+        "COIFT": {
+          "1click_mIoU": 78.32,
+          "2click_mIoU": 89.84,
+          "3click_mIoU": 93.72,
+          "3click_BIoU": 88.84
+        },
+        "ThinObject5K-TE": {
+          "1click_mIoU": 53.02,
+          "2click_mIoU": 79.74,
+          "3click_mIoU": 89.18,
+          "3click_BIoU": 79.3
+        },
+        "DIS-VD": {
+          "1click_mIoU": 28.97,
+          "2click_mIoU": 55.22,
+          "3click_mIoU": 66.71,
+          "3click_BIoU": 57.36
+        },
+        "HQSeg_MacroAvg": {
+          "1click_mIoU": 53.44,
+          "2click_mIoU": 74.93,
+          "3click_mIoU": 83.2,
+          "3click_BIoU": 75.17
+        }
+      }
+    },
+    "sam3_teacher": {
+      "coco_1click_mIoU": 67.1,
+      "coco_2click_mIoU": 76.89,
+      "coco_3click_mIoU": 80.77,
+      "coco_3click_BIoU": 74.99,
+      "hqseg": {
+        "COIFT": {
+          "1click_mIoU": 93.85,
+          "2click_mIoU": 94.21,
+          "3click_mIoU": 95.01,
+          "3click_BIoU": 91.35
+        },
+        "ThinObject5K-TE": {
+          "1click_mIoU": 53.18,
+          "2click_mIoU": 82.65,
+          "3click_mIoU": 91.59,
+          "3click_BIoU": 81.92
+        },
+        "DIS-VD": {
+          "1click_mIoU": 22.19,
+          "2click_mIoU": 54.49,
+          "3click_mIoU": 67.54,
+          "3click_BIoU": 58.46
+        },
+        "HQSeg_MacroAvg": {
+          "1click_mIoU": 56.41,
+          "2click_mIoU": 77.12,
+          "3click_mIoU": 84.71,
+          "3click_BIoU": 77.24
+        }
+      }
+    }
+  },
+  "visual_exemplar_500": {
+    "teacher_6E_6D": {
+      "t0.50": {
+        "num_all_prompts": 1432,
+        "num_multi_instance_prompts": 608,
+        "all_union_mIoU": 74.72,
+        "multi_union_mIoU": 70.18,
+        "non_seed_discovery_mIoU": 53.99,
+        "non_seed_discovery_recall50": 62.99
+      },
+      "t0.35": {
+        "num_all_prompts": 1432,
+        "num_multi_instance_prompts": 608,
+        "all_union_mIoU": 70.98,
+        "multi_union_mIoU": 67.33,
+        "non_seed_discovery_mIoU": 53.76,
+        "non_seed_discovery_recall50": 59.54
+      }
+    },
+    "student_6E_6D": {
+      "t0.50": {
+        "num_all_prompts": 1432,
+        "num_multi_instance_prompts": 608,
+        "all_union_mIoU": 65.06,
+        "multi_union_mIoU": 48.01,
+        "non_seed_discovery_mIoU": 7.26,
+        "non_seed_discovery_recall50": 7.24,
+        "teacher_agreement_mIoU": 68.07
+      },
+      "t0.35": {
+        "num_all_prompts": 1432,
+        "num_multi_instance_prompts": 608,
+        "all_union_mIoU": 65.55,
+        "multi_union_mIoU": 51.44,
+        "non_seed_discovery_mIoU": 15.11,
+        "non_seed_discovery_recall50": 15.62,
+        "teacher_agreement_mIoU": 69.23
+      }
+    },
+    "student_6E_4D": {
+      "t0.50": {
+        "num_all_prompts": 1432,
+        "num_multi_instance_prompts": 608,
+        "all_union_mIoU": 63.2,
+        "multi_union_mIoU": 46.39,
+        "non_seed_discovery_mIoU": 6.81,
+        "non_seed_discovery_recall50": 7.07,
+        "teacher_agreement_mIoU": 66.4
+      },
+      "t0.35": {
+        "num_all_prompts": 1432,
+        "num_multi_instance_prompts": 608,
+        "all_union_mIoU": 63.65,
+        "multi_union_mIoU": 49.44,
+        "non_seed_discovery_mIoU": 13.76,
+        "non_seed_discovery_recall50": 14.47,
+        "teacher_agreement_mIoU": 67.51
+      }
+    }
+  }
+}
