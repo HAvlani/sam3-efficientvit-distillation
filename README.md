@@ -1,7 +1,6 @@
 # Distilling SAM 3 Without Concept Labels
 
-**Single-Pass, Single-Decoder Five-Mode Unification via a Frozen Cross-Modal Interface**  
-Nicole Lipschitz, Arjun Melwani, Harshil Avlani (MIT)
+**Single-Pass, Single-Decoder Five-Mode Unification via a Frozen Cross-Modal Interface**
 
 ---
 
@@ -110,10 +109,10 @@ all_out = pred.predict_click_find_all(single_click_xy, threshold=0.35)   # 5. 1-
 
 ---
 
-## Repository Map
+## Repository Map & Visual Notes
 
 - [`demo.py`](demo.py) — Interactive 3-tab Gradio web app, CLI runner, and `--self-test` across `cuda` / `mps` / `cpu`.
-- [`report.tex`](report.tex) / [`report.pdf`](report.pdf) — Full 9-page technical report.
+- [`results/academic_figs/`](results/academic_figs/) — Figures summarizing what has been done (motivation: [`fig_s_mot_partwhole.pdf`](results/academic_figs/fig_s_mot_partwhole.pdf), [`fig_s_mot_thin.pdf`](results/academic_figs/fig_s_mot_thin.pdf); exemplar & `1-Click Find-All`: [`fig_s_exemplar_find_all.pdf`](results/academic_figs/fig_s_exemplar_find_all.pdf), [`fig_s_control_and_edge.pdf`](results/academic_figs/fig_s_control_and_edge.pdf); Pareto & scaling: [`fig_s_pareto_speed.pdf`](results/academic_figs/fig_s_pareto_speed.pdf), [`fig_s_screening_scaling.pdf`](results/academic_figs/fig_s_screening_scaling.pdf), [`fig_s_ablation.pdf`](results/academic_figs/fig_s_ablation.pdf), [`fig_s_rank_vs_depth.pdf`](results/academic_figs/fig_s_rank_vs_depth.pdf)).
 - [`src/`](src/) — Clean active codebase:
   - [`unified_student.py`](src/unified_student.py) & [`predictor.py`](src/predictor.py) — Shared `768²` pyramid, single universal `MaskDecoder`, `1.5 KB` control register, and portable 5-mode `UnifiedSAM3Predictor`.
   - [`train_unified_model.py`](src/train_unified_model.py) — Stage 1 shared pyramid alignment + Stage 2 locked-pyramid pure-`u_T` 4-slot interactive KD.
@@ -126,7 +125,6 @@ all_out = pred.predict_click_find_all(single_click_xy, threshold=0.35)   # 5. 1-
 - [`archive/`](archive/) — Earlier experimental scripts and historical iterations preserved for reference.
 
 ```bash
-# Regenerate figures and compile the 9-page report
+# Regenerate all figures from results/*.json
 python src/generate_single_purpose_plots_cpu.py
-pdflatex report.tex && bibtex report && pdflatex report.tex && pdflatex report.tex
 ```
