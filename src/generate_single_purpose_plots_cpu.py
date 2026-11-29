@@ -98,30 +98,23 @@ def main() -> None:
     pts = [
         ("SAM-ViT-H\n(641M, 126.5 ms)", samh_ms, e_samh["coco_interactive"]["1click_mIoU"], C_SAMH, "D", 90, -10, -28),
         ("SAM 3 Teacher\n(860M, 58.3 ms)", sam3_ms, e_sam3["coco_interactive"]["1click_mIoU"], C_SAM3, "*", 220, -34, -29),
-        ("SAM 1 L1\n(48M, 46.2 AP)", l1_ms, e_b_l1["coco_interactive"]["1click_mIoU"], C_SAM1, "s", 85, -104, 7),
+        ("SAM 1 L1\n(48M, 46.2 AP)", l1_ms, e_b_l1["coco_interactive"]["1click_mIoU"], C_SAM1, "s", 85, -96, 12),
         ("SAM 1 L0 (35M)", l0_ms, e_b_l0["coco_interactive"]["1click_mIoU"], C_SAM1, "o", 78, -98, -16),
-        ("Unchanged L1 + SAM 3 KD\n(Box AP crashes: 37.4)", fk_ms, e_fk_l1["coco_interactive"]["1click_mIoU"], C_FAIL, "X", 105, -154, 18),
-        (f"Ours Single-Decoder (106.5M)\n(64.7%, 43.5 AP, {ours_ms:.1f} ms)", ours_ms, e_u768["coco_interactive"]["1click_mIoU"], C_OURS_NAVY, "P", 155, -138, 28),
+        ("Unchanged L1 + SAM 3 KD\n(Box AP: 37.4)", fk_ms, e_fk_l1["coco_interactive"]["1click_mIoU"], C_FAIL, "X", 105, -138, 12),
+        (f"Ours Single-Decoder (106.5M)\n(64.7%, 43.5 AP, {ours_ms:.1f} ms)", ours_ms, e_u768["coco_interactive"]["1click_mIoU"], C_OURS_NAVY, "P", 155, -108, 18),
     ]
     for name, ms, acc, col, mk, sz, dx, dy in pts:
         ax.scatter([ms], [acc], c=col, marker=mk, s=sz, edgecolors="#1A1A1A", linewidths=0.8, zorder=5)
         bold = ("Ours" in name) or ("Unchanged" in name)
         ax.annotate(
             name, (ms, acc), xytext=(dx, dy), textcoords="offset points",
-            fontsize=8.8, fontweight="bold" if bold else "normal",
+            fontsize=8.6, fontweight="bold" if bold else "normal",
             color=col if bold else "#1E293B",
         )
 
-    ax.annotate(
-        "", xy=(ours_ms, e_u768["coco_interactive"]["1click_mIoU"] - 0.35),
-        xytext=(l1_ms, e_b_l1["coco_interactive"]["1click_mIoU"] + 0.35),
-        arrowprops=dict(arrowstyle="->", color=C_OURS_TEAL, lw=1.6),
-    )
-    ax.text(21.5, 61.9, "+7.7 mIoU\n(6.4× faster\nthan SAM 3)", fontsize=8.7, fontweight="bold", color=C_OURS_TEAL, ha="center")
-
     ax.set_xscale("log")
     ax.set_xlim(215, 4.0)
-    ax.set_ylim(51.5, 70.6)
+    ax.set_ylim(51.5, 69.8)
     ax.set_xlabel("End-to-End Interactive Latency on L40S (ms, log scale — Faster →)", fontsize=10.5)
     ax.set_ylabel("COCO 2017 1-Click mIoU (%)", fontsize=11.0)
     style_ax(ax, ygrid=True, xgrid=True)
@@ -149,22 +142,10 @@ def main() -> None:
     ax.plot(ns, th_dense, "--d", color=C_LIGHT_BLUE, linewidth=1.6, markersize=5.0, label="Ours (Dense Mask Decoding, No Gate)")
     ax.plot(ns, th_sam3, "-^", color=C_SAM3, linewidth=2.0, markersize=5.8, label="SAM 3 Teacher (860M, 84.9 c/s)")
 
-    ax.annotate(
-        f"{th_6d_pg[-1]:.1f}–{ratios_4d[-1]:.1f} c/s\n(10.0×–11.1× N=1 SAM 3)",
-        xy=(32, ratios_4d[-1]), xytext=(9.2, 153.5),
-        fontsize=8.6, fontweight="bold", color=C_OURS_NAVY,
-        arrowprops=dict(arrowstyle="->", color=C_OURS_NAVY, lw=1.2),
-    )
-    ax.annotate(
-        "2.8× faster at N = 1\n(27.2 ms vs. 75.5 ms)",
-        xy=(1, th_6d_pg[0]), xytext=(1.55, 22.5),
-        fontsize=8.6, fontweight="bold", color=C_OURS_TEAL,
-        arrowprops=dict(arrowstyle="->", color=C_OURS_TEAL, lw=1.1),
-    )
     ax.set_xscale("log", base=2)
     ax.set_xticks(ns)
     ax.set_xticklabels([str(n) for n in ns], fontsize=10.5)
-    ax.set_ylim(5, 174)
+    ax.set_ylim(5, 168)
     ax.set_xlabel("Concept Prompts Queried per Image ($N$)", fontsize=10.8)
     ax.set_ylabel("Screening Throughput (Concepts / s)", fontsize=11.0)
     style_ax(ax, ygrid=True, xgrid=False)
@@ -224,21 +205,9 @@ def main() -> None:
             hv = bar.get_height()
             ax1.text(bar.get_x() + bar.get_width() / 2, hv + 0.7, f"{hv:.1f}", ha="center", va="bottom", fontsize=8.2)
 
-    ax1.annotate(
-        "64² skip-free decoder\ncrashes Box AP 46.2→37.4!",
-        xy=(1.0 - bw, v_gtbox[1] + 2.8), xytext=(0.95, 81.8),
-        fontsize=8.4, fontweight="bold", color=C_FAIL, ha="center",
-        arrowprops=dict(arrowstyle="->", color=C_FAIL, lw=1.2),
-    )
-    ax1.annotate(
-        "+6.7 COCO & +17.2 HQ\n(0.00% grounding drift)",
-        xy=(3.0, v_c1[3] + 2.8), xytext=(2.42, 82.8),
-        fontsize=8.4, fontweight="bold", color=C_OURS_NAVY, ha="center",
-        arrowprops=dict(arrowstyle="->", color=C_OURS_NAVY, lw=1.2),
-    )
     ax1.set_xticks(xm)
     ax1.set_xticklabels(models_lbl, fontsize=9.2)
-    ax1.set_ylim(43.5, 96.5)
+    ax1.set_ylim(43.5, 89.5)
     ax1.set_ylabel("Zero-Shot mIoU (%)", fontsize=10.8)
     ax1.set_title("(a) Naive Skip-Free Collapse vs. Unified 4-Slot KD", fontsize=10.8, fontweight="bold", pad=6)
     style_ax(ax1, ygrid=True, xgrid=False)
@@ -273,12 +242,6 @@ def main() -> None:
     ax2.plot(clicks, hq_vith, "--D", color=C_SAMH, linewidth=1.8, markersize=5.8, label="SAM-ViT-H (53.4 → 83.2%)")
     ax2.plot(clicks, hq_l1, ":s", color=C_SAM1, linewidth=1.9, markersize=5.8, label="SAM 1 L1 (58.2 → 79.5%)")
 
-    ax2.annotate(
-        "+10.1 mIoU above\n860M SAM 3 at 1-click",
-        xy=(1, hq_ours[0]), xytext=(1.05, 77.8),
-        fontsize=8.6, fontweight="bold", color=C_OURS_NAVY,
-        arrowprops=dict(arrowstyle="->", color=C_OURS_NAVY, lw=1.2),
-    )
     ax2.set_xticks(clicks)
     ax2.set_xticklabels(["1 Click", "2 Clicks\n(+mask_in)", "3 Clicks\n(+mask_in)"], fontsize=9.6)
     ax2.set_xlim(0.82, 3.18)
@@ -323,16 +286,10 @@ def main() -> None:
         ax_r.annotate(f"{y50:.1f}%", (xi, y50), xytext=o50, textcoords="offset points", ha="center", fontsize=8.5, color=C_OURS_TEAL, fontweight="bold")
         ax_r.annotate(f"{y35:.1f}%", (xi, y35), xytext=o35, textcoords="offset points", ha="center", fontsize=8.5, color=C_OURS_NAVY, fontweight="bold")
 
-    ax_r.annotate(
-        "Knee at r = 192: lossless\n(2.6× vs. OpenCLIP, 5.3× vs. SAM 3)",
-        xy=(2.0, r_uns_35[2]), xytext=(0.95, 68.0),
-        fontsize=8.5, fontweight="bold", color=C_SAM3, ha="center",
-        arrowprops=dict(arrowstyle="->", color=C_SAM3, lw=1.2),
-    )
     ax_r.set_xticks(xr)
     ax_r.set_xticklabels(r_labels, fontsize=9.2)
     ax_r.set_xlim(-0.35, 3.35)
-    ax_r.set_ylim(51.8, 71.5)
+    ax_r.set_ylim(51.8, 69.5)
     ax_r.set_xlabel("Vocabulary Matrix Rank (12-Layer Tower, Intact 6E/6D)", fontsize=10.3)
     ax_r.set_ylabel("Zero-Shot Grounding mIoU (%)", fontsize=10.8)
     ax_r.set_title("(a) Vocabulary SVD Rank Sweep (r = 64..512)", fontsize=10.8, fontweight="bold", pad=6)
@@ -364,16 +321,10 @@ def main() -> None:
         ax_d.annotate(f"{y50:.1f}%", (xi, y50), xytext=o50, textcoords="offset points", ha="center", fontsize=8.5, color=C_OURS_TEAL, fontweight="bold")
         ax_d.annotate(f"{y35:.1f}%", (xi, y35), xytext=o35, textcoords="offset points", ha="center", fontsize=8.5, color=C_OURS_NAVY, fontweight="bold")
 
-    ax_d.annotate(
-        "Looped 6L×2 (59.3 / 63.7%)\ntrails unique 12L (-3.8 / -2.7):\nrequires distinct layer params!",
-        xy=(2.0, loop_50), xytext=(1.95, 50.8),
-        fontsize=8.1, fontweight="bold", color=C_SAM3, ha="center",
-        arrowprops=dict(arrowstyle="->", color=C_SAM3, lw=1.2),
-    )
     ax_d.set_xticks(xd)
     ax_d.set_xticklabels(d_labels, fontsize=9.2)
     ax_d.set_xlim(-0.42, 3.35)
-    ax_d.set_ylim(49.5, 73.5)
+    ax_d.set_ylim(52.0, 73.5)
     ax_d.set_xlabel("Unique Transformer Layers (Rank-192 SVD, Intact 6E/6D)", fontsize=10.3)
     ax_d.set_ylabel("Zero-Shot Grounding mIoU (%)", fontsize=10.8)
     ax_d.set_title("(b) Unique Depth vs. Weight-Shared Looped 6L×2", fontsize=10.8, fontweight="bold", pad=6)
@@ -422,16 +373,9 @@ def main() -> None:
                 hv = bar.get_height()
                 ax_ex.text(bar.get_x() + bar.get_width() / 2, hv + 0.8, f"{hv:.1f}", ha="center", va="bottom", fontsize=7.8)
 
-        gain_ctrl = ns_vals[3] - ns_vals[1]
-        ax_ex.annotate(
-            f"+{gain_ctrl:.1f} mIoU jump from\n1.5 KB control register!",
-            xy=(3 + bw_e / 2, ns_vals[3] + 3.2), xytext=(3.15, 76.5),
-            fontsize=8.3, fontweight="bold", color=C_OURS_NAVY, ha="center",
-            arrowprops=dict(arrowstyle="->", color=C_OURS_NAVY, lw=1.2),
-        )
         ax_ex.set_xticks(xe)
         ax_ex.set_xticklabels([lbl for _, lbl in ex_keys], fontsize=8.6)
-        ax_ex.set_ylim(0, 91.5)
+        ax_ex.set_ylim(0, 82.0)
         ax_ex.set_ylabel("Zero-Shot COCO mIoU (%, τ = 0.35)", fontsize=10.5)
         ax_ex.set_title("(a) Discrete Control Register & 1-Click Find-All", fontsize=10.7, fontweight="bold", pad=6)
         style_ax(ax_ex, ygrid=True, xgrid=False)
@@ -466,15 +410,9 @@ def main() -> None:
         for xi, vp, dp in zip(xm3, vis_part, dec_part):
             tot_ms = vp + dp
             ax_ed.text(xi, tot_ms + 9.0, f"{tot_ms:.0f} ms", ha="center", va="bottom", fontsize=8.5, fontweight="bold", color="#1E293B")
-        ax_ed.annotate(
-            f"16.0 ms interactive\n(62.5 FPS on M3;\n{mps_d['mps_allocated_MB']:.0f} MB MPS RAM)",
-            xy=(0, dec_part[0] + 22), xytext=(0.95, 360),
-            fontsize=8.3, fontweight="bold", color=C_OURS_NAVY, ha="center",
-            arrowprops=dict(arrowstyle="->", color=C_OURS_NAVY, lw=1.2),
-        )
         ax_ed.set_xticks(xm3)
         ax_ed.set_xticklabels(modes_m3, fontsize=8.7)
-        ax_ed.set_ylim(0, 520)
+        ax_ed.set_ylim(0, 505)
         ax_ed.set_ylabel("Apple M3 Laptop Latency (ms, MPS)", fontsize=10.5)
         ax_ed.set_title("(b) On-Device Apple M3 Edge Latency (5 Modes)", fontsize=10.7, fontweight="bold", pad=6)
         style_ax(ax_ed, ygrid=True, xgrid=False)
