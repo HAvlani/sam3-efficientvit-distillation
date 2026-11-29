@@ -16,6 +16,10 @@ This repository distills SAM 3 into **one compact, self-contained `BF16` model (
 4. **Zero-Shot 1-Box Visual Exemplars** (`predict_exemplar`: draw 1 box around an example object to segment *all* instances of that visual concept, with zero runtime text-encoder execution)
 5. **Emergent `1-Click Find-All`** (`predict_click_find_all`: click 1 object once $\rightarrow$ `MaskDecoder` resolves part-vs.-whole ambiguity into a seed box $\rightarrow$ `geometry_encoder` + DETR + `MaskDecoder` discovers and segments all sibling instances across the scene)
 
+![Part-vs.-whole single-click resolution](docs/figs/fig_s_mot_partwhole.png)
+
+![1-Box Exemplar & 1-Click Find-All](docs/figs/fig_s_exemplar_find_all.png)
+
 ---
 
 ## How the Architecture Works
@@ -85,6 +89,10 @@ all_out = pred.predict_click_find_all(single_click_xy, threshold=0.35)   # 5. 1-
 
 ## Key Results Summary
 
+![Interactive Pareto frontier](docs/figs/fig_s_pareto_speed.png)
+
+![Exemplar control register and Apple M3 edge latency](docs/figs/fig_s_control_and_edge.png)
+
 ### Hardware Footprint (NVIDIA L40S & Apple M3 Laptop)
 
 | Model | Active Params (Text / Int.) | Disk | GMACs (Text / Int.) | Peak VRAM | L40S Latency (Text / Int.) | Apple M3 (`MPS`) |
@@ -109,20 +117,17 @@ all_out = pred.predict_click_find_all(single_click_xy, threshold=0.35)   # 5. 1-
 
 ---
 
-## Repository Map & Visual Notes
+## Repository Map
 
 - [`demo.py`](demo.py) — Interactive 3-tab Gradio web app, CLI runner, and `--self-test` across `cuda` / `mps` / `cpu`.
-- [`results/academic_figs/`](results/academic_figs/) — Figures summarizing what has been done (motivation: [`fig_s_mot_partwhole.pdf`](results/academic_figs/fig_s_mot_partwhole.pdf), [`fig_s_mot_thin.pdf`](results/academic_figs/fig_s_mot_thin.pdf); exemplar & `1-Click Find-All`: [`fig_s_exemplar_find_all.pdf`](results/academic_figs/fig_s_exemplar_find_all.pdf), [`fig_s_control_and_edge.pdf`](results/academic_figs/fig_s_control_and_edge.pdf); Pareto & scaling: [`fig_s_pareto_speed.pdf`](results/academic_figs/fig_s_pareto_speed.pdf), [`fig_s_screening_scaling.pdf`](results/academic_figs/fig_s_screening_scaling.pdf), [`fig_s_ablation.pdf`](results/academic_figs/fig_s_ablation.pdf), [`fig_s_rank_vs_depth.pdf`](results/academic_figs/fig_s_rank_vs_depth.pdf)).
-- [`src/`](src/) — Clean active codebase:
-  - [`unified_student.py`](src/unified_student.py) & [`predictor.py`](src/predictor.py) — Shared `768²` pyramid, single universal `MaskDecoder`, `1.5 KB` control register, and portable 5-mode `UnifiedSAM3Predictor`.
-  - [`train_unified_model.py`](src/train_unified_model.py) — Stage 1 shared pyramid alignment + Stage 2 locked-pyramid pure-`u_T` 4-slot interactive KD.
-  - [`train_text_encoder.py`](src/train_text_encoder.py) — 1-stage image-free SVD/looped text distillation and 9-tower scaling suite.
-  - [`export_standalone_unified.py`](src/export_standalone_unified.py) — Exports `unified_efficientvit_sam3_bf16.pt` and verifies `<0.05%` 5-mode parity.
-  - [`eval_single_decoder_and_tinyml.py`](src/eval_single_decoder_and_tinyml.py) & [`bench_apple_m3_edge.py`](src/bench_apple_m3_edge.py) — Single-decoder, exemplar, `1-Click Find-All`, RefCOCO, LVIS v1, L40S GMACs/VRAM, and Apple M3 edge benchmarks.
-  - [`generate_single_purpose_plots_cpu.py`](src/generate_single_purpose_plots_cpu.py) — Regenerates all figures in [`results/academic_figs/`](results/academic_figs/).
-- [`cluster_scripts/`](cluster_scripts/) — ORCD Slurm scripts for training, export, and evaluation.
-- [`results/`](results/) — Canonical JSON metrics and vector PDF figures.
-- [`archive/`](archive/) — Earlier experimental scripts and historical iterations preserved for reference.
+- [`src/`](src/) — Clean 12-file active codebase:
+  - [`unified_student.py`](src/unified_student.py), [`predictor.py`](src/predictor.py), [`models_wrapper.py`](src/models_wrapper.py) — Shared `768²` pyramid, single universal `MaskDecoder`, `1.5 KB` control register, and portable 5-mode `UnifiedSAM3Predictor`.
+  - [`train_unified_model.py`](src/train_unified_model.py), [`train_text_encoder.py`](src/train_text_encoder.py), [`export_standalone_unified.py`](src/export_standalone_unified.py) — Stage 1/2 distillation, 1-stage SVD text alignment, and `BF16` export.
+  - [`eval_suite.py`](src/eval_suite.py), [`eval_single_decoder_and_tinyml.py`](src/eval_single_decoder_and_tinyml.py), [`bench_apple_m3_edge.py`](src/bench_apple_m3_edge.py), [`generate_single_purpose_plots_cpu.py`](src/generate_single_purpose_plots_cpu.py) — Evaluation suites and figure generation.
+  - [`datasets_zip.py`](src/datasets_zip.py), [`metrics.py`](src/metrics.py) — Dataset readers and IoU/BIoU/clicker metrics.
+- [`cluster_scripts/`](cluster_scripts/) — 4 active ORCD Slurm scripts (`setup_env_and_data.sbatch`, `run_train_unified.sbatch`, `run_train_text.sbatch`, `run_single_decoder_and_tinyml.sbatch`).
+- [`results/`](results/) — Canonical JSON metrics and 11 core figures in [`results/academic_figs/`](results/academic_figs/).
+- [`archive/`](archive/) — Earlier experimental scripts, figures, and historical iterations preserved for reference.
 
 ```bash
 # Regenerate all figures from results/*.json

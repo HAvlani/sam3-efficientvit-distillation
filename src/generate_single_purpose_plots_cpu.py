@@ -96,12 +96,12 @@ def main() -> None:
     )
 
     pts = [
-        ("SAM-ViT-H\n(641M, 126.5 ms)", samh_ms, e_samh["coco_interactive"]["1click_mIoU"], C_SAMH, "D", 90, -10, -28),
-        ("SAM 3 Teacher\n(860M, 58.3 ms)", sam3_ms, e_sam3["coco_interactive"]["1click_mIoU"], C_SAM3, "*", 220, -34, -29),
-        ("SAM 1 L1\n(48M, 46.2 AP)", l1_ms, e_b_l1["coco_interactive"]["1click_mIoU"], C_SAM1, "s", 85, -96, 12),
-        ("SAM 1 L0 (35M)", l0_ms, e_b_l0["coco_interactive"]["1click_mIoU"], C_SAM1, "o", 78, -98, -16),
-        ("Unchanged L1 + SAM 3 KD\n(Box AP: 37.4)", fk_ms, e_fk_l1["coco_interactive"]["1click_mIoU"], C_FAIL, "X", 105, -138, 12),
-        (f"Ours Single-Decoder (106.5M)\n(64.7%, 43.5 AP, {ours_ms:.1f} ms)", ours_ms, e_u768["coco_interactive"]["1click_mIoU"], C_OURS_NAVY, "P", 155, -108, 18),
+        ("SAM-ViT-H (641M)", samh_ms, e_samh["coco_interactive"]["1click_mIoU"], C_SAMH, "D", 90, -14, -18),
+        ("SAM 3 Teacher (860M)", sam3_ms, e_sam3["coco_interactive"]["1click_mIoU"], C_SAM3, "*", 220, -40, -20),
+        ("SAM 1 L1 (48M)", l1_ms, e_b_l1["coco_interactive"]["1click_mIoU"], C_SAM1, "s", 85, -82, 8),
+        ("SAM 1 L0 (35M)", l0_ms, e_b_l0["coco_interactive"]["1click_mIoU"], C_SAM1, "o", 78, -82, -14),
+        ("Unchanged L1 + KD", fk_ms, e_fk_l1["coco_interactive"]["1click_mIoU"], C_FAIL, "X", 105, -108, 10),
+        ("Ours Single-Decoder (768²)", ours_ms, e_u768["coco_interactive"]["1click_mIoU"], C_OURS_NAVY, "P", 155, -78, 14),
     ]
     for name, ms, acc, col, mk, sz, dx, dy in pts:
         ax.scatter([ms], [acc], c=col, marker=mk, s=sz, edgecolors="#1A1A1A", linewidths=0.8, zorder=5)
@@ -280,12 +280,6 @@ def main() -> None:
     ax_r.plot(xr, r_uns_50, "-o", color=C_OURS_TEAL, linewidth=2.3, markersize=6.5, label="Unseen Compositional (τ=0.50 Native)")
     ax_r.plot(xr, r_uns_35, "-^", color=C_OURS_NAVY, linewidth=2.2, markersize=6.5, label="Unseen Compositional (τ=0.35 Calibrated)")
 
-    offsets_r50 = [(0, 8), (0, 8), (0, -15), (0, -15)]
-    offsets_r35 = [(0, -15), (0, -15), (0, 7), (0, 7)]
-    for xi, y50, y35, o50, o35 in zip(xr, r_uns_50, r_uns_35, offsets_r50, offsets_r35):
-        ax_r.annotate(f"{y50:.1f}%", (xi, y50), xytext=o50, textcoords="offset points", ha="center", fontsize=8.5, color=C_OURS_TEAL, fontweight="bold")
-        ax_r.annotate(f"{y35:.1f}%", (xi, y35), xytext=o35, textcoords="offset points", ha="center", fontsize=8.5, color=C_OURS_NAVY, fontweight="bold")
-
     ax_r.set_xticks(xr)
     ax_r.set_xticklabels(r_labels, fontsize=9.2)
     ax_r.set_xlim(-0.35, 3.35)
@@ -314,12 +308,6 @@ def main() -> None:
     ax_d.scatter([2.0], [loop_35], facecolors="white", edgecolors=C_SAM3, marker="D", s=95, linewidths=2.2, zorder=6,
                  label=f"Looped 6L×2 (12 passes, 29M: {loop_35:.1f}%)")
     ax_d.scatter([2.0], [loop_50], facecolors="white", edgecolors=C_SAM3, marker="o", s=75, linewidths=2.0, zorder=6)
-
-    offsets_d50 = [(0, -15), (0, -15), (-26, 4), (0, -15)]
-    offsets_d35 = [(-22, -4), (0, 7), (0, 7), (0, 7)]
-    for xi, y50, y35, o50, o35 in zip(xd, d_uns_50, d_uns_35, offsets_d50, offsets_d35):
-        ax_d.annotate(f"{y50:.1f}%", (xi, y50), xytext=o50, textcoords="offset points", ha="center", fontsize=8.5, color=C_OURS_TEAL, fontweight="bold")
-        ax_d.annotate(f"{y35:.1f}%", (xi, y35), xytext=o35, textcoords="offset points", ha="center", fontsize=8.5, color=C_OURS_NAVY, fontweight="bold")
 
     ax_d.set_xticks(xd)
     ax_d.set_xticklabels(d_labels, fontsize=9.2)

@@ -134,9 +134,6 @@ class StandaloneCompactTextEncoder(nn.Module):
         return h.transpose(0, 1), attn_mask_pad
 
 
-CompactTextEncoder = StandaloneCompactTextEncoder
-
-
 class _DummyVisionBackbone(nn.Module):
     def __init__(self, pos_enc: nn.Module):
         super().__init__()
