@@ -291,7 +291,6 @@ def main() -> None:
     fig.tight_layout(pad=0.55)
     fig.savefig(out_dir / "fig_s_ablation.pdf")
     fig.savefig(out_dir / "fig_s_ablation.png", dpi=240)
-    fig.savefig(out_dir / "fig_poster_ablation.pdf")
     plt.close(fig)
 
     # =========================================================================
@@ -384,35 +383,6 @@ def main() -> None:
     fig.tight_layout(pad=0.55)
     fig.savefig(out_dir / "fig_s_rank_vs_depth.pdf")
     fig.savefig(out_dir / "fig_s_rank_vs_depth.png", dpi=240)
-    plt.close(fig)
-
-    # Compact single-panel rank-vs-depth figure for poster column 3
-    fig, ax = plt.subplots(figsize=(6.4, 4.05))
-    ax.plot(xd, d_coco_35, "--s", color=C_SLATE_DARK, linewidth=1.9, markersize=5.8, label="COCO Nouns (flat 57.9–58.1%)")
-    ax.plot(xd, d_uns_35, "-^", color=C_OURS_NAVY, linewidth=2.4, markersize=6.8, label="Unseen Phrases (SVD-192, τ=0.35)")
-    ax.plot(xd, d_uns_50, "-o", color=C_OURS_TEAL, linewidth=2.1, markersize=6.0, label="Unseen Phrases (SVD-192, τ=0.50)")
-    ax.scatter([2.0], [loop_35], facecolors="white", edgecolors=C_SAM3, marker="D", s=95, linewidths=2.2, zorder=6,
-               label=f"Looped 6L×2 (29M, 12 hops: {loop_35:.1f}%)")
-    p_offsets = [(-22, -4), (0, 7), (0, 7), (0, 7)]
-    for xi, y35, po in zip(xd, d_uns_35, p_offsets):
-        ax.annotate(f"{y35:.1f}%", (xi, y35), xytext=po, textcoords="offset points", ha="center", fontsize=8.8, color=C_OURS_NAVY, fontweight="bold")
-    ax.annotate(
-        "SVD-192 (2.6× smaller vocab) beats\nFull-512 (66.4% vs. 65.1%); Looped\n6L×2 proves unique params needed",
-        xy=(2.0, loop_35 - 0.3), xytext=(1.48, 50.8),
-        fontsize=8.2, fontweight="bold", color=C_SAM3, ha="center",
-        arrowprops=dict(arrowstyle="->", color=C_SAM3, lw=1.2),
-    )
-    ax.set_xticks(xd)
-    ax.set_xticklabels(d_labels, fontsize=9.8)
-    ax.set_xlim(-0.42, 3.32)
-    ax.set_ylim(49.5, 73.5)
-    ax.set_xlabel("Text Transformer Depth (Intact 6E/6D Interface)", fontsize=10.5)
-    ax.set_ylabel("Zero-Shot Grounding mIoU (%)", fontsize=10.8)
-    style_ax(ax, ygrid=True, xgrid=False)
-    ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.0)
-    fig.tight_layout(pad=0.45)
-    fig.savefig(out_dir / "fig_poster_scaling.pdf")
-    fig.savefig(out_dir / "fig_poster_scaling.png", dpi=240)
     plt.close(fig)
 
     # =========================================================================
