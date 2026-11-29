@@ -92,16 +92,16 @@ def main() -> None:
     ax.plot(
         [sam3_ms, ours_ms],
         [e_sam3["coco_interactive"]["1click_mIoU"], e_u768["coco_interactive"]["1click_mIoU"]],
-        linestyle="-", linewidth=2.0, color=C_OURS_NAVY, alpha=0.90, zorder=3, label="Unified SAM 3 Frontier (4 Modalities)",
+        linestyle="-", linewidth=2.0, color=C_OURS_NAVY, alpha=0.90, zorder=3, label="Single-Decoder Unified Frontier (5 Modes)",
     )
 
     pts = [
         ("SAM-ViT-H\n(641M, 126.5 ms)", samh_ms, e_samh["coco_interactive"]["1click_mIoU"], C_SAMH, "D", 90, -10, -28),
         ("SAM 3 Teacher\n(860M, 58.3 ms)", sam3_ms, e_sam3["coco_interactive"]["1click_mIoU"], C_SAM3, "*", 220, -34, -29),
-        ("SAM 1 L1\n(48M, 46.2 AP)", l1_ms, e_b_l1["coco_interactive"]["1click_mIoU"], C_SAM1, "s", 85, -104, 12),
+        ("SAM 1 L1\n(48M, 46.2 AP)", l1_ms, e_b_l1["coco_interactive"]["1click_mIoU"], C_SAM1, "s", 85, -104, 7),
         ("SAM 1 L0 (35M)", l0_ms, e_b_l0["coco_interactive"]["1click_mIoU"], C_SAM1, "o", 78, -98, -16),
-        ("Unchanged L1 + SAM 3 KD\n(Box AP crashes: 37.4)", fk_ms, e_fk_l1["coco_interactive"]["1click_mIoU"], C_FAIL, "X", 105, -152, 13),
-        (f"Ours (768², 108.9M)\n(64.7%, 43.5 AP, {ours_ms:.1f} ms)", ours_ms, e_u768["coco_interactive"]["1click_mIoU"], C_OURS_NAVY, "P", 155, -118, 22),
+        ("Unchanged L1 + SAM 3 KD\n(Box AP crashes: 37.4)", fk_ms, e_fk_l1["coco_interactive"]["1click_mIoU"], C_FAIL, "X", 105, -154, 18),
+        (f"Ours Single-Decoder (106.5M)\n(64.7%, 43.5 AP, {ours_ms:.1f} ms)", ours_ms, e_u768["coco_interactive"]["1click_mIoU"], C_OURS_NAVY, "P", 155, -138, 28),
     ]
     for name, ms, acc, col, mk, sz, dx, dy in pts:
         ax.scatter([ms], [acc], c=col, marker=mk, s=sz, edgecolors="#1A1A1A", linewidths=0.8, zorder=5)
@@ -414,6 +414,105 @@ def main() -> None:
     fig.savefig(out_dir / "fig_poster_scaling.pdf")
     fig.savefig(out_dir / "fig_poster_scaling.png", dpi=240)
     plt.close(fig)
+
+    # =========================================================================
+    # 5. Control-Token Exemplar / 1-Click Find-All + Apple M3 Edge (`fig_s_control_and_edge`)
+    # =========================================================================
+    sd_path = res_dir / "eval_single_decoder_and_tinyml.json"
+    m3_path = res_dir / "eval_apple_m3_edge.json"
+    if sd_path.exists() and m3_path.exists():
+        e_sd = load_json(sd_path)
+        e_m3 = load_json(m3_path)
+        ex_m = e_sd["exemplar_and_1click_find_all_500img"]["modes"]
+
+        fig, (ax_ex, ax_ed) = plt.subplots(1, 2, figsize=(12.2, 4.15), gridspec_kw={"width_ratios": [1.22, 1.0]})
+
+        ex_keys = [
+            ("interactive_only_1box", "Interactive\nSAM (1 Box)"),
+            ("ours_distilled_vis_tok_1box", "Distilled\n'visual' Tok."),
+            ("ours_ctrl_reg_dual_seg_head_1box", "1.5 KB Ctrl\n+ SegHead"),
+            ("ours_canonical_single_decoder_1box", "Ours Single-\nDecoder (1-Box)"),
+            ("ours_canonical_1click_find_all", "Ours 1-Click\nFind-All!"),
+            ("teacher_sam3_1box", "SAM 3\nTeacher (860M)"),
+        ]
+        xe = np.arange(len(ex_keys))
+        bw_e = 0.34
+        u_vals = [ex_m[k]["t0.35"]["multi_union_mIoU"] for k, _ in ex_keys]
+        ns_vals = [ex_m[k]["t0.35"]["non_seed_discovery_mIoU"] for k, _ in ex_keys]
+
+        b_u = ax_ex.bar(xe - bw_e / 2, u_vals, bw_e, color=C_LIGHT_BLUE, edgecolor="#1A1A1A", linewidth=0.65, label="Multi-Instance Union mIoU")
+        b_n = ax_ex.bar(xe + bw_e / 2, ns_vals, bw_e, color=C_OURS_NAVY, edgecolor="#1A1A1A", linewidth=0.65, label="Non-Seed Sibling Discovery mIoU")
+        b_n[0].set_facecolor(C_SAM1)
+        b_n[1].set_facecolor(C_FAIL); b_n[1].set_alpha(0.85)
+        b_n[4].set_facecolor(C_OURS_TEAL)
+        b_n[5].set_facecolor(C_SAM3)
+
+        for bars in (b_u, b_n):
+            for bar in bars:
+                hv = bar.get_height()
+                ax_ex.text(bar.get_x() + bar.get_width() / 2, hv + 0.8, f"{hv:.1f}", ha="center", va="bottom", fontsize=7.8)
+
+        gain_ctrl = ns_vals[3] - ns_vals[1]
+        ax_ex.annotate(
+            f"+{gain_ctrl:.1f} mIoU jump from\n1.5 KB control register!",
+            xy=(3 + bw_e / 2, ns_vals[3] + 3.2), xytext=(3.15, 76.5),
+            fontsize=8.3, fontweight="bold", color=C_OURS_NAVY, ha="center",
+            arrowprops=dict(arrowstyle="->", color=C_OURS_NAVY, lw=1.2),
+        )
+        ax_ex.set_xticks(xe)
+        ax_ex.set_xticklabels([lbl for _, lbl in ex_keys], fontsize=8.6)
+        ax_ex.set_ylim(0, 91.5)
+        ax_ex.set_ylabel("Zero-Shot COCO mIoU (%, τ = 0.35)", fontsize=10.5)
+        ax_ex.set_title("(a) Discrete Control Register & 1-Click Find-All", fontsize=10.7, fontweight="bold", pad=6)
+        style_ax(ax_ex, ygrid=True, xgrid=False)
+        ax_ex.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.0)
+
+        # Panel B: Apple M3 MPS Edge Latency Breakdown Across All 5 Capabilities
+        mps_d = e_m3["devices"]["mps"]
+        modes_m3 = [
+            "Prompt Only\n(Click / Box)",
+            "Interactive\n1-Click E2E",
+            "Open-Vocab\nText E2E",
+            "1-Box\nExemplar E2E",
+            "1-Click\nFind-All E2E",
+        ]
+        vis_part = [
+            0.0,
+            mps_d["vision_interactive_only_ms"]["median"],
+            mps_d["vision_shared_all_modes_ms"]["median"],
+            mps_d["vision_shared_all_modes_ms"]["median"],
+            mps_d["vision_shared_all_modes_ms"]["median"],
+        ]
+        dec_part = [
+            mps_d["prompt_1click_decoder_ms"]["median"],
+            mps_d["prompt_1click_decoder_ms"]["median"],
+            mps_d["prompt_text_proposer_decoder_ms"]["median"],
+            mps_d["prompt_exemplar_proposer_decoder_ms"]["median"],
+            mps_d["prompt_1click_find_all_ms"]["median"],
+        ]
+        xm3 = np.arange(len(modes_m3))
+        ax_ed.bar(xm3, vis_part, 0.52, color=C_LIGHT_BLUE, edgecolor="#1A1A1A", linewidth=0.65, label="Shared 768² Vision Pass")
+        ax_ed.bar(xm3, dec_part, 0.52, bottom=vis_part, color=C_OURS_TEAL, edgecolor="#1A1A1A", linewidth=0.65, label="Prompt Proposer + Single MaskDecoder")
+        for xi, vp, dp in zip(xm3, vis_part, dec_part):
+            tot_ms = vp + dp
+            ax_ed.text(xi, tot_ms + 9.0, f"{tot_ms:.0f} ms", ha="center", va="bottom", fontsize=8.5, fontweight="bold", color="#1E293B")
+        ax_ed.annotate(
+            f"16.0 ms interactive\n(62.5 FPS on M3;\n{mps_d['mps_allocated_MB']:.0f} MB MPS RAM)",
+            xy=(0, dec_part[0] + 22), xytext=(0.95, 360),
+            fontsize=8.3, fontweight="bold", color=C_OURS_NAVY, ha="center",
+            arrowprops=dict(arrowstyle="->", color=C_OURS_NAVY, lw=1.2),
+        )
+        ax_ed.set_xticks(xm3)
+        ax_ed.set_xticklabels(modes_m3, fontsize=8.7)
+        ax_ed.set_ylim(0, 520)
+        ax_ed.set_ylabel("Apple M3 Laptop Latency (ms, MPS)", fontsize=10.5)
+        ax_ed.set_title("(b) On-Device Apple M3 Edge Latency (5 Modes)", fontsize=10.7, fontweight="bold", pad=6)
+        style_ax(ax_ed, ygrid=True, xgrid=False)
+        ax_ed.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=8.0)
+
+        fig.tight_layout(pad=0.55)
+        fig.savefig(out_dir / "fig_s_control_and_edge.pdf")
+        plt.close(fig)
 
     print("Generated all clean single-purpose figures in", out_dir)
 

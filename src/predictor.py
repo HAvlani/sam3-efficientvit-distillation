@@ -1,16 +1,18 @@
-"""Self-Contained Unified EfficientViT-SAM3 (`UnifiedSAM3Predictor`, Single `768^2` Pass).
-Unifies all four SAM 3 image prompt modalities from ONE shared `[288^2, 144^2, 72^2]` vision pass
-around SAM 3's 100%-intact frozen grounding interface (`6E/6D` DETR + `segmentation_head` + `geometry_encoder`):
+"""Self-Contained Single-Decoder Unified EfficientViT-SAM3 (`UnifiedSAM3Predictor`, Single `768^2` Pass).
+Unifies ALL FIVE SAM 3 prompt capabilities from ONE shared `[288^2, 144^2, 72^2]` vision pass
+and ONE universal high-resolution `MaskDecoder` (`segmentation_head` deleted!):
   1. Interactive points (`predict_points`, supporting stateful `mask_input` refinement)
   2. Interactive bounding boxes (`predict_box`, `predict_boxes_batch`)
-  3. Zero-shot visual exemplars (`predict_exemplar`: 1 exemplar box -> all instances of that visual concept)
-  4. Open-vocabulary text (`predict_text`, with optional bit-exact presence gating)
-Zero `ScaleAdapterBlock`, zero `0.5/0.5` ensemble heuristics.
+  3. Open-vocabulary text (`predict_text`: frozen `6E/6D` DETR box proposer -> shared `MaskDecoder`)
+  4. Zero-shot 1-box visual exemplars (`predict_exemplar`: exact `1.5 KB` control-token register +
+     `geometry_encoder` + `6E/6D` DETR -> shared `MaskDecoder`, zero runtime text-encoder call!)
+  5. Emergent `1-Click Find-All` (`predict_click_find_all`: 1 click -> `MaskDecoder` resolves part/whole
+     into seed mask & box -> `geometry_encoder` discovers & segments all sibling instances!)
+Runs cleanly on NVIDIA `cuda`, Apple Silicon `mps`, and `cpu` with zero `sam3.pt` or OpenCLIP downloads.
 """
 from __future__ import annotations
 
 import copy
-import os
 from pathlib import Path
 from typing import Any
 
@@ -147,25 +149,111 @@ class _DummyVLBackbone(nn.Module):
         self.vision_backbone = _DummyVisionBackbone(pos_enc)
 
 
-def build_standalone_sam3_head(num_dec_layers: int = 6) -> nn.Module:
-    """Construct SAM 3's intact `6E/6D` (`24.53M` text-active) + `8.22M` `geometry_encoder` (`32.75M` total)."""
+def _patch_sam3_device_portability() -> None:
+    """Patch SAM 3's two hardcoded `cuda` / `pin_memory()` assumptions so `mps` and `cpu` run natively."""
+    import torchvision
+    from sam3.model.box_ops import box_cxcywh_to_xyxy
+    from sam3.model.geometry_encoders import SequenceGeometryEncoder
+
+    if getattr(SequenceGeometryEncoder, "_portable_patched", False):
+        return
+
+    def _portable_encode_boxes(self, boxes, boxes_mask, boxes_labels, img_feats):
+        boxes_embed = None
+        n_boxes, bs = boxes.shape[:2]
+        if self.boxes_direct_project is not None:
+            boxes_embed = self.boxes_direct_project(boxes)
+        if self.boxes_pool_project is not None:
+            h_f, w_f = img_feats.shape[-2:]
+            boxes_xyxy = box_cxcywh_to_xyxy(boxes)
+            scale = torch.tensor([w_f, h_f, w_f, h_f], dtype=boxes_xyxy.dtype, device=boxes_xyxy.device).view(1, 1, 4)
+            boxes_xyxy = boxes_xyxy * scale
+            # Run roi_align in float32 (CPU fallback if device lacks roi_align kernel)
+            roi_dev = img_feats.device
+            if roi_dev.type == "mps":
+                sampled = torchvision.ops.roi_align(
+                    img_feats.float().cpu(),
+                    [b.cpu() for b in boxes_xyxy.float().transpose(0, 1).unbind(0)],
+                    self.roi_size,
+                ).to(device=roi_dev, dtype=img_feats.dtype)
+            else:
+                sampled = torchvision.ops.roi_align(
+                    img_feats.float(),
+                    list(boxes_xyxy.float().transpose(0, 1).unbind(0)),
+                    self.roi_size,
+                ).to(dtype=img_feats.dtype)
+            proj = self.boxes_pool_project(sampled).view(bs, n_boxes, self.d_model).transpose(0, 1)
+            boxes_embed = proj if boxes_embed is None else (boxes_embed + proj)
+        if self.boxes_pos_enc_project is not None:
+            cx, cy, w, h = boxes.unbind(-1)
+            enc = self.pos_enc.encode_boxes(cx.flatten(), cy.flatten(), w.flatten(), h.flatten())
+            enc = enc.view(boxes.shape[0], boxes.shape[1], enc.shape[-1])
+            proj = self.boxes_pos_enc_project(enc)
+            boxes_embed = proj if boxes_embed is None else (boxes_embed + proj)
+        type_embed = self.label_embed(boxes_labels.long())
+        return type_embed + boxes_embed, boxes_mask
+
+    SequenceGeometryEncoder._encode_boxes = _portable_encode_boxes
+    SequenceGeometryEncoder._portable_patched = True
+
+
+def build_standalone_sam3_head(
+    num_dec_layers: int = 6,
+    include_segmentation_head: bool = False,
+    prune_unused_mask_encoder: bool = True,
+) -> nn.Module:
+    """
+    Construct SAM 3's frozen `6E/6D` DETR box/presence proposer (`22.22M`) + `geometry_encoder`
+    (`6.54M` box/point RoI encoder with unused `mask_encoder` pruned, or `8.22M` unpruned).
+    Constructed completely device-agnostically (`resolution=None` avoids CUDA-only init in `TransformerDecoder`).
+    """
+    _patch_sam3_device_portability()
+    from sam3.model.decoder import TransformerDecoder, TransformerDecoderLayer
+    from sam3.model.model_misc import MultiheadAttention, TransformerWrapper
     from sam3.model.sam3_image import Sam3Image
     from sam3.model_builder import (
         _create_dot_product_scoring,
         _create_geometry_encoder,
         _create_position_encoding,
-        _create_sam3_transformer,
         _create_segmentation_head,
+        _create_transformer_encoder,
     )
 
-    pos_enc = _create_position_encoding()
+    pos_enc = _create_position_encoding(precompute_resolution=None)
     backbone = _DummyVLBackbone(pos_enc)
-    transformer = _create_sam3_transformer(has_presence_token=True)
-    if num_dec_layers < len(transformer.decoder.layers):
-        transformer.decoder.layers = nn.ModuleList(list(transformer.decoder.layers)[:num_dec_layers])
-        transformer.decoder.num_layers = num_dec_layers
-    seg_head = _create_segmentation_head(compile_mode=None)
+    encoder = _create_transformer_encoder(use_fa3=False)
+    dec_layer = TransformerDecoderLayer(
+        activation="relu",
+        d_model=256,
+        dim_feedforward=2048,
+        dropout=0.1,
+        cross_attention=MultiheadAttention(num_heads=8, dropout=0.1, embed_dim=256, use_fa3=False),
+        n_heads=8,
+        use_text_cross_attention=True,
+    )
+    decoder = TransformerDecoder(
+        layer=dec_layer,
+        num_layers=num_dec_layers,
+        num_queries=200,
+        return_intermediate=True,
+        box_refine=True,
+        num_o2m_queries=0,
+        dac=True,
+        boxRPB="log",
+        d_model=256,
+        frozen=False,
+        interaction_layer=None,
+        dac_use_selfatt_ln=True,
+        resolution=None,
+        stride=None,
+        use_act_checkpoint=False,
+        presence_token=True,
+    )
+    transformer = TransformerWrapper(encoder=encoder, decoder=decoder, d_model=256)
+    seg_head = _create_segmentation_head(compile_mode=None) if include_segmentation_head else None
     geo_enc = _create_geometry_encoder()
+    if prune_unused_mask_encoder and getattr(geo_enc, "mask_encoder", None) is not None:
+        geo_enc.mask_encoder = None
     dot_scorer = _create_dot_product_scoring()
 
     return Sam3Image(
@@ -183,7 +271,14 @@ def build_standalone_sam3_head(num_dec_layers: int = 6) -> nn.Module:
 
 
 class StandaloneUnifiedSAM3(nn.Module):
-    """Single self-contained unified EfficientViT-SAM3 model (no external teacher checkpoint)."""
+    """
+    True Single-Decoder Unified EfficientViT-SAM3 (`106.50M` text-active / `113.04M` bundled 5-mode):
+      - `vision_int`: `55.22M` (`38.04M` `EfficientViT-L1` + `11.22M` shared pyramid + `5.95M` interactive branch)
+      - `grounding_head`: `22.22M` frozen `6E/6D` DETR box/presence proposer + `6.54M` box/RoI `geometry_encoder`
+        (`segmentation_head`, `out_p0/out_p1`, and unused `mask_encoder` cleanly eliminated!)
+      - `text_encoder`: `29.04M` 1-stage SVD-192 `6L` text tower (`47.96M` `12L` optional)
+      - `visual_control_feat` / `visual_control_mask`: exact `1.5 KB` (`3 x 256`) SAM 3 `"visual"` mode-switch register
+    """
 
     def __init__(
         self,
@@ -192,18 +287,31 @@ class StandaloneUnifiedSAM3(nn.Module):
         text_rank: int = 192,
         text_layers: int = 6,
         text_loops: int = 1,
+        single_decoder_only: bool = True,
         repos_dir: str = DEFAULT_REPOS_DIR,
     ):
         super().__init__()
-        self.vision_int = UnifiedStudentModel(evit_model, UnifiedSharedFPNNeck().float(), repos_dir=repos_dir)
+        self.single_decoder_only = single_decoder_only
+        self.vision_int = UnifiedStudentModel(
+            evit_model,
+            UnifiedSharedFPNNeck(single_decoder_only=single_decoder_only).float(),
+            repos_dir=repos_dir,
+        )
         self.text_encoder = StandaloneCompactTextEncoder(
             rank=text_rank, num_layers=text_layers, num_loops=text_loops
         )
-        self.grounding_head = build_standalone_sam3_head(num_dec_layers=num_dec_layers)
+        self.grounding_head = build_standalone_sam3_head(
+            num_dec_layers=num_dec_layers,
+            include_segmentation_head=(not single_decoder_only),
+            prune_unused_mask_encoder=single_decoder_only,
+        )
+        # Exact 3-token `<SOT> visual <EOT>` mode-switch control register (`3 x 1 x 256` = 1.5 KB in BF16)
+        self.register_buffer("visual_control_feat", torch.zeros(3, 1, 256, dtype=torch.float32))
+        self.register_buffer("visual_control_mask", torch.zeros(1, 3, dtype=torch.bool))
 
 
 class UnifiedSAM3Predictor:
-    """Canonical single-pass (`768^2`) predictor across points, boxes, visual exemplars, and text."""
+    """Single-pass (`768^2`), single-decoder predictor across points, boxes, text, exemplars, and `1-Click Find-All`."""
 
     def __init__(
         self,
@@ -216,8 +324,9 @@ class UnifiedSAM3Predictor:
         self.tokenizer = tokenizer
         self.img_size = img_size
         self.device = device
-        self.amp_dtype = torch.bfloat16
+        self.amp_dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
         self._vis_pred = UnifiedSquashPredictor(model.vision_int, img_size=img_size, device=device)
+        self._vis_pred.amp_dtype = self.amp_dtype
         self._text_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
     @property
@@ -232,19 +341,29 @@ class UnifiedSAM3Predictor:
     def int_embed(self) -> tuple[torch.Tensor, list[torch.Tensor]] | None:
         return self._vis_pred.int_embed
 
+    @staticmethod
+    def default_device() -> str:
+        if torch.cuda.is_available():
+            return "cuda"
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
+
     @classmethod
     def from_pretrained(
         cls,
         ckpt_path: str | Path,
         repos_dir: str | Path = DEFAULT_REPOS_DIR,
-        device: str = "cuda",
+        device: str | None = None,
     ) -> "UnifiedSAM3Predictor":
+        if device is None:
+            device = cls.default_device()
         ensure_repo_paths(repos_dir)
-        import pkg_resources
         from efficientvit.sam_model_zoo import create_efficientvit_sam_model
         from sam3.model.tokenizer_ve import SimpleTokenizer
 
         ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+        single_dec = bool(ck.get("single_decoder_only", True))
         evit_sam = create_efficientvit_sam_model("efficientvit-sam-l1", pretrained=False)
         model = StandaloneUnifiedSAM3(
             evit_sam,
@@ -252,15 +371,25 @@ class UnifiedSAM3Predictor:
             text_rank=int(ck.get("text_rank", 192)),
             text_layers=int(ck.get("text_layers", 6)),
             text_loops=int(ck.get("text_loops", 1)),
+            single_decoder_only=single_dec,
             repos_dir=str(repos_dir),
         )
         reset_leaked_cuda_autocast()
         model.load_state_dict(ck["state_dict"], strict=True)
-        model = model.to(device).eval()
+        if not device.startswith("cuda"):
+            # Cast BF16 weights cleanly to FP32 for Apple Silicon MPS / CPU execution
+            model = model.float()
+        model = model.to(device)
+        model.eval()
         for p in model.parameters():
             p.requires_grad_(False)
 
-        bpe_path = pkg_resources.resource_filename("sam3", "assets/bpe_simple_vocab_16e6.txt.gz")
+        bpe_candidates = list(Path(repos_dir).glob("**/bpe_simple_vocab_16e6.txt.gz"))
+        if bpe_candidates:
+            bpe_path = str(bpe_candidates[0])
+        else:
+            import pkg_resources
+            bpe_path = pkg_resources.resource_filename("sam3", "assets/bpe_simple_vocab_16e6.txt.gz")
         tokenizer = SimpleTokenizer(bpe_path=bpe_path)
         return cls(model=model, tokenizer=tokenizer, img_size=768, device=device)
 
@@ -293,11 +422,13 @@ class UnifiedSAM3Predictor:
     def predict_boxes_batch(
         self,
         boxes_xyxy: np.ndarray,
-        multimask_output: bool = True,
+        multimask_output: bool = False,
         chunk_size: int = 32,
     ) -> tuple[np.ndarray, np.ndarray]:
         with self._ctx():
-            return self._vis_pred.predict_boxes_batch(boxes_xyxy, multimask_output=multimask_output, chunk_size=chunk_size)
+            return self._vis_pred.predict_boxes_batch(
+                boxes_xyxy, multimask_output=multimask_output, chunk_size=chunk_size
+            )
 
     @torch.inference_mode()
     def predict_points(
@@ -336,21 +467,63 @@ class UnifiedSAM3Predictor:
         boxes_xyxy: np.ndarray,
         box_labels: list[int | bool] | np.ndarray | None = None,
         threshold: float = 0.50,
-        use_presence_gating: bool = True,
     ) -> dict[str, Any]:
         """
-        Zero-shot visual-exemplar concept segmentation matching SAM 3's `Sam3Processor.add_geometric_prompt`:
-        prompts `geometry_encoder` with one or more exemplar boxes (in pixel `xyxy` format) plus `"visual"`
-        token placeholder to detect and segment ALL instances of that visual concept in the image.
+        Zero-shot visual-exemplar concept segmentation using SAM 3's exact `1.5 KB` `visual_control_feat`
+        mode-switch register + `geometry_encoder` + `6E/6D` DETR + shared `MaskDecoder`
+        (zero runtime text-encoder execution!).
         """
-        res = self.predict_text(
-            prompts=["visual"],
+        lf = self.model.visual_control_feat.to(device=self.device)
+        lm = self.model.visual_control_mask.to(device=self.device)
+        if self.device.startswith("cuda"):
+            lf = lf.to(self.amp_dtype)
+        res = self._run_concept_proposer_and_decode(
+            prompt_names=["visual_exemplar"],
+            lf=lf,
+            lm=lm,
             threshold=threshold,
             boxes_xyxy=boxes_xyxy,
             box_labels=box_labels,
-            use_presence_gating=use_presence_gating,
         )
         return res[0]
+
+    @torch.inference_mode()
+    def predict_click_find_all(
+        self,
+        point_coords: np.ndarray,
+        point_labels: np.ndarray | None = None,
+        threshold: float = 0.40,
+    ) -> dict[str, Any]:
+        """
+        Emergent `1-Click Find-All`:
+          1. Resolves ambiguous point click(s) into a crisp whole-object seed mask & tight bounding box
+             via our high-res `MaskDecoder` (`2.4 ms`),
+          2. Feeds that predicted box into `predict_exemplar` to discover & segment ALL instances of
+             that visual concept across the entire scene!
+        """
+        pts = np.asarray(point_coords, dtype=np.float32).reshape(-1, 2)
+        if point_labels is None:
+            lbls = np.ones((len(pts),), dtype=np.int32)
+        else:
+            lbls = np.asarray(point_labels, dtype=np.int32).reshape(-1)
+
+        seed_mask, seed_iou = self.predict_points(pts, lbls, multimask_output=(len(pts) == 1))
+        ys, xs = np.where(seed_mask)
+        assert self.orig_hw is not None
+        h, w = self.orig_hw
+        if len(xs) >= 4:
+            seed_box = np.array([xs.min(), ys.min(), xs.max() + 1, ys.max() + 1], dtype=np.float32)
+        else:
+            x0, y0 = float(pts[0, 0]), float(pts[0, 1])
+            seed_box = np.array([max(0.0, x0 - 8.0), max(0.0, y0 - 8.0), min(float(w), x0 + 8.0), min(float(h), y0 + 8.0)], dtype=np.float32)
+
+        ex_out = self.predict_exemplar(seed_box, threshold=threshold)
+        ex_out["seed_mask"] = seed_mask
+        ex_out["seed_box"] = seed_box
+        ex_out["seed_iou_pred"] = float(seed_iou)
+        # Ensure the clicked seed object itself is always cleanly included in `union_mask`
+        ex_out["union_mask"] = np.logical_or(ex_out["union_mask"], seed_mask)
+        return ex_out
 
     @torch.inference_mode()
     def predict_text(
@@ -359,27 +532,46 @@ class UnifiedSAM3Predictor:
         threshold: float = 0.50,
         boxes_xyxy: np.ndarray | None = None,
         box_labels: list[int | bool] | np.ndarray | None = None,
-        use_presence_gating: bool = True,
     ) -> list[dict[str, Any]]:
-        """Open-vocabulary text and visual-exemplar concept segmentation via SAM 3's frozen `6E/6D` head."""
+        """Open-vocabulary text concept segmentation via frozen `6E/6D` DETR -> shared `MaskDecoder`."""
+        plist = [prompts] if isinstance(prompts, str) else list(prompts)
+        lf, lm = self.encode_prompts(plist)
+        return self._run_concept_proposer_and_decode(
+            prompt_names=plist,
+            lf=lf,
+            lm=lm,
+            threshold=threshold,
+            boxes_xyxy=boxes_xyxy,
+            box_labels=box_labels,
+        )
+
+    def _run_concept_proposer_and_decode(
+        self,
+        prompt_names: list[str],
+        lf: torch.Tensor,
+        lm: torch.Tensor,
+        threshold: float,
+        boxes_xyxy: np.ndarray | None = None,
+        box_labels: list[int | bool] | np.ndarray | None = None,
+    ) -> list[dict[str, Any]]:
+        from sam3.model.box_ops import box_cxcywh_to_xyxy
         from sam3.model.data_misc import FindStage
 
         assert self.grounding_fpn is not None and self.orig_hw is not None, (
             "Call set_image(..., compute_grounding=True) first."
         )
-        plist = [prompts] if isinstance(prompts, str) else list(prompts)
         h, w = self.orig_hw
         gh = self.model.grounding_head
-        n = len(plist)
-        lf, lm = self.encode_prompts(plist)
+        n = len(prompt_names)
         scale_xyxy = torch.tensor([float(w), float(h), float(w), float(h)], device=self.device, dtype=torch.float32)
 
         with self._ctx():
-            pos = [gh.backbone.vision_backbone.position_encoding(f).to(f.dtype) for f in self.grounding_fpn]
+            fpn_top = [self.grounding_fpn[-1]]
+            pos_top = [gh.backbone.vision_backbone.position_encoding(fpn_top[0]).to(fpn_top[0].dtype)]
             bb_in = {
-                "vision_features": self.grounding_fpn[-1],
-                "vision_pos_enc": pos,
-                "backbone_fpn": self.grounding_fpn,
+                "vision_features": fpn_top[0],
+                "vision_pos_enc": pos_top,
+                "backbone_fpn": fpn_top if self.model.single_decoder_only else self.grounding_fpn,
                 "language_features": lf,
                 "language_mask": lm,
             }
@@ -407,46 +599,31 @@ class UnifiedSAM3Predictor:
                         l_t = torch.from_numpy(l_arr).to(device=self.device).unsqueeze(1).expand(k_b, n)
                     geo.append_boxes(b_t, l_t)
 
-            if use_presence_gating:
-                prompt, prompt_mask, bb_in = gh._encode_prompt(bb_in, find_in, geo)
-                bb_in, enc_out, _ = gh._run_encoder(bb_in, find_in, prompt, prompt_mask)
-                out: dict[str, Any] = {"encoder_hidden_states": enc_out["encoder_hidden_states"]}
-                out, hs = gh._run_decoder(
-                    memory=enc_out["encoder_hidden_states"],
-                    pos_embed=enc_out["pos_embed"],
-                    src_mask=enc_out["padding_mask"],
-                    out=out,
-                    prompt=prompt,
-                    prompt_mask=prompt_mask,
-                    encoder_out=enc_out,
-                )
-                pres = out["presence_logit_dec"].float().sigmoid()
-                probs = (out["pred_logits"].float().sigmoid() * pres.unsqueeze(1)).squeeze(-1)
-                present_idx = torch.nonzero((probs > threshold).any(dim=1), as_tuple=False).squeeze(-1)
-                k = int(present_idx.numel())
-                seg_masks_present = None
-                if k > 0:
-                    seg_out = gh.segmentation_head(
-                        backbone_feats=bb_in["backbone_fpn"],
-                        obj_queries=hs[-1:, present_idx],
-                        image_ids=torch.zeros(k, dtype=torch.long, device=self.device),
-                        encoder_hidden_states=enc_out["encoder_hidden_states"][:, present_idx],
-                        prompt=enc_out.get("prompt_after_enc", prompt)[:, present_idx],
-                        prompt_mask=prompt_mask[present_idx],
-                    )
-                    seg_masks_present = seg_out["pred_masks"]
-            else:
-                out = gh.forward_grounding(backbone_out=bb_in, find_input=find_in, geometric_prompt=geo, find_target=None)
-                pres = out["presence_logit_dec"].float().sigmoid()
-                probs = (out["pred_logits"].float().sigmoid() * pres.unsqueeze(1)).squeeze(-1)
-                present_idx = torch.arange(n, dtype=torch.long, device=self.device)
-                seg_masks_present = out["pred_masks"]
+            prompt, prompt_mask, bb_in = gh._encode_prompt(bb_in, find_in, geo)
+            bb_in, enc_out, _ = gh._run_encoder(bb_in, find_in, prompt, prompt_mask)
+            out: dict[str, Any] = {"encoder_hidden_states": enc_out["encoder_hidden_states"]}
+            out, hs = gh._run_decoder(
+                memory=enc_out["encoder_hidden_states"],
+                pos_embed=enc_out["pos_embed"],
+                src_mask=enc_out["padding_mask"],
+                out=out,
+                prompt=prompt,
+                prompt_mask=prompt_mask,
+                encoder_out=enc_out,
+            )
+            pres = out["presence_logit_dec"].float().sigmoid()
+            probs = (out["pred_logits"].float().sigmoid() * pres.unsqueeze(1)).squeeze(-1)
 
-            idx_to_slot = {int(pi.item()): slot for slot, pi in enumerate(present_idx)} if present_idx.numel() > 0 else {}
+            # Extract normalized xyxy boxes from DETR output (`pred_boxes_xyxy` or `pred_boxes` cxcywh)
+            if "pred_boxes_xyxy" in out:
+                boxes_norm_all = out["pred_boxes_xyxy"].float().clamp(0.0, 1.0)
+            else:
+                boxes_norm_all = box_cxcywh_to_xyxy(out["pred_boxes"].float()).clamp(0.0, 1.0)
+
             results: list[dict[str, Any]] = []
-            for i, ptxt in enumerate(plist):
+            for i, ptxt in enumerate(prompt_names):
                 keep = probs[i] > threshold
-                if i not in idx_to_slot or not keep.any() or seg_masks_present is None:
+                if not keep.any():
                     results.append({
                         "prompt": ptxt,
                         "present": False,
@@ -458,23 +635,33 @@ class UnifiedSAM3Predictor:
                     })
                     continue
 
-                boxes_px = out["pred_boxes_xyxy"][i, keep].float().clamp(0.0, 1.0) * scale_xyxy
-                slot = idx_to_slot[i]
-                raw_m = seg_masks_present[slot, keep]
-                masks = (
-                    F.interpolate(raw_m.unsqueeze(1).float(), size=(h, w), mode="bilinear", align_corners=False)
-                    .gt(0.0)
-                    .squeeze(1)
-                    .cpu()
-                    .numpy()
-                )
+                boxes_px = (boxes_norm_all[i, keep] * scale_xyxy).cpu().numpy()
+                scores_np = probs[i, keep].float().cpu().numpy()
+                if self.model.single_decoder_only or gh.segmentation_head is None:
+                    # Decode all surviving DETR concept boxes through our single universal high-res MaskDecoder!
+                    masks, _ = self._vis_pred.predict_boxes_batch(boxes_px, multimask_output=False)
+                else:
+                    seg_out = gh.segmentation_head(
+                        backbone_feats=self.grounding_fpn,
+                        obj_queries=hs[-1:, i : i + 1],
+                        image_ids=torch.zeros(1, dtype=torch.long, device=self.device),
+                        encoder_hidden_states=enc_out["encoder_hidden_states"][:, i : i + 1],
+                        prompt=enc_out.get("prompt_after_enc", prompt)[:, i : i + 1],
+                        prompt_mask=prompt_mask[i : i + 1],
+                    )
+                    raw_m = seg_out["pred_masks"][0, keep]
+                    masks = (
+                        F.interpolate(raw_m.unsqueeze(1).float(), size=(h, w), mode="bilinear", align_corners=False)
+                        .gt(0.0).squeeze(1).cpu().numpy()
+                    )
+
                 results.append({
                     "prompt": ptxt,
                     "present": True,
                     "presence_score": float(pres[i, 0].item()),
                     "masks": masks,
                     "union_mask": masks.any(axis=0),
-                    "scores": probs[i, keep].float().cpu().numpy(),
-                    "boxes": boxes_px.cpu().numpy(),
+                    "scores": scores_np,
+                    "boxes": boxes_px,
                 })
         return results

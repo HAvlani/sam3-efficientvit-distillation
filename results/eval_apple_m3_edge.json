@@ -1,0 +1,82 @@
+{
+  "chip": "Apple M3",
+  "ram_total_GB": 16.0,
+  "pytorch_version": "2.15.0",
+  "checkpoint_MB": 219.69,
+  "devices": {
+    "mps": {
+      "rss_delta_MB": 195.6,
+      "mps_allocated_MB": 470.2,
+      "mps_driver_MB": 1338.7,
+      "vision_interactive_only_ms": {
+        "median": 181.45,
+        "mean": 177.28
+      },
+      "vision_shared_all_modes_ms": {
+        "median": 181.78,
+        "mean": 177.25
+      },
+      "prompt_1click_decoder_ms": {
+        "median": 16.02,
+        "mean": 15.93
+      },
+      "prompt_1box_decoder_ms": {
+        "median": 15.86,
+        "mean": 15.84
+      },
+      "prompt_text_proposer_decoder_ms": {
+        "median": 227.18,
+        "mean": 222.94
+      },
+      "prompt_exemplar_proposer_decoder_ms": {
+        "median": 243.75,
+        "mean": 237.86
+      },
+      "prompt_1click_find_all_ms": {
+        "median": 262.63,
+        "mean": 255.55
+      },
+      "e2e_interactive_1click_ms": 197.47,
+      "e2e_open_vocab_text_ms": 408.96,
+      "e2e_exemplar_1box_ms": 425.53,
+      "e2e_1click_find_all_ms": 444.41
+    },
+    "cpu": {
+      "rss_delta_MB": 763.1,
+      "mps_allocated_MB": null,
+      "mps_driver_MB": null,
+      "vision_interactive_only_ms": {
+        "median": 957.08,
+        "mean": 958.24
+      },
+      "vision_shared_all_modes_ms": {
+        "median": 911.22,
+        "mean": 915.22
+      },
+      "prompt_1click_decoder_ms": {
+        "median": 25.33,
+        "mean": 25.33
+      },
+      "prompt_1box_decoder_ms": {
+        "median": 24.55,
+        "mean": 24.76
+      },
+      "prompt_text_proposer_decoder_ms": {
+        "median": 800.76,
+        "mean": 796.65
+      },
+      "prompt_exemplar_proposer_decoder_ms": {
+        "median": 814.4,
+        "mean": 812.42
+      },
+      "prompt_1click_find_all_ms": {
+        "median": 851.45,
+        "mean": 855.24
+      },
+      "e2e_interactive_1click_ms": 982.41,
+      "e2e_open_vocab_text_ms": 1711.98,
+      "e2e_exemplar_1box_ms": 1725.62,
+      "e2e_1click_find_all_ms": 1762.67
+    }
+  }
+}

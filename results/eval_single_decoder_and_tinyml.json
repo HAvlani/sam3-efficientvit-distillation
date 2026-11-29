@@ -1,0 +1,363 @@
+{
+  "single_decoder_vs_dual_text_500img": {
+    "6L_dual_seg_head": {
+      "t0.50": {
+        "pos_mIoU": 56.45,
+        "pos_BIoU": 48.2,
+        "pos_R50": 65.42,
+        "absent_TNR": 98.5,
+        "unseen_mIoU": 60.57,
+        "unseen_BIoU": 57.61
+      },
+      "t0.35": {
+        "pos_mIoU": 58.06,
+        "pos_BIoU": 49.56,
+        "pos_R50": 66.53,
+        "absent_TNR": 97.5,
+        "unseen_mIoU": 65.7,
+        "unseen_BIoU": 62.66
+      }
+    },
+    "6L_single_mask_decoder": {
+      "t0.50": {
+        "pos_mIoU": 56.27,
+        "pos_BIoU": 47.88,
+        "pos_R50": 64.79,
+        "absent_TNR": 98.5,
+        "unseen_mIoU": 57.23,
+        "unseen_BIoU": 53.02
+      },
+      "t0.35": {
+        "pos_mIoU": 57.73,
+        "pos_BIoU": 49.05,
+        "pos_R50": 65.9,
+        "absent_TNR": 97.5,
+        "unseen_mIoU": 60.98,
+        "unseen_BIoU": 56.75
+      }
+    },
+    "12L_dual_seg_head": {
+      "t0.50": {
+        "pos_mIoU": 56.51,
+        "pos_BIoU": 48.28,
+        "pos_R50": 65.56,
+        "absent_TNR": 98.6,
+        "unseen_mIoU": 63.16,
+        "unseen_BIoU": 60.32
+      },
+      "t0.35": {
+        "pos_mIoU": 58.0,
+        "pos_BIoU": 49.59,
+        "pos_R50": 66.18,
+        "absent_TNR": 97.4,
+        "unseen_mIoU": 66.62,
+        "unseen_BIoU": 63.67
+      }
+    },
+    "12L_single_mask_decoder": {
+      "t0.50": {
+        "pos_mIoU": 56.28,
+        "pos_BIoU": 47.87,
+        "pos_R50": 64.79,
+        "absent_TNR": 98.6,
+        "unseen_mIoU": 60.98,
+        "unseen_BIoU": 57.09
+      },
+      "t0.35": {
+        "pos_mIoU": 57.62,
+        "pos_BIoU": 49.03,
+        "pos_R50": 65.62,
+        "absent_TNR": 97.4,
+        "unseen_mIoU": 61.7,
+        "unseen_BIoU": 57.5
+      }
+    }
+  },
+  "exemplar_and_1click_find_all_500img": {
+    "num_images": 500,
+    "num_all_prompts": 1432,
+    "num_multi_instance_prompts": 608,
+    "modes": {
+      "interactive_only_1box": {
+        "t0.50": {
+          "all_union_mIoU": 67.28,
+          "all_BIoU": 57.57,
+          "multi_union_mIoU": 47.99,
+          "non_seed_discovery_mIoU": 1.5,
+          "non_seed_R50": 0.33
+        },
+        "t0.35": {
+          "all_union_mIoU": 67.28,
+          "all_BIoU": 57.57,
+          "multi_union_mIoU": 47.99,
+          "non_seed_discovery_mIoU": 1.5,
+          "non_seed_R50": 0.33
+        }
+      },
+      "interactive_only_1click": {
+        "t0.50": {
+          "all_union_mIoU": 45.81,
+          "all_BIoU": 37.49,
+          "multi_union_mIoU": 34.39,
+          "non_seed_discovery_mIoU": 3.49,
+          "non_seed_R50": 2.47
+        },
+        "t0.35": {
+          "all_union_mIoU": 45.81,
+          "all_BIoU": 37.49,
+          "multi_union_mIoU": 34.39,
+          "non_seed_discovery_mIoU": 3.49,
+          "non_seed_R50": 2.47
+        }
+      },
+      "teacher_sam3_1box": {
+        "t0.50": {
+          "all_union_mIoU": 74.75,
+          "all_BIoU": 65.84,
+          "multi_union_mIoU": 70.19,
+          "non_seed_discovery_mIoU": 53.98,
+          "non_seed_R50": 62.83
+        },
+        "t0.35": {
+          "all_union_mIoU": 70.95,
+          "all_BIoU": 62.24,
+          "multi_union_mIoU": 67.37,
+          "non_seed_discovery_mIoU": 53.84,
+          "non_seed_R50": 59.54
+        }
+      },
+      "teacher_sam3_1click_plus_exemplar": {
+        "t0.50": {
+          "all_union_mIoU": 64.76,
+          "all_BIoU": 56.51,
+          "multi_union_mIoU": 61.99,
+          "non_seed_discovery_mIoU": 47.46,
+          "non_seed_R50": 53.29
+        },
+        "t0.35": {
+          "all_union_mIoU": 62.43,
+          "all_BIoU": 54.19,
+          "multi_union_mIoU": 60.8,
+          "non_seed_discovery_mIoU": 47.83,
+          "non_seed_R50": 51.97
+        }
+      },
+      "ours_distilled_vis_tok_1box": {
+        "t0.50": {
+          "all_union_mIoU": 64.05,
+          "all_BIoU": 54.67,
+          "multi_union_mIoU": 47.1,
+          "non_seed_discovery_mIoU": 5.59,
+          "non_seed_R50": 5.76
+        },
+        "t0.35": {
+          "all_union_mIoU": 64.59,
+          "all_BIoU": 55.09,
+          "multi_union_mIoU": 49.79,
+          "non_seed_discovery_mIoU": 11.53,
+          "non_seed_R50": 12.17
+        }
+      },
+      "ours_ctrl_reg_dual_seg_head_1box": {
+        "t0.50": {
+          "all_union_mIoU": 70.03,
+          "all_BIoU": 61.09,
+          "multi_union_mIoU": 63.75,
+          "non_seed_discovery_mIoU": 41.7,
+          "non_seed_R50": 46.71
+        },
+        "t0.35": {
+          "all_union_mIoU": 67.4,
+          "all_BIoU": 58.7,
+          "multi_union_mIoU": 63.07,
+          "non_seed_discovery_mIoU": 46.37,
+          "non_seed_R50": 52.3
+        }
+      },
+      "ours_canonical_single_decoder_1box": {
+        "t0.50": {
+          "all_union_mIoU": 70.92,
+          "all_BIoU": 61.45,
+          "multi_union_mIoU": 64.03,
+          "non_seed_discovery_mIoU": 41.35,
+          "non_seed_R50": 46.88
+        },
+        "t0.35": {
+          "all_union_mIoU": 68.31,
+          "all_BIoU": 59.07,
+          "multi_union_mIoU": 63.35,
+          "non_seed_discovery_mIoU": 45.94,
+          "non_seed_R50": 51.48
+        }
+      },
+      "ours_canonical_1click_find_all": {
+        "t0.50": {
+          "all_union_mIoU": 64.58,
+          "all_BIoU": 55.26,
+          "multi_union_mIoU": 59.63,
+          "non_seed_discovery_mIoU": 39.08,
+          "non_seed_R50": 44.24
+        },
+        "t0.35": {
+          "all_union_mIoU": 62.83,
+          "all_BIoU": 53.65,
+          "multi_union_mIoU": 59.79,
+          "non_seed_discovery_mIoU": 42.56,
+          "non_seed_R50": 47.04
+        }
+      }
+    }
+  },
+  "published_open_vocab_benchmarks": {
+    "lvis_v1_val2017_300img": {
+      "num_images": 300,
+      "num_total_queries": 1253,
+      "num_rare_queries": 90,
+      "num_common_queries": 89,
+      "num_frequent_queries": 1074,
+      "models": {
+        "SAM3_Teacher_860M": {
+          "t0.50": {
+            "overall_mIoU": 61.25,
+            "rare_mIoU": 41.15,
+            "common_mIoU": 44.77,
+            "frequent_mIoU": 64.31,
+            "recall_at_50": 68.32
+          },
+          "t0.35": {
+            "overall_mIoU": 63.4,
+            "rare_mIoU": 45.26,
+            "common_mIoU": 46.43,
+            "frequent_mIoU": 66.33,
+            "recall_at_50": 69.91
+          }
+        },
+        "Ours_SingleDec_6L_106.5M": {
+          "t0.50": {
+            "overall_mIoU": 40.99,
+            "rare_mIoU": 10.58,
+            "common_mIoU": 19.03,
+            "frequent_mIoU": 45.36,
+            "recall_at_50": 45.57
+          },
+          "t0.35": {
+            "overall_mIoU": 44.22,
+            "rare_mIoU": 12.0,
+            "common_mIoU": 20.87,
+            "frequent_mIoU": 48.85,
+            "recall_at_50": 48.12
+          }
+        },
+        "Ours_SingleDec_12L_125.4M": {
+          "t0.50": {
+            "overall_mIoU": 41.5,
+            "rare_mIoU": 11.57,
+            "common_mIoU": 18.9,
+            "frequent_mIoU": 45.88,
+            "recall_at_50": 45.89
+          },
+          "t0.35": {
+            "overall_mIoU": 44.89,
+            "rare_mIoU": 17.51,
+            "common_mIoU": 20.27,
+            "frequent_mIoU": 49.22,
+            "recall_at_50": 49.56
+          }
+        }
+      }
+    },
+    "refcoco_val_500refs": {
+      "num_refs": 500,
+      "note": "Zero-shot referring-expression evaluation on RefCOCO UNC val (spatial/relational expressions unseen in KD).",
+      "models": {
+        "SAM3_Teacher_860M": {
+          "top1_mIoU": 59.8,
+          "top1_cIoU": 53.3,
+          "top1_Pr50": 65.6,
+          "union_t35_mIoU": 55.67
+        },
+        "Ours_SingleDec_6L_106.5M": {
+          "top1_mIoU": 58.49,
+          "top1_cIoU": 55.74,
+          "top1_Pr50": 64.0,
+          "union_t35_mIoU": 55.27
+        },
+        "Ours_SingleDec_12L_125.4M": {
+          "top1_mIoU": 57.81,
+          "top1_cIoU": 54.26,
+          "top1_Pr50": 63.4,
+          "union_t35_mIoU": 54.58
+        }
+      }
+    }
+  },
+  "tinyml_hardware_l40s": {
+    "gpu_name": "NVIDIA L40S",
+    "models": {
+      "Ours_Single_Decoder_Unified": {
+        "bundled_params_M": 113.04,
+        "interactive_active_params_M": 55.22,
+        "exemplar_active_params_M": 83.98,
+        "text_6L_active_params_M": 106.5,
+        "disk_MB_bf16": 219.7,
+        "weights_VRAM_MB": 563.3,
+        "interactive_1click": {
+          "GMACs": 135.55,
+          "latency_ms": 15.99,
+          "prompt_only_ms": 2.62,
+          "peak_VRAM_MB": 809.5
+        },
+        "open_vocab_text": {
+          "GMACs": 274.85,
+          "latency_ms": 32.37,
+          "peak_VRAM_MB": 811.7
+        },
+        "exemplar_1box": {
+          "GMACs": 276.01,
+          "latency_ms": 34.38,
+          "peak_VRAM_MB": 811.8
+        },
+        "click_find_all": {
+          "GMACs": 278.31,
+          "latency_ms": 38.67,
+          "peak_VRAM_MB": 811.8
+        }
+      },
+      "EfficientViT_SAM_L1": {
+        "active_params_M": 47.66,
+        "disk_MB": 182.1,
+        "weights_VRAM_MB": 304.2,
+        "interactive_1click": {
+          "GMACs": 50.79,
+          "latency_ms": 11.51,
+          "peak_VRAM_MB": 347.8
+        }
+      },
+      "SAM_1_ViT_H": {
+        "active_params_M": 641.09,
+        "disk_MB": 2445.7,
+        "weights_VRAM_MB": 2631.1,
+        "interactive_1click": {
+          "GMACs": 2982.35,
+          "latency_ms": 113.83,
+          "peak_VRAM_MB": 4269.9
+        }
+      },
+      "SAM_3_Teacher": {
+        "total_params_M": 860.07,
+        "text_active_params_M": 840.52,
+        "disk_MB": 3290.2,
+        "weights_VRAM_MB": 3697.5,
+        "open_vocab_text": {
+          "GMACs": 2332.56,
+          "latency_ms": 81.28,
+          "peak_VRAM_MB": 4223.8
+        },
+        "exemplar_1box": {
+          "latency_ms": 82.18,
+          "peak_VRAM_MB": 4223.8
+        }
+      }
+    }
+  }
+}

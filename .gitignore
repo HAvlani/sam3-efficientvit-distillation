@@ -5,7 +5,9 @@ __pycache__/
 .venv/
 venv/
 
-# Model checkpoints, datasets, and archives (too large for git)
+# Model checkpoints, external repos, datasets, and archives (too large for git)
+checkpoints/
+repos/
 results/checkpoints/
 *.pt
 *.pth

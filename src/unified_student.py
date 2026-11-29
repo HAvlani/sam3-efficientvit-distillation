@@ -145,11 +145,13 @@ class UnifiedSharedFPNNeck(nn.Module):
         mid_dim: int = 384,
         d_model: int = 256,
         init_stds: tuple[float, float, float] = (0.02, 1.29, 0.74),
+        single_decoder_only: bool = False,
     ):
         super().__init__()
         c0, c1, c2, c3, c4 = in_channels
         self.mid_dim = mid_dim
         self.d_model = d_model
+        self.single_decoder_only = single_decoder_only
 
         self.lat_s2 = nn.Sequential(nn.Conv2d(c2, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
         self.lat_s3 = nn.Sequential(nn.Conv2d(c3, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
@@ -167,20 +169,21 @@ class UnifiedSharedFPNNeck(nn.Module):
         self.lat_s1 = nn.Conv2d(c1, d_model, 1, bias=False)
         self.top_p1 = nn.Conv2d(mid_dim, d_model, 1, bias=False)
         self.norm_p1 = nn.GroupNorm(16, d_model)
-        self.out_p1 = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
+        self.out_p1 = None if single_decoder_only else nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
 
         self.lat_s0 = nn.Conv2d(c0, 128, 1, bias=False)
         self.top_p0 = nn.Conv2d(d_model, 128, 1, bias=False)
         self.norm_p0 = nn.GroupNorm(16, 128)
-        self.out_p0 = nn.Conv2d(128, d_model, kernel_size=1, bias=True)
+        self.out_p0 = None if single_decoder_only else nn.Conv2d(128, d_model, kernel_size=1, bias=True)
 
         for conv, target_std, fan_in in (
             (self.out_p0, init_stds[0], 128),
             (self.out_p1, init_stds[1], d_model),
             (self.out_p2, init_stds[2], mid_dim),
         ):
-            nn.init.normal_(conv.weight, mean=0.0, std=target_std / (fan_in ** 0.5))
-            nn.init.zeros_(conv.bias)
+            if conv is not None:
+                nn.init.normal_(conv.weight, mean=0.0, std=target_std / (fan_in ** 0.5))
+                nn.init.zeros_(conv.bias)
 
         self.sam_hr0 = nn.Sequential(
             nn.Conv2d(128, 32, kernel_size=3, padding=1, bias=False),
@@ -205,12 +208,17 @@ class UnifiedSharedFPNNeck(nn.Module):
         )
 
     def shared_pyramid_modules(self) -> list[nn.Module]:
-        """Return all `11.32M` shared trunk/grounding FPN submodules."""
-        return [
+        """Return shared trunk/grounding FPN submodules."""
+        mods = [
             self.lat_s2, self.lat_s3, self.lat_s4, self.fuse_p2, self.norm_p2, self.out_p2,
-            self.lat_s1, self.top_p1, self.norm_p1, self.out_p1,
-            self.lat_s0, self.top_p0, self.norm_p0, self.out_p0,
+            self.lat_s1, self.top_p1, self.norm_p1,
+            self.lat_s0, self.top_p0, self.norm_p0,
         ]
+        if self.out_p1 is not None:
+            mods.append(self.out_p1)
+        if self.out_p0 is not None:
+            mods.append(self.out_p0)
+        return mods
 
     def interactive_projection_modules(self) -> list[nn.Module]:
         return [self.sam_hr0, self.sam_hr1, self.sam_emb2]
@@ -247,6 +255,8 @@ class UnifiedSharedFPNNeck(nn.Module):
         self, p2_mid: torch.Tensor, p1_mid: torch.Tensor, p0_mid: torch.Tensor
     ) -> list[torch.Tensor]:
         fpn2 = self.out_p2(self.norm_p2(p2_mid))
+        if self.single_decoder_only:
+            return [fpn2]
         fpn1 = self.out_p1(p1_mid)
         fpn0 = self.out_p0(p0_mid)
         return [fpn0, fpn1, fpn2]

@@ -16,6 +16,25 @@ from torchvision.transforms import functional as TF
 
 
 def ensure_repo_paths(repos_dir: str | Path) -> None:
+    import types
+
+    try:
+        import triton  # noqa: F401
+    except ImportError:
+        if "triton" not in sys.modules:
+            tl_mod = types.ModuleType("triton.language")
+            tl_mod.constexpr = int  # type: ignore[attr-defined]
+            tr_mod = types.ModuleType("triton")
+            tr_mod.jit = lambda fn=None, **_kw: (fn if fn is not None else (lambda f: f))  # type: ignore[attr-defined]
+            tr_mod.autotune = lambda **_kw: (lambda f: f)  # type: ignore[attr-defined]
+            tr_mod.heuristics = lambda *_a, **_kw: (lambda f: f)  # type: ignore[attr-defined]
+            tr_mod.Config = lambda *_a, **_kw: None  # type: ignore[attr-defined]
+            tr_mod.cdiv = lambda x, y: (x + y - 1) // y  # type: ignore[attr-defined]
+            tr_mod.next_power_of_2 = lambda n: 1 << (max(1, n) - 1).bit_length()  # type: ignore[attr-defined]
+            tr_mod.language = tl_mod  # type: ignore[attr-defined]
+            sys.modules["triton"] = tr_mod
+            sys.modules["triton.language"] = tl_mod
+
     repos_dir = Path(repos_dir)
     for sub in ["efficientvit", "sam3"]:
         p = str(repos_dir / sub)
