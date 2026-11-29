@@ -1,14 +1,16 @@
-"""Self-Contained Standalone 106.2M Unified EfficientViT-SAM3 Model & Predictor (`UnifiedSAM3Predictor`).
-Loads from ONE portable checkpoint (`unified_efficientvit_sam3_fp16.pt`) with ZERO dependency on `sam3.pt`
-or pretrained OpenCLIP weight downloads, serving:
+"""Self-Contained Canonical 106.1M Active / 113.4M Bundled Unified EfficientViT-SAM3 (`UnifiedSAM3Predictor`).
+Loads from ONE portable BF16 checkpoint (`unified_efficientvit_sam3_bf16.pt`) with ZERO dependency
+on `sam3.pt` or OpenCLIP weight downloads, serving:
   - Single-pass multi-resolution vision encoding (`768^2` fast default or `1024^2` high-res mode)
-  - Geometric interactive segmentation via SAM 3's native high-res `[288^2, 144^2, 72^2]` decoder:
-    `predict_points(...)`, `predict_box(...)`
-  - Open-vocabulary text grounding with bit-exact batched presence gating: `predict_text(...)`
+  - Geometric interactive segmentation via SAM 3's native high-res decoder with iterative `mask_input`
+    refinement & fast batched box decoding: `predict_points(...)`, `predict_box(...)`, `predict_boxes_batch(...)`
+  - Open-vocabulary text & exemplar-box concept grounding (live `geometry_encoder` + bit-exact batched
+    presence gating): `predict_text(...)`
 """
 from __future__ import annotations
 
 import copy
+import os
 from pathlib import Path
 from typing import Any
 
@@ -18,12 +20,18 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from models_wrapper import ensure_repo_paths
-from text_grounding_student import preprocess_squash_512
-from unified_student import UnifiedSharedFPNNeck, UnifiedStudentModel, reset_leaked_cuda_autocast
+from unified_student import (
+    DEFAULT_REPOS_DIR,
+    UnifiedSharedFPNNeck,
+    UnifiedSquashPredictor,
+    UnifiedStudentModel,
+    preprocess_image,
+    reset_leaked_cuda_autocast,
+)
 
 
 class StandaloneCompactTextEncoder(nn.Module):
-    """Rank-192 SVD + 6-layer OpenCLIP ViT-B-32 text tower + residual MLP adapter (29.04M params)."""
+    """Rank-192 SVD + N-layer OpenCLIP ViT-B-32 text tower + residual MLP adapter (29.04M for 6L)."""
 
     def __init__(self, rank: int = 192, num_layers: int = 6):
         super().__init__()
@@ -52,6 +60,40 @@ class StandaloneCompactTextEncoder(nn.Module):
             nn.GELU(),
             nn.Linear(width, 256),
         )
+        nn.init.zeros_(self.mlp_adapter[-1].weight)
+        nn.init.zeros_(self.mlp_adapter[-1].bias)
+
+    @classmethod
+    def from_openclip_svd(
+        cls,
+        cache_dir: str,
+        rank: int = 192,
+        layer_indices: tuple[int, ...] | list[int] = (0, 2, 4, 6, 9, 11),
+    ) -> "StandaloneCompactTextEncoder":
+        """Construct and warm-initialize from OpenCLIP ViT-B-32 weights + rank-`r` SVD factor."""
+        import open_clip
+
+        inst = cls(rank=rank, num_layers=len(layer_indices))
+        clip_m, _, _ = open_clip.create_model_and_transforms(
+            "ViT-B-32", pretrained="laion2b_s34b_b79k", cache_dir=cache_dir
+        )
+        del clip_m.visual
+
+        w_emb = clip_m.token_embedding.weight.detach().float().cpu()
+        u_mat, s_vals, vh_mat = torch.linalg.svd(w_emb, full_matrices=False)
+        u_r = u_mat[:, :rank].contiguous()
+        sv_r = (s_vals[:rank].unsqueeze(1) * vh_mat[:rank, :]).contiguous()
+
+        inst.emb_u.weight.data.copy_(u_r)
+        inst.emb_u.weight.requires_grad_(False)
+        inst.emb_v.weight.data.copy_(sv_r.T)
+
+        inst.positional_embedding.data.copy_(clip_m.positional_embedding[:32].detach().clone())
+        inst.transformer.resblocks = nn.ModuleList([copy.deepcopy(clip_m.transformer.resblocks[i]) for i in layer_indices])
+        inst.transformer.layers = len(layer_indices)
+        inst.ln_final.load_state_dict(clip_m.ln_final.state_dict())
+        inst.attn_mask.copy_(clip_m.attn_mask[:32, :32].detach())
+        return inst
 
     def forward_tokens(self, tok_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         seq_len = tok_ids.shape[1]
@@ -62,6 +104,24 @@ class StandaloneCompactTextEncoder(nn.Module):
         x = self.ln_final(x)
         h = self.skip_proj(x) + self.mlp_adapter(x)
         return h.transpose(0, 1), attn_mask_pad
+
+    def forward_tokens_with_hidden(
+        self, tok_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+        seq_len = tok_ids.shape[1]
+        attn_mask_pad = tok_ids == 0
+        x = self.emb_v(self.emb_u(tok_ids)) + self.positional_embedding[:seq_len]
+        cmask = self.attn_mask[:seq_len, :seq_len].to(x.dtype)
+        hiddens: list[torch.Tensor] = []
+        for blk in self.transformer.resblocks:
+            x = blk(x, attn_mask=cmask)
+            hiddens.append(x)
+        x = self.ln_final(x)
+        h = self.skip_proj(x) + self.mlp_adapter(x)
+        return h.transpose(0, 1), attn_mask_pad, hiddens
+
+
+CompactTextEncoder = StandaloneCompactTextEncoder
 
 
 class _DummyVisionBackbone(nn.Module):
@@ -77,7 +137,7 @@ class _DummyVLBackbone(nn.Module):
 
 
 def build_standalone_sam3_head(num_dec_layers: int = 4) -> nn.Module:
-    """Construct SAM 3's 6E/4D (21.82M) or 6E/6D (24.51M) grounding head with ZERO weight downloads."""
+    """Construct SAM 3's `6E/4D` (`21.8M`) or `6E/6D` (`24.5M`) grounding head + `8.2M` `geometry_encoder`."""
     from sam3.model.sam3_image import Sam3Image
     from sam3.model_builder import (
         _create_dot_product_scoring,
@@ -97,7 +157,7 @@ def build_standalone_sam3_head(num_dec_layers: int = 4) -> nn.Module:
     geo_enc = _create_geometry_encoder()
     dot_scorer = _create_dot_product_scoring()
 
-    head = Sam3Image(
+    return Sam3Image(
         backbone=backbone,
         transformer=transformer,
         input_geometry_encoder=geo_enc,
@@ -109,11 +169,10 @@ def build_standalone_sam3_head(num_dec_layers: int = 4) -> nn.Module:
         multimask_output=True,
         inst_interactive_predictor=None,
     )
-    return head
 
 
 class StandaloneUnifiedSAM3(nn.Module):
-    """Single self-contained 106.2M E2E EfficientViT-SAM3 model (no external teacher checkpoint)."""
+    """Single self-contained unified EfficientViT-SAM3 model (no external teacher checkpoint)."""
 
     def __init__(
         self,
@@ -121,7 +180,7 @@ class StandaloneUnifiedSAM3(nn.Module):
         num_dec_layers: int = 4,
         text_rank: int = 192,
         text_layers: int = 6,
-        repos_dir: str = "/home/harshila/tinyml_sam3/repos",
+        repos_dir: str = DEFAULT_REPOS_DIR,
     ):
         super().__init__()
         self.vision_int = UnifiedStudentModel(evit_model, UnifiedSharedFPNNeck().float(), repos_dir=repos_dir)
@@ -130,7 +189,7 @@ class StandaloneUnifiedSAM3(nn.Module):
 
 
 class UnifiedSAM3Predictor:
-    """User-friendly single-pass interactive + open-vocabulary predictor."""
+    """Canonical single-pass interactive + open-vocabulary + exemplar-box predictor."""
 
     def __init__(
         self,
@@ -143,16 +202,27 @@ class UnifiedSAM3Predictor:
         self.tokenizer = tokenizer
         self.img_size = img_size
         self.device = device
-        self.orig_hw: tuple[int, int] | None = None
-        self.grounding_fpn: list[torch.Tensor] | None = None
-        self.int_embed: tuple[torch.Tensor, list[torch.Tensor]] | None = None
+        self.amp_dtype = torch.bfloat16
+        self._vis_pred = UnifiedSquashPredictor(model.vision_int, img_size=img_size, device=device)
         self._text_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    @property
+    def orig_hw(self) -> tuple[int, int] | None:
+        return self._vis_pred.orig_hw
+
+    @property
+    def grounding_fpn(self) -> list[torch.Tensor] | None:
+        return self._vis_pred.grounding_fpn
+
+    @property
+    def int_embed(self) -> tuple[torch.Tensor, list[torch.Tensor]] | None:
+        return self._vis_pred.int_embed
 
     @classmethod
     def from_pretrained(
         cls,
         ckpt_path: str | Path,
-        repos_dir: str | Path = "/home/harshila/tinyml_sam3/repos",
+        repos_dir: str | Path = DEFAULT_REPOS_DIR,
         device: str = "cuda",
         img_size: int | None = None,
     ) -> "UnifiedSAM3Predictor":
@@ -181,43 +251,40 @@ class UnifiedSAM3Predictor:
         use_sz = int(img_size if img_size is not None else ck.get("img_size", 768))
         return cls(model=model, tokenizer=tokenizer, img_size=use_sz, device=device)
 
-    @torch.inference_mode()
-    def set_image(self, image_rgb: np.ndarray, compute_grounding: bool = True, img_size: int | None = None) -> None:
-        sz = int(img_size if img_size is not None else self.img_size)
-        self.orig_hw = image_rgb.shape[:2]
-        x = preprocess_squash_512(image_rgb, size=sz).unsqueeze(0).to(self.device)
-        dtype_ctx = torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False) if self.device.startswith("cuda") else torch.autocast("cpu", enabled=False)
-        if compute_grounding:
-            with dtype_ctx:
-                fpn, int_e = self.model.vision_int.encode_image(x)
-            self.grounding_fpn = [f.to(torch.bfloat16) for f in fpn] if self.device.startswith("cuda") else fpn
-            self.int_embed = int_e
-        else:
-            with dtype_ctx:
-                self.int_embed = self.model.vision_int.forward_interactive_embed(x)
-            self.grounding_fpn = None
+    def _ctx(self):
+        if self.device.startswith("cuda"):
+            return torch.autocast("cuda", dtype=self.amp_dtype, cache_enabled=False)
+        return torch.autocast("cpu", enabled=False)
 
     @torch.inference_mode()
-    def predict_box(self, box_xyxy: np.ndarray, multimask_output: bool = True) -> tuple[np.ndarray, float]:
-        assert self.int_embed is not None and self.orig_hw is not None
-        boxes_t = torch.from_numpy(np.asarray(box_xyxy, dtype=np.float32))[None, :].to(self.device)
-        dtype_ctx = torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False) if self.device.startswith("cuda") else torch.autocast("cpu", enabled=False)
-        with dtype_ctx:
-            low_res, iou_preds = self.model.vision_int.forward_prompts_squash(
-                self.int_embed,
-                self.orig_hw,
-                boxes=boxes_t,
-                multimask_output=multimask_output,
-                out_mask_size=None,
+    def set_image(self, image_rgb: np.ndarray, compute_grounding: bool = True, img_size: int | None = None) -> None:
+        with self._ctx():
+            self._vis_pred.set_image(image_rgb, compute_grounding=compute_grounding, img_size=img_size)
+        if compute_grounding and self._vis_pred.grounding_fpn is not None and self.device.startswith("cuda"):
+            self._vis_pred.grounding_fpn = [f.to(torch.bfloat16) for f in self._vis_pred.grounding_fpn]
+
+    @torch.inference_mode()
+    def predict_box(
+        self,
+        box_xyxy: np.ndarray,
+        multimask_output: bool = True,
+        mask_input: np.ndarray | torch.Tensor | None = None,
+        return_logits: bool = False,
+    ):
+        with self._ctx():
+            return self._vis_pred.predict_box(
+                box_xyxy, multimask_output=multimask_output, mask_input=mask_input, return_logits=return_logits
             )
-        best_idx = int(torch.argmax(iou_preds[0]).item())
-        full_mask = (
-            F.interpolate(low_res[:, best_idx : best_idx + 1].float(), size=self.orig_hw, mode="bilinear", align_corners=False)[0, 0]
-            .gt(0.0)
-            .cpu()
-            .numpy()
-        )
-        return full_mask, float(iou_preds[0, best_idx].item())
+
+    @torch.inference_mode()
+    def predict_boxes_batch(
+        self,
+        boxes_xyxy: np.ndarray,
+        multimask_output: bool = True,
+        chunk_size: int = 32,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        with self._ctx():
+            return self._vis_pred.predict_boxes_batch(boxes_xyxy, multimask_output=multimask_output, chunk_size=chunk_size)
 
     @torch.inference_mode()
     def predict_points(
@@ -225,36 +292,24 @@ class UnifiedSAM3Predictor:
         point_coords: np.ndarray,
         point_labels: np.ndarray,
         multimask_output: bool = True,
-    ) -> tuple[np.ndarray, float]:
-        assert self.int_embed is not None and self.orig_hw is not None
-        c_t = torch.from_numpy(np.asarray(point_coords, dtype=np.float32))[None, :, :].to(self.device)
-        l_t = torch.from_numpy(np.asarray(point_labels, dtype=np.int32))[None, :].to(self.device)
-        dtype_ctx = torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False) if self.device.startswith("cuda") else torch.autocast("cpu", enabled=False)
-        with dtype_ctx:
-            low_res, iou_preds = self.model.vision_int.forward_prompts_squash(
-                self.int_embed,
-                self.orig_hw,
-                point_coords=c_t,
-                point_labels=l_t,
+        mask_input: np.ndarray | torch.Tensor | None = None,
+        return_logits: bool = False,
+    ):
+        with self._ctx():
+            return self._vis_pred.predict_points(
+                point_coords,
+                point_labels,
                 multimask_output=multimask_output,
-                out_mask_size=None,
+                mask_input=mask_input,
+                return_logits=return_logits,
             )
-        best_idx = int(torch.argmax(iou_preds[0]).item())
-        full_mask = (
-            F.interpolate(low_res[:, best_idx : best_idx + 1].float(), size=self.orig_hw, mode="bilinear", align_corners=False)[0, 0]
-            .gt(0.0)
-            .cpu()
-            .numpy()
-        )
-        return full_mask, float(iou_preds[0, best_idx].item())
 
     @torch.inference_mode()
     def encode_prompts(self, prompts: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
         uncached = [p for p in prompts if p not in self._text_cache]
         if uncached:
             tok = self.tokenizer(uncached, context_length=32).to(self.device)
-            dtype_ctx = torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False) if self.device.startswith("cuda") else torch.autocast("cpu", enabled=False)
-            with dtype_ctx:
+            with self._ctx():
                 feats, pmask = self.model.text_encoder.forward_tokens(tok)
             for idx, p in enumerate(uncached):
                 self._text_cache[p] = (feats[:, idx : idx + 1], pmask[idx : idx + 1])
@@ -267,19 +322,36 @@ class UnifiedSAM3Predictor:
         self,
         prompts: str | list[str],
         threshold: float = 0.35,
+        boxes_xyxy: np.ndarray | None = None,
+        box_labels: list[int] | np.ndarray | None = None,
         use_presence_gating: bool = True,
+        mask_mode: str = "detr",
     ) -> list[dict[str, Any]]:
+        """
+        Open-vocabulary text and optional exemplar-box concept detection using SAM 3's grounding head,
+        live `geometry_encoder` (`boxes_xyxy` in pixel xyxy format), and optional cross-head routing:
+          - `mask_mode="detr"`: standard SAM 3 `segmentation_head` (`288^2`)
+          - `mask_mode="unified_decoder"`: skip `segmentation_head` completely and batch-decode DETR
+            `pred_boxes_xyxy` directly through the co-resident high-res interactive `MaskDecoder`
+          - `mask_mode="synergistic"`: feed `(pred_boxes_xyxy, mask_input=pred_masks)` into the
+            co-resident high-res interactive `MaskDecoder` and fuse logits with DETR `pred_masks`
+        """
         from sam3.model.data_misc import FindStage
 
-        assert self.grounding_fpn is not None and self.orig_hw is not None, "Call set_image(..., compute_grounding=True) first."
+        assert mask_mode in ("detr", "unified_decoder", "synergistic"), f"Unknown mask_mode={mask_mode}"
+        assert self.grounding_fpn is not None and self.orig_hw is not None, (
+            "Call set_image(..., compute_grounding=True) first."
+        )
+        if mask_mode != "detr":
+            assert self.int_embed is not None, "Interactive embeddings required for cross-head mask_mode."
         plist = [prompts] if isinstance(prompts, str) else list(prompts)
         h, w = self.orig_hw
         gh = self.model.grounding_head
         n = len(plist)
         lf, lm = self.encode_prompts(plist)
+        scale_xyxy = torch.tensor([float(w), float(h), float(w), float(h)], device=self.device, dtype=torch.float32)
 
-        dtype_ctx = torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False) if self.device.startswith("cuda") else torch.autocast("cpu", enabled=False)
-        with dtype_ctx:
+        with self._ctx():
             pos = [gh.backbone.vision_backbone.position_encoding(f).to(f.dtype) for f in self.grounding_fpn]
             bb_in = {
                 "vision_features": self.grounding_fpn[-1],
@@ -295,7 +367,24 @@ class UnifiedSAM3Predictor:
                 input_points=None, input_points_mask=None,
             )
             geo = gh._get_dummy_prompt(num_prompts=n)
-            if use_presence_gating:
+            if boxes_xyxy is not None:
+                b_arr = np.asarray(boxes_xyxy, dtype=np.float32).reshape(-1, 4)
+                k_b = len(b_arr)
+                if k_b > 0:
+                    cx = (0.5 * (b_arr[:, 0] + b_arr[:, 2])) / float(w)
+                    cy = (0.5 * (b_arr[:, 1] + b_arr[:, 3])) / float(h)
+                    bw = np.maximum(1e-4, b_arr[:, 2] - b_arr[:, 0]) / float(w)
+                    bh = np.maximum(1e-4, b_arr[:, 3] - b_arr[:, 1]) / float(h)
+                    cxcywh = np.stack([cx, cy, bw, bh], axis=-1)
+                    b_t = torch.from_numpy(cxcywh).to(device=self.device, dtype=torch.float32).unsqueeze(1).expand(k_b, n, 4)
+                    if box_labels is None:
+                        l_t = torch.ones((k_b, n), dtype=torch.bool, device=self.device)
+                    else:
+                        l_arr = np.asarray(box_labels, dtype=bool).reshape(k_b)
+                        l_t = torch.from_numpy(l_arr).to(device=self.device).unsqueeze(1).expand(k_b, n)
+                    geo.append_boxes(b_t, l_t)
+
+            if use_presence_gating or mask_mode == "unified_decoder":
                 prompt, prompt_mask, bb_in = gh._encode_prompt(bb_in, find_in, geo)
                 bb_in, enc_out, _ = gh._run_encoder(bb_in, find_in, prompt, prompt_mask)
                 out: dict[str, Any] = {"encoder_hidden_states": enc_out["encoder_hidden_states"]}
@@ -313,7 +402,7 @@ class UnifiedSAM3Predictor:
                 present_idx = torch.nonzero((probs > threshold).any(dim=1), as_tuple=False).squeeze(-1)
                 k = int(present_idx.numel())
                 seg_masks_present = None
-                if k > 0:
+                if k > 0 and mask_mode != "unified_decoder":
                     seg_out = gh.segmentation_head(
                         backbone_feats=bb_in["backbone_fpn"],
                         obj_queries=hs[-1:, present_idx],
@@ -330,40 +419,59 @@ class UnifiedSAM3Predictor:
                 present_idx = torch.arange(n, dtype=torch.long, device=self.device)
                 seg_masks_present = out["pred_masks"]
 
-        idx_to_slot = {int(pi.item()): slot for slot, pi in enumerate(present_idx)} if present_idx.numel() > 0 else {}
-        results: list[dict[str, Any]] = []
-        for i, ptxt in enumerate(plist):
-            keep = probs[i] > threshold
-            if i not in idx_to_slot or not keep.any() or seg_masks_present is None:
+            idx_to_slot = {int(pi.item()): slot for slot, pi in enumerate(present_idx)} if present_idx.numel() > 0 else {}
+            results: list[dict[str, Any]] = []
+            for i, ptxt in enumerate(plist):
+                keep = probs[i] > threshold
+                if i not in idx_to_slot or not keep.any() or (mask_mode != "unified_decoder" and seg_masks_present is None):
+                    results.append({
+                        "prompt": ptxt,
+                        "present": False,
+                        "presence_score": float(pres[i, 0].item()),
+                        "masks": np.zeros((0, h, w), dtype=bool),
+                        "union_mask": np.zeros((h, w), dtype=bool),
+                        "scores": np.zeros((0,), dtype=np.float32),
+                        "boxes": np.zeros((0, 4), dtype=np.float32),
+                    })
+                    continue
+
+                boxes_px = out["pred_boxes_xyxy"][i, keep].float().clamp(0.0, 1.0) * scale_xyxy
+                if mask_mode == "unified_decoder":
+                    lr_int, iou_p = self.model.vision_int.forward_prompts_squash(
+                        self.int_embed, (h, w), boxes=boxes_px, multimask_output=True, out_mask_size=None
+                    )
+                    best_s = torch.argmax(iou_p, dim=1)
+                    ridx = torch.arange(len(best_s), device=lr_int.device)
+                    up_m = F.interpolate(lr_int[ridx, best_s].unsqueeze(1).float(), size=(h, w), mode="bilinear", align_corners=False)
+                    masks = up_m.gt(0.0).squeeze(1).cpu().numpy()
+                elif mask_mode == "synergistic":
+                    slot = idx_to_slot[i]
+                    raw_m = seg_masks_present[slot, keep]
+                    lr_int, _ = self.model.vision_int.forward_prompts_squash(
+                        self.int_embed, (h, w), boxes=boxes_px, mask_inputs=raw_m.unsqueeze(1), multimask_output=False, out_mask_size=None
+                    )
+                    up_int = F.interpolate(lr_int[:, 0:1].float(), size=(h, w), mode="bilinear", align_corners=False)
+                    up_detr = F.interpolate(raw_m.unsqueeze(1).float(), size=(h, w), mode="bilinear", align_corners=False)
+                    masks = (0.5 * up_int + 0.5 * up_detr).gt(0.0).squeeze(1).cpu().numpy()
+                else:
+                    slot = idx_to_slot[i]
+                    raw_m = seg_masks_present[slot, keep]
+                    masks = (
+                        F.interpolate(raw_m.unsqueeze(1).float(), size=(h, w), mode="bilinear", align_corners=False)
+                        .gt(0.0)
+                        .squeeze(1)
+                        .cpu()
+                        .numpy()
+                    )
+
+                union = masks.any(axis=0)
                 results.append({
                     "prompt": ptxt,
-                    "present": False,
+                    "present": True,
                     "presence_score": float(pres[i, 0].item()),
-                    "masks": np.zeros((0, h, w), dtype=bool),
-                    "union_mask": np.zeros((h, w), dtype=bool),
-                    "scores": np.zeros((0,), dtype=np.float32),
-                    "boxes": np.zeros((0, 4), dtype=np.float32),
+                    "masks": masks,
+                    "union_mask": union,
+                    "scores": probs[i, keep].float().cpu().numpy(),
+                    "boxes": boxes_px.cpu().numpy(),
                 })
-                continue
-            slot = idx_to_slot[i]
-            raw_m = seg_masks_present[slot, keep]
-            masks = (
-                F.interpolate(raw_m.unsqueeze(1).float(), size=(h, w), mode="bilinear", align_corners=False)
-                .sigmoid()
-                .gt(0.5)
-                .squeeze(1)
-                .cpu()
-                .numpy()
-            )
-            union = masks.any(axis=0)
-            boxes_xyxy = out["pred_boxes"][i, keep].float().cpu().numpy()
-            results.append({
-                "prompt": ptxt,
-                "present": True,
-                "presence_score": float(pres[i, 0].item()),
-                "masks": masks,
-                "union_mask": union,
-                "scores": probs[i, keep].float().cpu().numpy(),
-                "boxes": boxes_xyxy,
-            })
         return results

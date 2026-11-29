@@ -125,7 +125,7 @@ def evaluate_coco_vitdet_boxes(
     """Evaluate zero-shot COCO Mask AP conditioned on ViTDet bounding boxes (exact EfficientViT-SAM protocol)."""
     coco_results = []
     evaluated_img_ids = []
-    amp_dtype = torch.bfloat16 if isinstance(predictor, SAM3TeacherWrapper) else torch.float16
+    amp_dtype = getattr(predictor, "amp_dtype", torch.bfloat16 if isinstance(predictor, SAM3TeacherWrapper) else torch.float16)
 
     with torch.inference_mode(), torch.autocast("cuda", dtype=amp_dtype):
         for idx in tqdm(range(len(coco_ds)), desc="COCO ViTDet Box AP"):
@@ -135,20 +135,38 @@ def evaluate_coco_vitdet_boxes(
             if not dets:
                 continue
             predictor.set_image(item["image"])
-            for det in dets:
-                x, y, w, h = det["bbox"]
-                xyxy = np.array([x, y, x + w, y + h], dtype=np.float32)
-                pred_mask, _ = predictor.predict_box(xyxy, multimask_output=True)
-                rle = mask_util.encode(np.array(pred_mask[:, :, None], dtype=np.uint8, order="F"))[0]
-                rle["counts"] = rle["counts"].decode("utf-8")
-                coco_results.append(
-                    {
-                        "image_id": det["image_id"],
-                        "category_id": det["category_id"],
-                        "segmentation": rle,
-                        "score": float(det["score"]),
-                    }
+            if hasattr(predictor, "predict_boxes_batch"):
+                xyxy_arr = np.array(
+                    [[d["bbox"][0], d["bbox"][1], d["bbox"][0] + d["bbox"][2], d["bbox"][1] + d["bbox"][3]] for d in dets],
+                    dtype=np.float32,
                 )
+                pred_masks, _ = predictor.predict_boxes_batch(xyxy_arr, multimask_output=True)
+                for det, pred_mask in zip(dets, pred_masks):
+                    rle = mask_util.encode(np.array(pred_mask[:, :, None], dtype=np.uint8, order="F"))[0]
+                    rle["counts"] = rle["counts"].decode("utf-8")
+                    coco_results.append(
+                        {
+                            "image_id": det["image_id"],
+                            "category_id": det["category_id"],
+                            "segmentation": rle,
+                            "score": float(det["score"]),
+                        }
+                    )
+            else:
+                for det in dets:
+                    x, y, w, h = det["bbox"]
+                    xyxy = np.array([x, y, x + w, y + h], dtype=np.float32)
+                    pred_mask, _ = predictor.predict_box(xyxy, multimask_output=True)
+                    rle = mask_util.encode(np.array(pred_mask[:, :, None], dtype=np.uint8, order="F"))[0]
+                    rle["counts"] = rle["counts"].decode("utf-8")
+                    coco_results.append(
+                        {
+                            "image_id": det["image_id"],
+                            "category_id": det["category_id"],
+                            "segmentation": rle,
+                            "score": float(det["score"]),
+                        }
+                    )
 
     coco_gt = COCO(str(instances_json_path))
     coco_dt = coco_gt.loadRes(coco_results)
@@ -176,7 +194,7 @@ def evaluate_coco_points_and_gtbox(
 ) -> dict[str, Any]:
     """Evaluate COCO 2017 val GT-Box mIoU/BIoU and interactive 1-click & 3-click mIoU/BIoU."""
     n_imgs = min(len(coco_ds), max_images) if max_images is not None else len(coco_ds)
-    amp_dtype = torch.bfloat16 if isinstance(predictor, SAM3TeacherWrapper) else torch.float16
+    amp_dtype = getattr(predictor, "amp_dtype", torch.bfloat16 if isinstance(predictor, SAM3TeacherWrapper) else torch.float16)
 
     records = []
     with torch.inference_mode(), torch.autocast("cuda", dtype=amp_dtype):
@@ -252,7 +270,7 @@ def evaluate_hqseg_suite(
     eval_split_names: tuple[str, ...] = ("COIFT", "ThinObject5K-TE", "HRSOD-TE", "DIS-VD"),
 ) -> dict[str, Any]:
     """Evaluate mIoU and Boundary IoU (BIoU) across all 4 HQSeg-44K fine-grained test sets."""
-    amp_dtype = torch.bfloat16 if isinstance(predictor, SAM3TeacherWrapper) else torch.float16
+    amp_dtype = getattr(predictor, "amp_dtype", torch.bfloat16 if isinstance(predictor, SAM3TeacherWrapper) else torch.float16)
     results: dict[str, Any] = {}
 
     for sp_name in eval_split_names:

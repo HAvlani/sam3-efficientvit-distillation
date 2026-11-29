@@ -38,27 +38,24 @@
 
 \newcommand{\figpath}{results/academic_figs}
 
-% Strict unified typography (100% consistent across all 3 columns)
 \newcommand{\posterbody}{\fontsize{31}{38.5}\selectfont\color{AcadInk}}
-\newcommand{\postereq}{\fontsize{27.5}{33}\selectfont\color{AcadInk}}
+\newcommand{\postereq}{\fontsize{27}{32.5}\selectfont\color{AcadInk}}
 \newcommand{\postercap}[1]{%
-  \vspace{0.18cm}%
-  {\fontsize{28}{34.5}\selectfont\color{AcadSlate}#1\par}%
+  \vspace{0.16cm}%
+  {\fontsize{28}{34.2}\selectfont\color{AcadSlate}#1\par}%
 }
 
-% Properly scaled bullet list matched to 31pt body text
 \newlist{posterlist}{itemize}{1}
 \setlist[posterlist]{%
   label={\raisebox{0.22ex}{\tikz\fill[AcadNavy] (0,0) circle (0.20em);}},
   leftmargin=0.92cm,
   labelsep=0.35cm,
-  itemsep=0.36cm,
+  itemsep=0.32cm,
   topsep=0pt,
   partopsep=0pt,
   parsep=0pt
 }
 
-% Crisp single-line column headers directly aligned over 4-panel and 5-panel images
 \newcommand{\panelheadfour}[4]{%
   {\fontsize{22}{26}\selectfont\bfseries\color{AcadNavy}%
   \setlength{\tabcolsep}{0pt}%
@@ -76,7 +73,6 @@
   \vspace{0.10cm}%
 }
 
-% Self-contained white academic section card
 \newtcolorbox{postercard}[2][]{%
   enhanced,
   colback=white,
@@ -86,12 +82,12 @@
   outer arc=7pt,
   left=0.70cm,
   right=0.70cm,
-  top=0.40cm,
-  bottom=0.44cm,
+  top=0.38cm,
+  bottom=0.40cm,
   lefttitle=0.70cm,
   righttitle=0.70cm,
-  toptitle=0.36cm,
-  bottomtitle=0.24cm,
+  toptitle=0.34cm,
+  bottomtitle=0.22cm,
   coltitle=AcadNavy,
   colbacktitle=white,
   fonttitle=\fontsize{38}{42}\selectfont\bfseries,
@@ -102,7 +98,6 @@
   #1
 }
 
-% Navy-accented callout card for Key Takeaways
 \newtcolorbox{takeawaycard}[2][]{%
   enhanced,
   colback=AcadTint,
@@ -112,12 +107,12 @@
   outer arc=7pt,
   left=0.70cm,
   right=0.70cm,
-  top=0.46cm,
-  bottom=0.46cm,
+  top=0.40cm,
+  bottom=0.40cm,
   lefttitle=0.70cm,
   righttitle=0.70cm,
-  toptitle=0.34cm,
-  bottomtitle=0.30cm,
+  toptitle=0.32cm,
+  bottomtitle=0.28cm,
   coltitle=white,
   colbacktitle=AcadNavy,
   fonttitle=\fontsize{38}{42}\selectfont\bfseries,
@@ -146,8 +141,8 @@
   after skip=0.58cm
 ]
   {\centering
-    {\fontsize{72}{78}\selectfont\bfseries\color{white} Distilling SAM~3 into EfficientViT-SAM\par}
-    \vspace{0.28cm}
+    {\fontsize{70}{76}\selectfont\bfseries\color{white} Distilling SAM~3 into Unified EfficientViT-SAM\par}
+    \vspace{0.26cm}
     {\fontsize{34}{38}\selectfont\bfseries\color{white!94!AcadNavy} Nicole Lipschitz \qquad\quad Arjun Melwani \qquad\quad Harshil Avlani\par}
     \vspace{0.12cm}
     {\fontsize{27}{31}\selectfont\color{white!78!AcadNavy} Massachusetts Institute of Technology\par}}
@@ -160,25 +155,25 @@
 \begin{minipage}[t][53.20cm]{29.25cm}
   \vspace{0pt}
   % --- CARD 1: MOTIVATION (18.80 cm) ---
-  \begin{postercard}[height=18.80cm, before skip=0pt, after skip=0.58cm]{1. Motivation}
+  \begin{postercard}[height=18.80cm, before skip=0pt, after skip=0.58cm]{1. Motivation \& Pure-Teacher Goal}
     \posterbody
-    \begin{posterlist}[itemsep=0.22cm]
-      \item EfficientViT-SAM (\texttt{L1}) runs \textbf{8.2$\times$ faster} GPU E2E than SAM~3 (\textbf{7.15} vs.\ \textbf{58.9 ms} L40S), but inherits SAM~1's part errors, coarse contours, and no text prompts.
-      \item We distill SAM~3 cleanly into \textbf{one 106.1M model} (\textbf{8.1$\times$ smaller}) serving clicks, boxes, and open-vocab text in \textbf{one multi-res pass} ($768^2$ or $1024^2$).
+    \begin{posterlist}[itemsep=0.20cm]
+      \item Compact SAM~1 students run \textbf{8.1$\times$ faster} than SAM~3 (\textbf{7.16} vs.\ \textbf{58.3 ms} L40S), but inherit SAM~1's part errors, blurred thin contours, and no text grounding.
+      \item Without SA-Co fine-tuning or crop heuristics, we distill SAM~3 into \textbf{one 105.5M model} (\textbf{8.2$\times$ smaller}) unifying clicks, boxes, exemplars, and text.
     \end{posterlist}
 
-    \vspace{0.34cm}
+    \vspace{0.30cm}
     \panelheadfour{SAM~1 Teacher}{SAM~1 Student}{SAM~3 Teacher}{Ours (SAM~3 KD)}
     {\centering\includegraphics[width=\linewidth, trim=4pt 50pt 5pt 48pt, clip]{\figpath/fig_s_mot_partwhole.pdf}\par}
-    \postercap{SAM~1 (\textbf{17.4\%} / \textbf{17.0\%}) isolates only the pants leg; SAM~3 KD recovers the catcher (\textbf{95.3\%}) at \textbf{8.2$\times$} GPU speed.}
+    \postercap{SAM~1 (\textbf{17.4\%} / \textbf{17.0\%}) isolates only the pants leg; SAM~3 KD recovers the full catcher (\textbf{95.3\%}) at \textbf{8.1$\times$} GPU speed.}
   \end{postercard}
 
-  % --- CARD 2: SINGLE 106.1M UNIFIED MODEL (33.82 cm) ---
-  \begin{postercard}[height=33.82cm, before skip=0pt, after skip=0pt]{2. Single 106.1M Unified Model}
+  % --- CARD 2: SINGLE 105.5M UNIFIED MODEL (33.82 cm) ---
+  \begin{postercard}[height=33.82cm, before skip=0pt, after skip=0pt]{2. Unified 105.5M Architecture}
     \posterbody
-    \textbf{38M \texttt{L1}} trunk + shared \textbf{13.1M \texttt{GN}} pyramid + SAM~3 high-res head (\textbf{4.2M}) + frozen \texttt{6E/4D} (\textbf{21.8M}) + \texttt{SVD192-6L} (\textbf{29M}) on \textbf{161K imgs + 500K phrases}:
+    \textbf{38M \texttt{L1}} trunk + \textbf{13.4M \texttt{GN}} pyramid + \textbf{4.2M} 4-slot head + frozen \texttt{6E/4D} (\textbf{20.8M}) + \texttt{SVD192-6L} (\textbf{29M}) in one \textbf{217.8 MB \texttt{BF16}} file:
 
-    \vspace{0.18cm}
+    \vspace{0.16cm}
     {\centering
       \resizebox{0.91\linewidth}{!}{%
       \begin{tikzpicture}[
@@ -192,11 +187,11 @@
           arr/.style={-{Stealth[length=5.5pt]}, line width=0.8pt, draw=black!75},
           darr/.style={-{Stealth[length=5.5pt]}, line width=0.8pt, densely dashed, draw=AcadCrimson!80!black}
       ]
-        \node[font=\fontsize{11.5}{13.5}\selectfont\bfseries\color{AcadNavy}] (title1) at (4.15, 1.48) {Stage 1: Single-Pyramid Alignment (50K Imgs, $768^2$)};
-        \node[input, minimum height=1.55cm, minimum width=1.65cm] (img1) at (0.0, 0.0) {Squash $I$\\{\fontsize{9.5}{11}\selectfont Single Pass}};
+        \node[font=\fontsize{11.5}{13.5}\selectfont\bfseries\color{AcadNavy}] (title1) at (4.15, 1.48) {Stage 1: Shared-Pyramid Alignment (50K Imgs + 6K Calib.)};
+        \node[input, minimum height=1.55cm, minimum width=1.65cm] (img1) at (0.0, 0.0) {Squash $I$\\{\fontsize{9.5}{11}\selectfont $768^2 / 1024^2$}};
         \node[teacher, minimum width=3.45cm] (t1) at (3.28, 0.53) {SAM~3 Vision (462M)\\{\fontsize{9.5}{11}\selectfont $[288^2, 144^2, 72^2]$}};
-        \node[student, minimum width=3.45cm] (s1) at (3.28, -0.53) {Shared \texttt{L1} + \texttt{GN} Pyramid\\{\fontsize{9.5}{11}\selectfont $38\text{M}$ Trunk + $13.1\text{M}$ FPN}};
-        \node[loss, minimum width=2.05cm] (l1) at (7.40, 0.0) {$\mathcal{L}_{\mathrm{feat}}$\\{\fontsize{9.5}{11}\selectfont LN / Smooth-$L_1$}};
+        \node[student, minimum width=3.45cm] (s1) at (3.28, -0.53) {Shared \texttt{L1} + \texttt{GN} Pyramid\\{\fontsize{9.5}{11}\selectfont $38\text{M}$ Trunk + $13.4\text{M}$ FPN}};
+        \node[loss, minimum width=2.05cm] (l1) at (7.40, 0.0) {$\mathcal{L}_{\mathrm{LN}}$\\{\fontsize{9.5}{11}\selectfont $1.95 \to 0.23$}};
         \draw[arr] (img1.east) |- (t1.west);
         \draw[arr] (img1.east) |- (s1.west);
         \draw[darr] (t1.east) -| node[above, pos=0.28, font=\fontsize{9.5}{11}\selectfont, black]{$F_{T,0..2}, E_T$} (l1.north);
@@ -205,15 +200,15 @@
           \node[panel, fit=(title1)(img1)(t1)(s1)(l1)] (pa) {};
         \end{scope}
 
-        \node[font=\fontsize{11.5}{13.5}\selectfont\bfseries\color{AcadNavy}] (title2) at (4.45, -2.28) {Stage 2: Multi-Res Pure SAM~3 KD \& 500K-Phrase Text};
-        \node[input, minimum height=1.55cm, minimum width=1.45cm] (img2) at (0.0, -3.76) {Frozen\\Pyramid\\{\fontsize{9.5}{11}\selectfont $49.4\text{M}$}};
-        \node[teacher, minimum width=3.55cm] (t2) at (3.65, -3.23) {SAM~3 Argmax \& Frozen Head\\{\fontsize{9.5}{11}\selectfont $768^2/1024^2$ + 500K Text KD}};
-        \node[student, minimum width=3.55cm] (s2) at (3.65, -4.29) {\texttt{sam\_hr0/1,emb2}+SAM3 Dec\\{\fontsize{9.5}{11}\selectfont + \texttt{SVD192-6L} ($29.0\text{M}$)}};
-        \node[loss, minimum width=2.05cm] (l2) at (7.80, -3.76) {$\mathcal{L}_{\mathrm{out}}, \mathcal{L}_{\mathrm{text}}$\\{\fontsize{9.5}{11}\selectfont Soft+Anchor+Tok}};
+        \node[font=\fontsize{11.5}{13.5}\selectfont\bfseries\color{AcadNavy}] (title2) at (4.45, -2.28) {Stage 2: Zero-Drift 4-Slot KD, Scale Adapter \& Cross-Head Synergy};
+        \node[input, minimum height=1.55cm, minimum width=1.45cm] (img2) at (0.0, -3.76) {Frozen\\Base\\{\fontsize{9.5}{11}\selectfont $49.4\text{M}$}};
+        \node[teacher, minimum width=3.55cm] (t2) at (3.65, -3.23) {SAM~3 4-Slot + Frozen \texttt{6E/4D}\\{\fontsize{9.5}{11}\selectfont + Cross-Head SRAM Synergy}};
+        \node[student, minimum width=3.55cm] (s2) at (3.65, -4.29) {$5.95\text{M}$ Int.\ + $0.31\text{M}$ Scale\\{\fontsize{9.5}{11}\selectfont + \texttt{SVD192-6L/12L} ($500\text{K}$)}};
+        \node[loss, minimum width=2.05cm] (l2) at (7.80, -3.76) {$\mathcal{L}_{\mathrm{int}}, \mathcal{L}_{\mathrm{traj}}$\\{\fontsize{9.5}{11}\selectfont $0.00\%$ Drift}};
         \draw[arr] (img2.east) |- (t2.west);
         \draw[arr] (img2.east) |- (s2.west);
-        \draw[darr] (t2.east) -| node[above, pos=0.28, font=\fontsize{9.5}{11}\selectfont, black]{$\hat{Y}_T, M_T, u_T$} (l2.north);
-        \draw[darr] (s2.east) -| node[below, pos=0.28, font=\fontsize{9.5}{11}\selectfont, black]{$M_S, \hat{u}_S$} (l2.south);
+        \draw[darr] (t2.east) -| node[above, pos=0.28, font=\fontsize{9.5}{11}\selectfont, black]{$M_T^{(0..3)}, u_T$} (l2.north);
+        \draw[darr] (s2.east) -| node[below, pos=0.28, font=\fontsize{9.5}{11}\selectfont, black]{$M_S^{(0..3)}, \hat{u}_S$} (l2.south);
         \begin{scope}[on background layer]
           \node[panel, fit=(title2)(img2)(t2)(s2)(l2)] (pb) {};
         \end{scope}
@@ -222,23 +217,18 @@
       \end{tikzpicture}%
       }\par}
 
-    \vspace{0.16cm}
+    \vspace{0.14cm}
     \posterbody
-    \textbf{Shared Pyramid:} One $[288^2, 144^2, 72^2]$ \texttt{GN} FPN ($13.1\text{M}$) feeds grounding ($11.3\text{M}$) and high-res skips ($1.7\text{M}$):
+    \textbf{Zero-Drift Bilateral Composition:} Co-training trunk drifts unseen grounding \textbf{$-6.92\%$}; disjoint $5.95\text{M}$ 4-slot KD + zero-init $0.31\text{M}$ scale adapter give \textbf{$0.00\%$ drift}:
     \vspace{-0.22cm}
     {\postereq
     \begin{equation*}
-      \mathcal{L}_{\mathrm{feat}} = \mathcal{L}_{\mathrm{Smooth-}L_1}(Z_S, Z_T) + 0.5\mathcal{L}_{\cos} + 0.25\mathcal{L}_{\nabla, L_1}
+      F_{\mathrm{grd}}^{(l)}(s) = F_{\mathrm{base}}^{(l)}(s) + \Big(\tfrac{p_{2,\mathrm{sz}}(s)}{72} - 1\Big)\Delta_l\!\big(F_{\mathrm{base}}^{(l)}(s)\big)
     \end{equation*}}
 
-    \vspace{0.08cm}
+    \vspace{0.04cm}
     \posterbody
-    \textbf{Frozen-Trunk Pure KD:} Trunk+grounding ($49.4\text{M}$, $0$ edits) lock bit-for-bit; adapt $5.95\text{M}$ int.\ branch:
-    \vspace{-0.22cm}
-    {\fontsize{25}{30}\selectfont\color{AcadInk}
-    \begin{equation*}
-      \mathcal{L}_{\mathrm{out}} = \mathcal{L}_{\mathrm{seg}}(M_S,\hat{Y}_T) + \lambda_{\mathrm{kd}}\tau^2\mathrm{BCE}(\sigma\tfrac{M_S}{\tau},\sigma\tfrac{M_T}{\tau}) + \lambda_{\mathrm{iou}}\|\hat{u}_S - u_T\|_2^2 + 0.15\mathcal{L}_{\mathrm{feat}}
-    \end{equation*}}
+    \textbf{Cross-Head Synergy:} Decode/refine DETR proposals via \texttt{MaskDecoder} in SRAM (\textbf{1.82 ms} faster unified decoder or \textbf{+0.8\%} unseen synergistic boost).
   \end{postercard}
 \end{minipage}%
 \hfill%
@@ -248,42 +238,42 @@
   \begin{postercard}[height=14.10cm, before skip=0pt, after skip=0.58cm]{3. Feature Alignment \& Realignment}
     \panelheadfive{SAM~1 PCA}{SAM~3 PCA}{Ours PCA}{Stage 1 Only}{Stage 2 Full}
     {\centering\includegraphics[width=\linewidth, trim=0pt 10pt 5pt 40pt, clip]{\figpath/fig_poster_bus_row.pdf}\par}
-    \postercap{SAM~1 features start nearly orthogonal to SAM~3 ($\text{LN-MSE}=1.92$); Stage~1 aligns them ($\text{LN-MSE}=0.23$). Unadapted decoding lags (\textbf{9.0\%} raw), so Stage~2 realigns skips+decoder (\textbf{94.9\%}).}
+    \postercap{SAM~1 features start nearly orthogonal to SAM~3 ($\text{LN-MSE}=1.92$); Stage~1 aligns them ($\text{LN-MSE}=0.23$), and Stage~2 4-slot KD realigns skips+decoder (\textbf{94.9\%}).}
   \end{postercard}
 
   % --- CARD 4: FINE-GRAINED BOUNDARIES & HQSEG (24.30 cm) ---
   \begin{postercard}[height=24.30cm, before skip=0pt, after skip=0.58cm]{4. Fine-Grained Boundaries ($3\times$ Zoom)}
     \panelheadfive{Input + Crop}{SAM~1}{SAM~3 KD}{$3\times$ SAM~1}{$3\times$ SAM~3 KD}
     {\centering\includegraphics[width=\linewidth, trim=4pt 4pt 15pt 26pt, clip]{\figpath/fig_s_thin_2row.pdf}\par}
-    \postercap{Soft $\tau=2$ distillation recovers crisp edges while beating SAM~3's sub-part wireframe fragmentation across HQSeg-44K.}
+    \postercap{Soft $\tau=2$ 4-slot distillation + \texttt{mask\_input} refinement recover thin contours while beating SAM~3 \& SAM-ViT-H across all HQSeg-44K metrics.}
 
-    \vspace{0.42cm}
+    \vspace{0.38cm}
     {\centering
       \resizebox{\linewidth}{!}{%
       \fontsize{27.5}{33}\selectfont
-      \setlength{\tabcolsep}{6.5pt}
-      \renewcommand{\arraystretch}{1.24}
+      \setlength{\tabcolsep}{6.2pt}
+      \renewcommand{\arraystretch}{1.22}
       \begin{tabular}{@{}l c c c c@{}}
         \toprule
-        \textbf{HQSeg-44K (Pure KD)} & \textbf{COIFT 1-pt} & \textbf{ThinObj 1-pt} & \textbf{Macro 1-pt} & \textbf{Macro Box / 3-pt} \\
+        \textbf{HQSeg-44K (Zero-Shot)} & \textbf{COIFT 1-pt} & \textbf{ThinObj 1-pt} & \textbf{Macro 1-pt} & \textbf{Box / 3-pt (Ref.)} \\
         \midrule
-        SAM~3 (17 B=8 img/s, 860M) & \textbf{93.9\%} & 53.1\% & 56.4\% & 79.5\% / 76.0\% \\
+        SAM~3 (17.2 B=8 img/s, 860M) & \textbf{93.9\%} & 53.1\% & 56.4\% & 79.5\% / 76.0\% \\
         SAM-ViT-H (7.2 img/s, 641M) & 78.3\% & 53.0\% & 53.4\% & 73.8\% / 79.3\% \\
-        SAM~1 \texttt{L1} (414 B=16 img/s) & 82.2\% & 60.5\% & 58.1\% & 78.9\% / \textbf{81.3\%} \\
+        SAM~1 \texttt{L1} (419 B=16 img/s) & 82.2\% & 60.5\% & 58.1\% & 78.9\% / 81.3\% \\
         \rowcolor{AcadRowHi}
-        \textbf{Ours $768^2 / 1024^2$ (106.1M)} & 90.0 / 90.4\% & 68.4 / \textbf{69.8\%} & 65.1 / \textbf{66.0\%} & \textbf{80.0\% / 79.7\%} \\
+        \textbf{Ours $768^2 / 1024^2$ (105.5M)} & 92.0 / 92.6\% & 63.3 / \textbf{64.3\%} & \textbf{62.5 / 62.4\%} & \textbf{79.6\% / 84.9\%} \\
         \bottomrule
       \end{tabular}%
       }\par}
   \end{postercard}
 
   % --- CARD 5: KEY TAKEAWAYS (13.64 cm) ---
-  \begin{takeawaycard}[height=13.64cm, valign=center, top=0.28cm, bottom=0.28cm, before skip=0pt, after skip=0pt]{Key Takeaways}
-    {\fontsize{28.5}{34}\selectfont\color{AcadInk}
-    \begin{posterlist}[itemsep=0.18cm]
-      \item \textbf{One Single-Pyramid Model (106.1M, 8.1$\times$ Smaller):} One $[288^2, 144^2, 72^2]$ pyramid feeds both clicks/boxes and text at $768^2$ or $1024^2$.
-      \item \textbf{Interactive Quality \& Speed (8.2$\times$):} Hits \textbf{60.7\%} COCO 1-pt (\textbf{54.4\%} Small) and beats SAM~3 \& SAM-ViT-H on HQSeg (\textbf{80.0\%} box, \textbf{66.0\%} 1-pt, \textbf{79.7\%} 3-pt).
-      \item \textbf{Open-Vocab Text (11.9$\times$ Batched):} Hits \textbf{57.0\%} COCO / \textbf{52.3\%} unseen (\texttt{6D} $\tau=0.50$) and \textbf{58.6\%} / \textbf{53.9\%} (\texttt{6E/4D}) at \textbf{156.9 concepts/s}.
+  \begin{takeawaycard}[height=13.64cm, valign=center, top=0.26cm, bottom=0.26cm, before skip=0pt, after skip=0pt]{Key Novel Findings}
+    {\fontsize{27.8}{33.2}\selectfont\color{AcadInk}
+    \begin{posterlist}[itemsep=0.16cm]
+      \item \textbf{Zero-Drift Bilateral KD (105.5M, 8.2$\times$ Smaller):} Hits \textbf{44.5 AP}, \textbf{66.2\%} COCO 1-pt (\textbf{98.7\%} of SAM~3), and \textbf{84.9\%} HQSeg 3-pt at \textbf{7.16 ms} ($768^2$).
+      \item \textbf{Cross-Head Synergy:} Single-decoder text grounding runs \textbf{1.82 ms} faster (\textbf{99.9\%} parity at $1024^2$); synergistic fusion hits \textbf{58.6\%} COCO / \textbf{57.0\%} unseen.
+      \item \textbf{Rank vs.\ Depth Law:} Rank-192 SVD is \textbf{100\% lossless} (\textbf{48M 12L} hits \textbf{62.1\%}/\textbf{64.0\%} unseen vs.\ \textbf{61.8\%}/\textbf{63.5\%} raw 63.7M); depth drives compositionality.
     \end{posterlist}}
   \end{takeawaycard}
 \end{minipage}%
@@ -294,38 +284,38 @@
   \begin{postercard}[height=28.10cm, before skip=0pt, after skip=0.58cm]{5. Zero-Shot Results \& Ablation}
     {\centering
       \resizebox{\linewidth}{!}{%
-      \fontsize{28.5}{34}\selectfont
-      \setlength{\tabcolsep}{6.5pt}
-      \renewcommand{\arraystretch}{1.20}
+      \fontsize{28}{33.5}\selectfont
+      \setlength{\tabcolsep}{6.0pt}
+      \renewcommand{\arraystretch}{1.19}
       \begin{tabular}{@{}l c c c c c c@{}}
         \toprule
-        \textbf{Model} & \textbf{L40S ms} & \textbf{AP} & \textbf{C-1pt} & \textbf{C-S} & \textbf{C-3pt} & \textbf{HQ-Box / 1pt} \\
+        \textbf{Model} & \textbf{L40S ms} & \textbf{AP} & \textbf{C-1pt} & \textbf{C-S} & \textbf{C-3pt (Ref)} & \textbf{HQ Box / 1pt} \\
         \midrule
-        SAM~3 (860M, $1008^2$) & 58.9 & \textbf{46.9} & \textbf{67.1} & \textbf{63.7} & \textbf{75.0} & 79.5 / 56.4 \\
+        SAM~3 (860M, $1008^2$) & 58.3 & \textbf{46.9} & \textbf{67.1} & \textbf{63.7} & 75.0 & 79.5 / 56.4 \\
         SAM-ViT-H (641M) & 126.5 & 46.6 & 59.0 & 57.3 & 73.9 & 73.8 / 53.4 \\
-        SAM~1 \texttt{L1} (47.7M) & 9.7$^\star$ & 46.2 & 57.0 & 49.4 & 74.3 & 78.9 / 58.1 \\
+        SAM~1 \texttt{L1} (47.7M) & 9.6$^\star$ & 46.2 & 57.0 & 49.4 & 74.3 & 78.9 / 58.1 \\
         \rowcolor{AcadRowHi}
-        \textbf{Ours $768^2$ (106.1M)} & \textbf{7.15} & 38.0 & 56.4 & 47.4 & 69.8 & 78.8 / 65.1 \\
+        \textbf{Ours $768^2$ (105.5M)} & \textbf{7.16} & 43.6 & 64.8 & 56.2 & 74.9 (78.0) & 78.1 / \textbf{62.5} \\
         \rowcolor{AcadRowHi}
-        \textbf{Ours $1024^2$ (106.1M)} & 13.8 & 38.3 & \textbf{60.7} & \textbf{54.4} & \textbf{71.1} & \textbf{80.0 / 66.0} \\
+        \textbf{Ours $1024^2$ (105.5M)} & 14.0 & \textbf{44.5} & \textbf{66.2} & \textbf{59.3} & \textbf{75.4 (78.7)} & \textbf{79.6} / 62.4 \\
         \bottomrule
       \end{tabular}%
       }\par}
 
-    \vspace{0.28cm}
+    \vspace{0.24cm}
     {\centering\includegraphics[width=0.90\linewidth]{\figpath/fig_poster_ablation.pdf}\par}
-    \postercap{On the shared pass, open-vocab grounding hits \textbf{57.0\%} COCO (\textbf{52.3\%} unseen) w/ unmodified \texttt{6E/6D} at $\tau=0.50$, and \textbf{58.6\%} COCO (\textbf{53.9\%} unseen) at \textbf{156.9 concepts/s} batched.}
+    \postercap{Standalone \texttt{BF16} checkpoint (\textbf{217.8 MB}) matches reference within \textbf{0.012\%} interactive / \textbf{0.007\%} text / \textbf{0.028\%} exemplar parity at \textbf{156.9 concepts/s} batched.}
   \end{postercard}
 
-  % --- CARD 7: OPEN-VOCAB GROUNDING & LIMITATIONS (24.52 cm) ---
-  \begin{postercard}[height=24.52cm, before skip=0pt, after skip=0pt]{6. Open-Vocab Grounding \& Limitations}
+  % --- CARD 7: OPEN-VOCAB GROUNDING & RANK VS DEPTH (24.52 cm) ---
+  \begin{postercard}[height=24.52cm, before skip=0pt, after skip=0pt]{6. Open-Vocab Grounding \& Scaling}
     \panelheadfour{Input + Phrase}{SAM~3 Teacher}{Head-Tuned (\texttt{v1})}{Frozen Head (\texttt{Ours})}
     {\centering\includegraphics[width=0.90\linewidth, trim=2pt 6pt 2pt 18pt, clip]{\figpath/fig_text_v2_unseen.pdf}\par}
-    \postercap{Keeping SAM~3's head 100\% frozen prevents \texttt{v1}'s unseen collapse (\textbf{0\%}), retaining zero-shot concepts (\textbf{97.3\%} brick wall, \textbf{96.1\%} red bus).}
+    \postercap{Freezing SAM~3's head prevents \texttt{v1}'s unseen collapse (\textbf{15.4\%}), retaining zero-shot concepts (\textbf{97.3\%} brick wall, \textbf{96.1\%} red bus).}
 
-    \vspace{0.18cm}
-    {\fontsize{28}{34.5}\selectfont\color{AcadInk}
-    \textbf{Pure-KD Limits:} Switching to $1024^2$ recovers $+7.1$ Small COCO 1-click ($47.4\% \to 54.4\%$) and $\text{AP}_S$ ($19.6 \to 21.3$), yet $<16^2$ boxes still lag SAM~3 ($29.4$ $\text{AP}_S$) and 1-click DIS-VD wireframes start at $37.7\%$ before 3-click/box prompts reach $62.0\%$--$64.0\%$.}
+    \vspace{0.16cm}
+    {\fontsize{27.2}{33.2}\selectfont\color{AcadInk}
+    \textbf{Rank-vs.-Depth \& Limits:} Across 5 towers ($22.7\text{M}$--$353.7\text{M}$), COCO stays flat (\textbf{58.2\%--58.4\%}) while unseen phrases scale with depth (\textbf{53.5\%} \texttt{4L} $\to$ \textbf{57.0\%} \texttt{6L} $\to$ \textbf{63.1\%} \texttt{12L-SVD}). Tiny $<16^2$ boxes still trail $1008^2$ SAM~3 ($26.8$ vs.\ $29.4$ $\text{AP}_S$).}
   \end{postercard}
 \end{minipage}
 

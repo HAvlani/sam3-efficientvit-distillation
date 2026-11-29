@@ -346,6 +346,30 @@ class SAM3TeacherWrapper:
         return self.inst._features
 
     @torch.no_grad()
+    def set_image_batch_both(self, pil_images: list[Image.Image]) -> tuple[dict[str, Any], list[torch.Tensor]]:
+        """Batch-encode PIL images once; return BOTH interactive `_features` and grounding `backbone_fpn`."""
+        ctx = torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False) if self.use_bf16 else torch.autocast("cuda", enabled=False)
+        with ctx:
+            state = self.processor.set_image_batch(pil_images)
+            grounding_fpn = [f.float() for f in state["backbone_out"]["backbone_fpn"]]
+            backbone_out = state["backbone_out"]["sam2_backbone_out"]
+            _, vision_feats, _, _ = self.inst.model._prepare_backbone_features(backbone_out)
+            vision_feats[-1] = vision_feats[-1] + self.inst.model.no_mem_embed
+            bsz = len(pil_images)
+            feats = [
+                feat.permute(1, 2, 0).view(bsz, -1, *feat_size)
+                for feat, feat_size in zip(vision_feats[::-1], self.inst._bb_feat_sizes[::-1])
+            ][::-1]
+        self.inst._features = {
+            "image_embed": feats[-1].float(),
+            "high_res_feats": [f.float() for f in feats[:-1]],
+        }
+        self.inst._is_image_set = True
+        self.inst._is_batch = True
+        self.inst._orig_hw = [(im.height, im.width) for im in pil_images]
+        return self.inst._features, grounding_fpn
+
+    @torch.no_grad()
     def predict_box(self, box_xyxy: np.ndarray, multimask_output: bool = True) -> tuple[np.ndarray, float]:
         masks, ious, _ = self.inst.predict(
             point_coords=None,
@@ -413,6 +437,72 @@ class SAM3TeacherWrapper:
         return (
             low_res_masks.squeeze(0).detach().to(torch.float16).cpu(),
             iou_preds.squeeze(0).detach().to(torch.float16).cpu(),
+        )
+
+    @torch.no_grad()
+    def query_all_slots_for_img_idx(
+        self,
+        img_idx: int,
+        point_coords: np.ndarray | None = None,
+        point_labels: np.ndarray | None = None,
+        box: np.ndarray | None = None,
+        mask_logits: np.ndarray | torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Query ALL 4 raw slots from SAM 3's interactive decoder on GPU (`float32`), matching
+        `sam1_task_predictor._predict` prompt encoding (`labels=[2,3]` box corners + `mask_in`).
+        Returns `(low_res_4 [4, 288, 288], iou_preds_4 [4], obj_score_logit [1])`.
+        """
+        mask_in, unnorm_coords, labels, unnorm_box = self.inst._prep_prompts(
+            point_coords,
+            point_labels,
+            box,
+            mask_logits,
+            True,
+            img_idx=img_idx,
+        )
+        concat_points = (unnorm_coords, labels) if unnorm_coords is not None else None
+        if unnorm_box is not None:
+            box_coords = unnorm_box.reshape(-1, 2, 2)
+            box_labels = torch.tensor([[2, 3]], dtype=torch.int32, device=box_coords.device).repeat(unnorm_box.size(0), 1)
+            if concat_points is not None:
+                concat_points = (
+                    torch.cat([box_coords, concat_points[0]], dim=1),
+                    torch.cat([box_labels, concat_points[1]], dim=1),
+                )
+            else:
+                concat_points = (box_coords, box_labels)
+
+        emb = self.inst._features["image_embed"][img_idx].unsqueeze(0)
+        gh, gw = int(emb.shape[-2]), int(emb.shape[-1])
+        if mask_in is not None and mask_in.shape[-2:] != (4 * gh, 4 * gw):
+            mask_in = F.interpolate(mask_in.float(), size=(4 * gh, 4 * gw), mode="bilinear", align_corners=False)
+
+        ctx = torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False) if self.use_bf16 else torch.autocast("cuda", enabled=False)
+        with ctx:
+            sparse_emb, dense_emb = self.inst.model.sam_prompt_encoder(
+                points=concat_points,
+                boxes=None,
+                masks=mask_in,
+            )
+            high_res_features = [feat_level[img_idx].unsqueeze(0) for feat_level in self.inst._features["high_res_feats"]]
+            batched_mode = concat_points is not None and concat_points[0].shape[0] > 1
+            low_res_masks, iou_preds, _, obj_scores = self.inst.model.sam_mask_decoder.predict_masks(
+                image_embeddings=emb,
+                image_pe=self.inst.model.sam_prompt_encoder.get_dense_pe(),
+                sparse_prompt_embeddings=sparse_emb,
+                dense_prompt_embeddings=dense_emb,
+                repeat_image=batched_mode,
+                high_res_features=high_res_features,
+            )
+
+        low_res_masks = torch.clamp(low_res_masks.float(), -32.0, 32.0)
+        if low_res_masks.shape[-2:] != (288, 288):
+            low_res_masks = F.interpolate(low_res_masks, size=(288, 288), mode="bilinear", align_corners=False)
+        return (
+            low_res_masks.squeeze(0).detach(),
+            iou_preds.squeeze(0).detach().float(),
+            obj_scores.squeeze(0).detach().float(),
         )
 
 
