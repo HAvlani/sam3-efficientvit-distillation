@@ -359,7 +359,14 @@ class UnifiedSAM3Predictor:
         from efficientvit.sam_model_zoo import create_efficientvit_sam_model
         from sam3.model.tokenizer_ve import SimpleTokenizer
 
-        ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+        ckpt_file = Path(ckpt_path)
+        if not ckpt_file.exists():
+            ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+            url = f"https://github.com/HAvlani/sam3-efficientvit-distillation/releases/download/v1.0/{ckpt_file.name}"
+            print(f"Downloading checkpoint from {url} -> {ckpt_file} ...")
+            torch.hub.download_url_to_file(url, str(ckpt_file))
+
+        ck = torch.load(str(ckpt_file), map_location="cpu", weights_only=False)
         single_dec = bool(ck.get("single_decoder_only", True))
         evit_sam = create_efficientvit_sam_model("efficientvit-sam-l1", pretrained=False)
         model = StandaloneUnifiedSAM3(

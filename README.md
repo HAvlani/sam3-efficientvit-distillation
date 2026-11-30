@@ -65,7 +65,7 @@ For visual exemplars, SAM 3 passes the literal 3-token string `"visual"` (`<SOT>
 
 ## Usage
 
-Place the exported checkpoint at `checkpoints/unified_efficientvit_sam3_bf16.pt` and the upstream `efficientvit` and `sam3` repositories under `repos/` (both gitignored).
+Installing `requirements.txt` pulls `efficientvit` and `sam3`, and `from_pretrained(...)` automatically downloads the `219.7 MB` checkpoint on first run.
 
 ```bash
 pip install -r requirements.txt
