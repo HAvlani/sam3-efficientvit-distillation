@@ -35,6 +35,12 @@ def ensure_repo_paths(repos_dir: str | Path) -> None:
             sys.modules["triton"] = tr_mod
             sys.modules["triton.language"] = tl_mod
 
+    try:
+        import onnx  # noqa: F401
+    except Exception:
+        if "onnx" not in sys.modules:
+            sys.modules["onnx"] = types.ModuleType("onnx")
+
     repos_dir = Path(repos_dir)
     for sub in ["efficientvit", "sam3"]:
         p = str(repos_dir / sub)

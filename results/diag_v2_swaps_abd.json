@@ -1,0 +1,40 @@
+{
+  "num_imgs": 100,
+  "visual_token_cos": [
+    0.99994,
+    0.99999,
+    0.99999
+  ],
+  "visual_token_rel_l2": 0.00499,
+  "elapsed_s": 371.2,
+  "modes": {
+    "A_stretch_72": {
+      "pos_mIoU": 78.13,
+      "pos_recall50": 85.41,
+      "pos_pres": 0.93,
+      "neg_fp_rate35": 1.67,
+      "neg_pres": 0.025
+    },
+    "A_letterbox_72": {
+      "pos_mIoU": 78.64,
+      "pos_recall50": 86.27,
+      "pos_pres": 0.954,
+      "neg_fp_rate35": 2.0,
+      "neg_pres": 0.036
+    },
+    "B_letterbox_56": {
+      "pos_mIoU": 74.44,
+      "pos_recall50": 81.97,
+      "pos_pres": 0.917,
+      "neg_fp_rate35": 2.0,
+      "neg_pres": 0.026
+    },
+    "D_letterbox_56_sText": {
+      "pos_mIoU": 74.14,
+      "pos_recall50": 82.83,
+      "pos_pres": 0.912,
+      "neg_fp_rate35": 2.0,
+      "neg_pres": 0.027
+    }
+  }
+}
