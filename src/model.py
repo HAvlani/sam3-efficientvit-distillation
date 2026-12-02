@@ -14,6 +14,8 @@ Key design (re-evaluated from first principles):
 from __future__ import annotations
 
 import contextlib
+import types
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +49,7 @@ BACKBONE_CHANNELS: dict[str, tuple[int, int, int, int, int]] = {
 }
 
 NECK_VARIANTS: tuple[str, ...] = ("dual", "shared_lite")
+VISUAL_PROMPT_TOKENS: tuple[int, int, int] = (49406, 7195, 49407)
 
 
 def cuda_supports_hw_bf16() -> bool:
@@ -56,6 +59,23 @@ def cuda_supports_hw_bf16() -> bool:
     (`sm_70`), which crashes ConvNeXt 7x7 depthwise convs in cuDNN 9 and disables native FP16 Tensor Cores.
     """
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+
+
+def _conv_dw_forward_volta_safe(self: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
+    """Run ConvNeXt 7x7 depthwise conv in FP32 on `<sm_80` CUDA (or FP16 autocast) while keeping MLP in FP16."""
+    if not cuda_supports_hw_bf16():
+        dev_type = x.device.type
+        if (
+            x.is_cuda
+            or x.dtype == torch.float16
+            or (torch.is_autocast_enabled(dev_type) and torch.get_autocast_dtype(dev_type) == torch.float16)
+        ):
+            with torch.autocast(device_type=dev_type, enabled=False):
+                w = self.weight if self.weight.dtype == torch.float32 else self.weight.float()
+                b = None if self.bias is None else (self.bias if self.bias.dtype == torch.float32 else self.bias.float())
+                out = F.conv2d(x.to(dtype=torch.float32), w, b, self.stride, self.padding, self.dilation, self.groups)
+            return out.to(dtype=x.dtype)
+    return F.conv2d(x, self.weight, self.bias, self.stride, self.padding, self.dilation, self.groups)
 
 
 class VisionTrunk(nn.Module):
@@ -81,6 +101,11 @@ class VisionTrunk(nn.Module):
 
             oc = open_clip.create_model("convnext_base_w", pretrained=None)
             self.body = oc.visual.trunk
+            # Wrap spatial `Conv2d`s (`conv_dw` 7x7 depthwise + stem/downsample, ~6% FLOPs) for `<sm_80` FP32 safety
+            # while keeping all 72 `mlp` `1x1` pointwise `Linear`s (~94% FLOPs) on Volta FP16 Tensor Cores.
+            for mod in self.body.modules():
+                if isinstance(mod, nn.Conv2d):
+                    mod.forward = types.MethodType(_conv_dw_forward_volta_safe, mod)
             # Exact affine map from ImageNet-normalized `preprocess_letterbox` inputs to OpenCLIP normalization
             scale = torch.tensor([s_im / s_cl for s_im, s_cl in zip(IMAGENET_STD, CLIP_STD)], dtype=torch.float32).view(1, 3, 1, 1)
             shift = torch.tensor([(m_im - m_cl) / s_cl for m_im, m_cl, s_cl in zip(IMAGENET_MEAN, CLIP_MEAN, CLIP_STD)], dtype=torch.float32).view(1, 3, 1, 1)
@@ -113,18 +138,22 @@ class VisionTrunk(nn.Module):
                 "s3": bb["stage3"],
                 "s4": bb["stage4"],
             }
-        # Volta sm_70 cuDNN 9 lacks FP16/emulated-BF16 7x7 depthwise conv engines; run ConvNeXt in FP32 on <sm_80 (native BF16 on Ampere+)
-        if x.is_cuda and not cuda_supports_hw_bf16():
-            with torch.autocast(device_type="cuda", enabled=False):
-                xf = x.float() * self._in_scale.float() + self._in_shift.float()
-                if xf.ndim == 4:
-                    xf = xf.contiguous(memory_format=torch.channels_last)
-                f1, f2, f3, f4 = self.body.forward_intermediates(xf, indices=(0, 1, 2, 3), intermediates_only=True)
-            return {"s1": f1, "s2": f2, "s3": f3, "s4": f4}
-        x_cl = x * self._in_scale.to(x.dtype) + self._in_shift.to(x.dtype)
+        x_cl = x * self._in_scale.to(device=x.device, dtype=x.dtype) + self._in_shift.to(device=x.device, dtype=x.dtype)
         if x_cl.is_cuda and x_cl.ndim == 4:
             x_cl = x_cl.contiguous(memory_format=torch.channels_last)
-        f1, f2, f3, f4 = self.body.forward_intermediates(x_cl, indices=(0, 1, 2, 3), intermediates_only=True)
+        # On `<sm_80` (Volta), keep FP16 autocast active for `mlp` (88% FLOPs -> FP16 Tensor Cores) while `conv_dw` runs in FP32
+        ac_ctx = (
+            torch.autocast(device_type="cuda", dtype=torch.float16, enabled=True)
+            if (
+                x_cl.is_cuda
+                and not cuda_supports_hw_bf16()
+                and torch.is_autocast_enabled("cuda")
+                and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            )
+            else contextlib.nullcontext()
+        )
+        with ac_ctx:
+            f1, f2, f3, f4 = self.body.forward_intermediates(x_cl, indices=(0, 1, 2, 3), intermediates_only=True)
         return {"s1": f1, "s2": f2, "s3": f3, "s4": f4}
 
 
@@ -388,6 +417,10 @@ class SharedLitePyramidNeck(nn.Module):
         emb2 = self.int_proj(fpn2)
         return emb2, [self.hr0(p0_mid), self.hr1(p1_mid)]
 
+    def concept_proj_modules(self) -> list[nn.Module]:
+        """Pure concept 1x1+GN projections (`99.3K` params); keeps shared `[lat_s1..s0_edge]` stem 100% locked."""
+        return [self.cfpn1_proj, self.cfpn0_proj]
+
     def concept_highres_modules(self) -> list[nn.Module]:
         mods: list[nn.Module] = [
             self.lat_s1, self.top_p1, self.norm_p1,
@@ -452,6 +485,7 @@ class SAM3StudentModel(nn.Module):
         self.neck_variant = neck_variant
         self.use_padding_mask = use_padding_mask
         self.dynamic_multimask_stability = bool(dynamic_multimask_stability)
+        self._visual_text_cache: tuple[torch.Tensor, torch.Tensor] | None = None
 
         self.trunk = VisionTrunk(backbone_name=backbone_name, repos_dir=str(repos_dir))
         neck_cls = DualPyramidNeck if neck_variant == "dual" else SharedLitePyramidNeck
@@ -467,6 +501,49 @@ class SAM3StudentModel(nn.Module):
         self.prompt_encoder.input_image_size = (img_size, img_size)
         self.prompt_encoder.mask_input_size = (4 * self.grid_size, 4 * self.grid_size)
         self.mask_decoder.dynamic_multimask_via_stability = self.dynamic_multimask_stability
+
+    def _clear_runtime_caches(self) -> None:
+        self._visual_text_cache = None
+        for m in self.modules():
+            cache = getattr(m, "cache", None)
+            if isinstance(cache, dict):
+                cache.clear()
+            coord_cache = getattr(m, "coord_cache", None)
+            if isinstance(coord_cache, dict):
+                coord_cache.clear()
+            if hasattr(m, "compilable_cord_cache"):
+                m.compilable_cord_cache = None
+            if hasattr(m, "compilable_stored_size"):
+                m.compilable_stored_size = None
+            if hasattr(m, "_device"):
+                m._device = None
+
+    def _apply(self, fn, recurse: bool = True):
+        out = super()._apply(fn, recurse=recurse)
+        self._clear_runtime_caches()
+        return out
+
+    def train(self, mode: bool = True):
+        if mode:
+            self._visual_text_cache = None
+        return super().train(mode)
+
+    def load_state_dict(self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False):
+        self._visual_text_cache = None
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+    def encode_visual_prompt(self, tokenizer: Any = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return cached `(3, 1, 256)` embedding and `(1, 3)` padding mask for the constant `"visual"` prompt."""
+        dev = self.text_encoder.positional_embedding.device
+        if self._visual_text_cache is None or self._visual_text_cache[0].device != dev:
+            if tokenizer is not None:
+                tok_t = tokenizer(["visual"], context_length=32)[:, :3].to(dev)
+            else:
+                tok_t = torch.tensor([VISUAL_PROMPT_TOKENS], dtype=torch.long, device=dev)
+            with torch.no_grad():
+                lf, lm = self.text_encoder.forward_tokens(tok_t)
+            self._visual_text_cache = (lf.detach(), lm.detach())
+        return self._visual_text_cache
 
     def encode_vision(self, x: torch.Tensor) -> tuple[list[torch.Tensor], torch.Tensor, list[torch.Tensor]]:
         return self.neck(self.trunk(x))
@@ -681,10 +758,107 @@ def load_student_model(
     return model, ck
 
 
+def apply_box_prior_and_nms(
+    mask_logits: torch.Tensor,
+    boxes_xyxy: torch.Tensor | np.ndarray,
+    scores: torch.Tensor | np.ndarray,
+    box_dilate: float = 0.10,
+    outside_penalty: float = 4.0,
+    nms_iou: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Attenuate mask logits outside `box_dilate`-expanded predicted boxes and optionally run score-sorted mask NMS.
+
+    Args:
+        mask_logits: `(K, H, W)` raw 2D mask logits.
+        boxes_xyxy: `(K, 4)` predicted boxes in `[0, 1]` normalized letterbox coords or `[0, W] x [0, H]` mask pixels.
+        scores: `(K,)` detection confidence scores.
+        box_dilate: Fractional box expansion per side before applying `outside_penalty` (default `0.10`).
+        outside_penalty: Logit penalty subtracted outside the dilated box (`<= 0` disables box-prior gating).
+        nms_iou: Duplicate mask IoU threshold in `(0, 1)` (`<= 0` disables NMS).
+
+    Returns:
+        `(gated_logits, kept_boxes_xyxy, kept_scores)` on `mask_logits.device`.
+    """
+    dev = mask_logits.device
+    boxes_t = torch.as_tensor(boxes_xyxy, dtype=torch.float32, device=dev).reshape(-1, 4)
+    scores_t = torch.as_tensor(scores, dtype=torch.float32, device=dev).reshape(-1)
+    k = int(mask_logits.shape[0])
+    if k == 0 or (outside_penalty <= 0.0 and nms_iou <= 0.0):
+        return mask_logits, boxes_t, scores_t
+
+    h, w = int(mask_logits.shape[-2]), int(mask_logits.shape[-1])
+    is_norm = bool(float(boxes_t.max().item()) <= 1.0 + 1e-4 and max(h, w) > 2)
+    sx = float(w) if is_norm else 1.0
+    sy = float(h) if is_norm else 1.0
+    x1 = boxes_t[:, 0] * sx
+    y1 = boxes_t[:, 1] * sy
+    x2 = boxes_t[:, 2] * sx
+    y2 = boxes_t[:, 3] * sy
+
+    gated = mask_logits
+    if outside_penalty > 0.0:
+        dil = max(0.0, float(box_dilate))
+        dx = dil * (x2 - x1).clamp(min=1e-3)
+        dy = dil * (y2 - y1).clamp(min=1e-3)
+        gx1 = (x1 - dx).clamp(0.0, float(w)).view(k, 1, 1)
+        gy1 = (y1 - dy).clamp(0.0, float(h)).view(k, 1, 1)
+        gx2 = (x2 + dx).clamp(0.0, float(w)).view(k, 1, 1)
+        gy2 = (y2 + dy).clamp(0.0, float(h)).view(k, 1, 1)
+        ys = (torch.arange(h, device=dev, dtype=torch.float32) + 0.5).view(1, h, 1)
+        xs = (torch.arange(w, device=dev, dtype=torch.float32) + 0.5).view(1, 1, w)
+        outside = (xs < gx1) | (xs > gx2) | (ys < gy1) | (ys > gy2)
+        gated = gated - outside.to(dtype=gated.dtype) * float(outside_penalty)
+
+    if 0.0 < nms_iou < 1.0 and k > 1:
+        order = torch.argsort(scores_t, descending=True)
+        m_flat = (gated[order] > 0.0).reshape(k, h * w).to(dtype=torch.float32)
+        inter = m_flat @ m_flat.T
+        areas = m_flat.sum(dim=1)
+        union = areas.unsqueeze(1) + areas.unsqueeze(0) - inter
+        mask_ious = torch.where(union > 0.0, inter / union.clamp(min=1e-6), torch.zeros_like(inter))
+
+        bx1, by1, bx2, by2 = x1[order], y1[order], x2[order], y2[order]
+        ix1 = torch.maximum(bx1.unsqueeze(1), bx1.unsqueeze(0))
+        iy1 = torch.maximum(by1.unsqueeze(1), by1.unsqueeze(0))
+        ix2 = torch.minimum(bx2.unsqueeze(1), bx2.unsqueeze(0))
+        iy2 = torch.minimum(by2.unsqueeze(1), by2.unsqueeze(0))
+        b_inter = (ix2 - ix1).clamp(min=0.0) * (iy2 - iy1).clamp(min=0.0)
+        b_areas = (bx2 - bx1).clamp(min=0.0) * (by2 - by1).clamp(min=0.0)
+        b_union = b_areas.unsqueeze(1) + b_areas.unsqueeze(0) - b_inter
+        box_ious = torch.where(b_union > 0.0, b_inter / b_union.clamp(min=1e-6), torch.zeros_like(b_inter))
+        ious = torch.where(union > 0.0, mask_ious, box_ious)
+
+        ious_np = ious.detach().cpu().numpy()
+        rem = np.arange(k, dtype=np.int64)
+        kept_rel: list[int] = []
+        thr = float(nms_iou)
+        while rem.size > 0:
+            i = int(rem[0])
+            kept_rel.append(i)
+            if rem.size == 1:
+                break
+            rem = rem[1:][ious_np[i, rem[1:]] <= thr]
+        keep_idx = order[torch.as_tensor(kept_rel, dtype=torch.long, device=dev)]
+        gated = gated[keep_idx]
+        boxes_t = boxes_t[keep_idx]
+        scores_t = scores_t[keep_idx]
+
+    return gated, boxes_t, scores_t
+
+
 class SAM3StudentPredictor:
     """5-mode research predictor for `SAM3StudentModel` on CUDA / MPS / CPU."""
 
-    def __init__(self, model: SAM3StudentModel, tokenizer: Any, device: str):
+    def __init__(
+        self,
+        model: SAM3StudentModel,
+        tokenizer: Any,
+        device: str,
+        box_mask_gate: bool = False,
+        box_mask_dilate: float = 0.10,
+        box_mask_penalty: float = 4.0,
+        mask_nms_iou: float = 0.0,
+    ):
         self.model = model
         self.tokenizer = tokenizer
         self._device = torch.device(device)
@@ -695,6 +869,10 @@ class SAM3StudentPredictor:
             if (is_cuda and cuda_supports_hw_bf16())
             else (torch.float16 if is_cuda else torch.float32)
         )
+        self.box_mask_gate = bool(box_mask_gate)
+        self.box_mask_dilate = float(box_mask_dilate)
+        self.box_mask_penalty = float(box_mask_penalty)
+        self.mask_nms_iou = float(mask_nms_iou)
         self._state: dict[str, Any] = {}
         self._text_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -707,8 +885,10 @@ class SAM3StudentPredictor:
         if not self._state:
             raise RuntimeError("Call set_image(rgb) before calling predict_*().")
 
-    def clear_text_cache(self) -> None:
+    def clear_text_cache(self, include_visual: bool = False) -> None:
         self._text_cache.clear()
+        if include_visual:
+            self.model._visual_text_cache = None
 
     @classmethod
     def from_pretrained(
@@ -724,6 +904,9 @@ class SAM3StudentPredictor:
 
     def _encode_tokens(self, phrases: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
         normed = [p.strip() for p in phrases]
+        if len(normed) == 1 and normed[0] == "visual":
+            with self._autocast():
+                return self.model.encode_visual_prompt(self.tokenizer)
         missing = [p for p in dict.fromkeys(normed) if p not in self._text_cache]
         if missing:
             if len(self._text_cache) > 2048:
@@ -875,14 +1058,26 @@ class SAM3StudentPredictor:
             k_idx = torch.nonzero(probs[bi] > threshold, as_tuple=False).squeeze(-1)
             if len(k_idx) > max_inst:
                 k_idx = k_idx[torch.topk(probs[bi, k_idx], max_inst).indices]
-            masks_np = unpad_mask_logits(seg_by_bi[bi][k_idx], nh, nw, oh, ow, img_size=self.model.img_size)
+            logits_k = seg_by_bi[bi][k_idx]
+            boxes_k = boxes_n[bi, k_idx]
+            scores_k = probs[bi, k_idx]
+            if self.box_mask_gate or self.mask_nms_iou > 0.0:
+                logits_k, boxes_k, scores_k = apply_box_prior_and_nms(
+                    logits_k,
+                    boxes_k,
+                    scores_k,
+                    box_dilate=self.box_mask_dilate,
+                    outside_penalty=self.box_mask_penalty if self.box_mask_gate else 0.0,
+                    nms_iou=self.mask_nms_iou,
+                )
+            masks_np = unpad_mask_logits(logits_k, nh, nw, oh, ow, img_size=self.model.img_size)
             results.append({
                 "present": True,
                 "presence_score": float(pres[bi].item()),
                 "masks": masks_np,
                 "union_mask": masks_np.any(axis=0),
-                "boxes": boxes_lb_to_orig_xyxy(boxes_n[bi, k_idx], nh, nw, oh, ow, img_size=self.model.img_size),
-                "scores": probs[bi, k_idx].float().cpu().numpy(),
+                "boxes": boxes_lb_to_orig_xyxy(boxes_k, nh, nw, oh, ow, img_size=self.model.img_size),
+                "scores": scores_k.float().cpu().numpy(),
             })
         return results
 
@@ -921,8 +1116,8 @@ class SAM3StudentPredictor:
         y1n = max(0.0, min(1.0, (y1 * nh / max(1, oh)) / s))
         y2n = max(0.0, min(1.0, (y2 * nh / max(1, oh)) / s))
         box_c = torch.tensor([[[0.5 * (x1n + x2n), 0.5 * (y1n + y2n), max(1e-3, x2n - x1n), max(1e-3, y2n - y1n)]]], device=self.device)
-        lf, lm = self._encode_tokens(["visual"])
         with self._autocast():
+            lf, lm = self.model.encode_visual_prompt(self.tokenizer)
             out, _ = self.model.forward_grounding(
                 [self._state["fpn2"]], lf, lm, valid_hw56=self._state["hw56"],
                 boxes_cxcywh=box_c, box_labels=torch.ones((1, 1), dtype=torch.long, device=self.device),
