@@ -25,18 +25,24 @@ Re-evaluated distillation scheme:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import random
+import re
+import time
 import zipfile
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from PIL import Image
 from scipy.optimize import linear_sum_assignment
+from torch.utils.data import DataLoader, Dataset
 
 from datasets_zip import HQSegZipDataset, LazyZipReader, index_hqseg_zip_splits
 import model as model_mod
@@ -46,6 +52,236 @@ from train_text_encoder import COLORS, OPEN_VOCAB_PHRASES, build_lr_lambda
 from unified_student import reset_leaked_cuda_autocast
 from v2_train_mask_decoder import _sample_dt_peak, compute_actual_iou, sample_error_click, valid_dice_only, valid_mask_loss
 from v2_train_stage2b_functional import MATERIALS, PARTS_BY_SUPERCAT, extract_caption_phrases
+
+
+def _amp_ctx(device: str, amp_dtype: torch.dtype):
+    if str(device).startswith("cuda"):
+        return torch.autocast("cuda", dtype=amp_dtype, cache_enabled=False)
+    return contextlib.nullcontext()
+
+
+def _fp32_ctx(device: str):
+    if str(device).startswith("cuda"):
+        return torch.autocast("cuda", enabled=False)
+    return contextlib.nullcontext()
+
+
+def init_distributed() -> tuple[int, int, int, str]:
+    """Initialize `torch.distributed` when launched via `torchrun` (`WORLD_SIZE > 1`); single-GPU unchanged."""
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    if world_size > 1:
+        use_cuda = torch.cuda.is_available()
+        backend = "nccl" if use_cuda else "gloo"
+        if use_cuda:
+            torch.cuda.set_device(local_rank)
+            device = f"cuda:{local_rank}"
+        else:
+            device = "cpu"
+        if not dist.is_initialized():
+            dist.init_process_group(backend=backend)
+        return rank, local_rank, world_size, device
+    return 0, 0, 1, ("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def broadcast_model_state(model: torch.nn.Module, world_size: int) -> None:
+    """Broadcast parameters and buffers from rank 0 so all ranks start with identical weights."""
+    if world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
+        return
+    for t in (*model.parameters(), *model.buffers()):
+        dist.broadcast(t.data, src=0)
+
+
+def all_reduce_grads(params: list[torch.nn.Parameter], world_size: int) -> None:
+    """Average gradients across ranks over `params` before gradient clipping (zero DDP wrapper overhead)."""
+    if world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
+        return
+    use_avg = dist.get_backend() == "nccl"
+    inv_ws = 1.0 / float(world_size)
+    for p in params:
+        if not p.requires_grad:
+            continue
+        if p.grad is None:
+            # Ensure every rank participates in the exact same collective sequence even if a submodule had no loss.
+            p.grad = torch.zeros_like(p)
+        if use_avg:
+            dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
+        else:
+            dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+            p.grad.mul_(inv_ws)
+
+
+def _sync_gn_finite(gn: torch.Tensor, device: str, world_size: int) -> bool:
+    """Ensure all distributed ranks agree on whether `gn` is finite before `opt.step()`."""
+    ok = bool(torch.isfinite(gn).item())
+    if world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
+        return ok
+    flag = torch.tensor([1 if ok else 0], dtype=torch.int32, device=device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+    return bool(flag.item() == 1)
+
+
+def _step_ckpt_path(out_ckpt: str | Path, step: int) -> Path:
+    p = Path(out_ckpt)
+    return p.with_name(f"{p.stem}_step{step}{p.suffix}")
+
+
+def preprocess_teacher_letterbox(lb_rgb: np.ndarray, resolution: int = 1008) -> torch.Tensor:
+    """Bit-exact tensor equivalent of `Sam3Processor.transform` on an `(img_size, img_size, 3)` uint8 letterbox."""
+    t = torch.from_numpy(np.ascontiguousarray(lb_rgb)).permute(2, 0, 1)  # (3, H, W) uint8
+    t = F.interpolate(
+        t.unsqueeze(0), size=(resolution, resolution), mode="bilinear", align_corners=False, antialias=True
+    ).squeeze(0)
+    return t.to(torch.float32).mul_(2.0 / 255.0).sub_(1.0)
+
+
+def forward_teacher_image_batch(sam3: torch.nn.Module, x_teach: torch.Tensor) -> dict[str, Any]:
+    """Direct GPU tensor teacher vision pass matching `Sam3Processor.set_image_batch` (including SAM2 `conv_s0`/`conv_s1`)."""
+    backbone_out = sam3.backbone.forward_image(x_teach)
+    if getattr(sam3, "inst_interactive_predictor", None) is not None and "sam2_backbone_out" in backbone_out:
+        sam2_out = backbone_out["sam2_backbone_out"]
+        dec = sam3.inst_interactive_predictor.model.sam_mask_decoder
+        sam2_out["backbone_fpn"][0] = dec.conv_s0(sam2_out["backbone_fpn"][0])
+        sam2_out["backbone_fpn"][1] = dec.conv_s1(sam2_out["backbone_fpn"][1])
+    return backbone_out
+
+
+class _PIDSafeZipDataset(Dataset):
+    """Base Dataset that lazily opens a distinct `LazyZipReader` per worker PID (never shared across `fork`)."""
+
+    def __init__(self, zip_path: str | Path):
+        self.zip_path = str(zip_path)
+        self._readers: dict[int, LazyZipReader] = {}
+
+    def _get_reader(self) -> LazyZipReader:
+        pid = os.getpid()
+        reader = self._readers.get(pid)
+        if reader is None:
+            reader = LazyZipReader(self.zip_path)
+            self._readers[pid] = reader
+        return reader
+
+
+class PyramidZipDataset(_PIDSafeZipDataset):
+    """Multi-worker CPU prefetch dataset for Phase 1 (`pyramid`) with rank-sharded deterministic indexing."""
+
+    def __init__(
+        self,
+        zip_path: str | Path,
+        imgs: list[str],
+        steps: int,
+        batch_size: int,
+        img_size: int = 896,
+        teacher_resolution: int = 1008,
+        rank: int = 0,
+        world_size: int = 1,
+    ):
+        super().__init__(zip_path)
+        self.imgs = imgs
+        self.steps = int(steps)
+        self.batch_size = int(batch_size)
+        self.img_size = int(img_size)
+        self.teacher_resolution = int(teacher_resolution)
+        self.rank = int(rank)
+        self.world_size = max(1, int(world_size))
+
+    def __len__(self) -> int:
+        return self.steps * self.batch_size
+
+    def __getitem__(self, idx: int):
+        step_idx, bi = divmod(idx, self.batch_size)
+        global_idx = ((step_idx * self.world_size + self.rank) * self.batch_size + bi) % len(self.imgs)
+        rgb = self._get_reader().read_rgb(self.imgs[global_idx])
+        lb_rgb, (nh, nw), _ = letterbox_rgb(rgb, img_size=self.img_size)
+        x_s, _, _ = preprocess_letterbox(rgb, img_size=self.img_size)
+        x_teach = preprocess_teacher_letterbox(lb_rgb, resolution=self.teacher_resolution)
+        hw56 = (max(2, round(nh / 16.0)), max(2, round(nw / 16.0)))
+        hw112 = (max(2, round(nh / 8.0)), max(2, round(nw / 8.0)))
+        hw224 = (max(2, round(nh / 4.0)), max(2, round(nw / 4.0)))
+        return x_s, x_teach, hw56, hw112, hw224
+
+
+def _collate_pyramid(batch: list[tuple[Any, ...]]) -> dict[str, Any]:
+    x_s, x_teach, hw56, hw112, hw224 = zip(*batch)
+    return {
+        "x_s": torch.stack(x_s, dim=0),
+        "x_teach": torch.stack(x_teach, dim=0),
+        "hw56": list(hw56),
+        "hw112": list(hw112),
+        "hw224": list(hw224),
+    }
+
+
+class GroundingZipDataset(_PIDSafeZipDataset):
+    """Multi-worker CPU prefetch dataset for Phase 2 (`grounding`) over pre-sampled `(rel_path, phrases)` items."""
+
+    def __init__(
+        self,
+        zip_path: str | Path,
+        items: list[tuple[str, list[str]]],
+        img_size: int = 896,
+        teacher_resolution: int = 1008,
+    ):
+        super().__init__(zip_path)
+        self.items = items
+        self.img_size = int(img_size)
+        self.teacher_resolution = int(teacher_resolution)
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int):
+        rel_p, cand_p = self.items[idx]
+        rgb = self._get_reader().read_rgb(rel_p)
+        lb_rgb, (nh, nw), _ = letterbox_rgb(rgb, img_size=self.img_size)
+        x_s, _, _ = preprocess_letterbox(rgb, img_size=self.img_size)
+        x_teach = preprocess_teacher_letterbox(lb_rgb, resolution=self.teacher_resolution)
+        hw56 = (max(2, round(nh / 16.0)), max(2, round(nw / 16.0)))
+        hw112 = (max(2, round(nh / 8.0)), max(2, round(nw / 8.0)))
+        hw224 = (max(2, round(nh / 4.0)), max(2, round(nw / 4.0)))
+        return x_s, x_teach, hw56, hw112, hw224, cand_p
+
+
+def _collate_grounding(batch: list[tuple[Any, ...]]) -> dict[str, Any]:
+    x_s, x_teach, hw56, hw112, hw224, cand_ps = zip(*batch)
+    flat_phrases: list[str] = []
+    flat_img_ids: list[int] = []
+    for bi, cp_list in enumerate(cand_ps):
+        for cp in cp_list:
+            flat_phrases.append(cp)
+            flat_img_ids.append(bi)
+    return {
+        "x_s": torch.stack(x_s, dim=0),
+        "x_teach": torch.stack(x_teach, dim=0),
+        "hw56": list(hw56),
+        "hw112": list(hw112),
+        "hw224": list(hw224),
+        "flat_phrases": flat_phrases,
+        "flat_img_ids": flat_img_ids,
+    }
+
+
+def _make_dataloader(
+    dataset: Dataset,
+    batch_size: int,
+    num_workers: int,
+    device: str,
+    collate_fn,
+) -> DataLoader:
+    nw = max(0, int(num_workers))
+    kwargs: dict[str, Any] = {
+        "batch_size": batch_size,
+        "shuffle": False,
+        "drop_last": False,
+        "num_workers": nw,
+        "pin_memory": str(device).startswith("cuda"),
+        "collate_fn": collate_fn,
+    }
+    if nw > 0:
+        kwargs["persistent_workers"] = True
+        kwargs["prefetch_factor"] = 2
+    return DataLoader(dataset, **kwargs)
 
 
 def valid_feature_kd_loss(
@@ -165,6 +401,7 @@ def copy_sam3_pretrained_heads(model: SAM3StudentModel, sam3: torch.nn.Module, t
     model.prompt_encoder.image_embedding_size = (model.grid_size, model.grid_size)
     model.prompt_encoder.input_image_size = (model.img_size, model.img_size)
     model.prompt_encoder.mask_input_size = (4 * model.grid_size, 4 * model.grid_size)
+    model.dynamic_multimask_stability = True
     model.mask_decoder.dynamic_multimask_via_stability = True
 
     model.text_encoder.load_state_dict(torch.load(str(text_ckpt), map_location="cpu", weights_only=True), strict=True)
@@ -209,7 +446,9 @@ def init_vision_trunk(model: SAM3StudentModel, data_dir: Path, warmstart_v2_ckpt
             model.prompt_encoder.image_embedding_size = (model.grid_size, model.grid_size)
             model.prompt_encoder.input_image_size = (model.img_size, model.img_size)
             model.prompt_encoder.mask_input_size = (4 * model.grid_size, 4 * model.grid_size)
-            model.mask_decoder.dynamic_multimask_via_stability = not bool(ck_raw.get("sam3_box_prompt_encoding", False))
+            dms = not bool(ck_raw.get("sam3_box_prompt_encoding", False))
+            model.dynamic_multimask_stability = dms
+            model.mask_decoder.dynamic_multimask_via_stability = dms
         print(f"Warm-started VisionTrunk + neck ({len(neck_sd)} tensors) + interactive decoder from {warmstart_v2_ckpt}", flush=True)
         return
 
@@ -243,6 +482,7 @@ def save_student_ckpt(model: SAM3StudentModel, out_path: str | Path, extra_meta:
         "num_enc_layers": 6,
         "num_dec_layers": 6,
         "use_padding_mask": model.use_padding_mask,
+        "dynamic_multimask_stability": bool(getattr(model, "dynamic_multimask_stability", False)),
         "state_dict": bf16_sd,
     }
     if extra_meta:
@@ -303,6 +543,23 @@ def logit_kd_bce(z_s: torch.Tensor, z_t: torch.Tensor) -> torch.Tensor:
     return 0.5 * (l1 + l2)
 
 
+def _giou_matrix_np(b1: np.ndarray, b2: np.ndarray) -> np.ndarray:
+    """Exact numpy equivalent of `generalized_box_iou(b1, b2)` for `(Q, 4)` vs `(K, 4)` xyxy boxes."""
+    lt = np.maximum(b1[:, None, :2], b2[None, :, :2])
+    rb = np.minimum(b1[:, None, 2:], b2[None, :, 2:])
+    wh = np.maximum(rb - lt, 0.0)
+    inter = wh[..., 0] * wh[..., 1]
+    a1 = np.maximum(b1[:, 2] - b1[:, 0], 0.0) * np.maximum(b1[:, 3] - b1[:, 1], 0.0)
+    a2 = np.maximum(b2[:, 2] - b2[:, 0], 0.0) * np.maximum(b2[:, 3] - b2[:, 1], 0.0)
+    union = a1[:, None] + a2[None, :] - inter
+    iou = inter / np.maximum(union, 1e-7)
+    enc_lt = np.minimum(b1[:, None, :2], b2[None, :, :2])
+    enc_rb = np.maximum(b1[:, None, 2:], b2[None, :, 2:])
+    enc_wh = np.maximum(enc_rb - enc_lt, 0.0)
+    enc_area = enc_wh[..., 0] * enc_wh[..., 1]
+    return iou - (enc_area - union) / np.maximum(enc_area, 1e-7)
+
+
 def smooth_grounding_loss(
     z_pres_s: torch.Tensor,
     z_cond_s: torch.Tensor,
@@ -312,8 +569,14 @@ def smooth_grounding_loss(
     z_cond_t: torch.Tensor,
     box_t: torch.Tensor,
     hs_t: torch.Tensor,
-) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None, float, str]:
-    """Cliff-free factorized grounding KD returning `(loss, match_tuple | None, max_joint_s, tag)`."""
+    precomputed: dict[str, Any] | None = None,
+    return_tensor_score: bool = False,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None, float | torch.Tensor, str]:
+    """Cliff-free factorized grounding KD returning `(loss, match_tuple | None, max_joint_s, tag)`.
+
+    When `precomputed` is provided (from `batch_smooth_grounding_loss`), runs with zero per-prompt
+    CUDA-to-CPU sync stalls (`cand`, Hungarian matching, `w_gate`, and branchless `neg_mask` all sync-free).
+    """
     from sam3.model.box_ops import generalized_box_iou
 
     l_pres = 2.0 * logit_kd_bce(z_pres_s, z_pres_t)
@@ -325,25 +588,52 @@ def smooth_grounding_loss(
     cond_t = z_cond_t.sigmoid()
     joint_t = pres_t * cond_t
 
-    cand = torch.nonzero(joint_t > 0.12, as_tuple=False).squeeze(-1)
-    if cand.numel() > 32:
-        cand = cand[torch.topk(joint_t[cand], k=32).indices]
+    if precomputed is not None:
+        tag = precomputed["tag"]
+        if tag in ("pos", "soft_pos"):
+            cand = torch.as_tensor(precomputed["cand"], device=box_s.device, dtype=torch.long)
+            s_idx = torch.as_tensor(precomputed["row_ind"], device=box_s.device, dtype=torch.long)
+            t_idx = torch.as_tensor(precomputed["col_ind"], device=box_s.device, dtype=torch.long)
+            w_gate: float | torch.Tensor = precomputed["w_gate"]
+            tb = box_t[cand]
+            ztc = z_cond_t[cand]
+        else:
+            cand = None
+            s_idx = None
+            t_idx = None
+            w_gate = 0.0
+    else:
+        cand = torch.nonzero(joint_t > 0.12, as_tuple=False).squeeze(-1)
+        if cand.numel() > 32:
+            cand = cand[torch.topk(joint_t[cand], k=32).indices]
+        pres_t_val = float(pres_t.item())
+        if cand.numel() > 0 and pres_t_val > 0.12:
+            tb = box_t[cand]
+            tc = cond_t[cand]
+            ztc = z_cond_t[cand]
+            with torch.no_grad():
+                cost_l1 = torch.cdist(box_s, tb, p=1)
+                cost_giou = -generalized_box_iou(box_s, tb)
+                cost_cls = (cond_s.unsqueeze(1) - tc.unsqueeze(0)).abs()
+                row_ind, col_ind = linear_sum_assignment((2.0 * cost_l1 + cost_giou + cost_cls).cpu().numpy())
+            s_idx = torch.as_tensor(row_ind, device=box_s.device, dtype=torch.long)
+            t_idx = torch.as_tensor(col_ind, device=box_s.device, dtype=torch.long)
+            w_gate = float(joint_t[cand].max().clamp(0.10, 1.0).item())
+            tag = "pos" if w_gate >= 0.30 else "soft_pos"
+        elif pres_t_val < 0.12:
+            tag = "neg"
+            s_idx = None
+            t_idx = None
+            w_gate = 0.0
+        else:
+            tag = "ambig"
+            s_idx = None
+            t_idx = None
+            w_gate = 0.0
 
-    if cand.numel() > 0 and float(pres_t.item()) > 0.12:
-        tb = box_t[cand]
-        tc = cond_t[cand]
-        ztc = z_cond_t[cand]
-        with torch.no_grad():
-            cost_l1 = torch.cdist(box_s, tb, p=1)
-            cost_giou = -generalized_box_iou(box_s, tb)
-            cost_cls = (cond_s.unsqueeze(1) - tc.unsqueeze(0)).abs()
-            row_ind, col_ind = linear_sum_assignment((2.0 * cost_l1 + cost_giou + cost_cls).cpu().numpy())
-        s_idx = torch.as_tensor(row_ind, device=box_s.device, dtype=torch.long)
-        t_idx = torch.as_tensor(col_ind, device=box_s.device, dtype=torch.long)
-
+    if tag in ("pos", "soft_pos") and cand is not None and s_idx is not None and t_idx is not None:
         w_pair = joint_t[cand][t_idx].clamp(0.05, 1.0)
         w_norm = w_pair / w_pair.sum().clamp(min=1e-5)
-        w_gate = float(joint_t[cand].max().clamp(0.10, 1.0).item())
 
         l_l1 = ((box_s[s_idx] - tb[t_idx]).abs().sum(dim=-1) * w_norm).sum()
         giou_diag = torch.diag(generalized_box_iou(box_s[s_idx], tb[t_idx]))
@@ -357,31 +647,26 @@ def smooth_grounding_loss(
         )
         l_pos = (lp_vec * w_norm).sum()
 
-        # Suppress unmatched student queries (including duplicates of matched boxes), sparing only those
-        # that overlap (IoU > 0.5) an unmatched soft/ambiguous teacher box (`joint_t >= 0.05` or `cond_t >= 0.15`).
-        neg_mask = torch.ones(cond_s.shape[0], dtype=torch.bool, device=box_s.device)
-        neg_mask[s_idx] = False
+        # Branchless GPU negative suppression (zero `.any()` / `nonzero()` CUDA syncs):
+        # Suppress unmatched student queries, sparing only those overlapping (IoU > 0.5) an unmatched
+        # soft/ambiguous teacher box (`joint_t >= 0.05` or `cond_t >= 0.15`).
         with torch.no_grad():
+            neg_mask = torch.ones(cond_s.shape[0], dtype=torch.bool, device=box_s.device)
+            neg_mask[s_idx] = False
             in_cand = torch.zeros(joint_t.shape[0], dtype=torch.bool, device=box_s.device)
             in_cand[cand] = True
             soft_t = ((joint_t >= 0.05) | (cond_t >= 0.15)) & (~in_cand)
-            if soft_t.any() and neg_mask.any():
-                b1 = box_s[neg_mask]
-                b2 = box_t[soft_t]
-                inter_lt = torch.maximum(b1[:, None, :2], b2[None, :, :2])
-                inter_rb = torch.minimum(b1[:, None, 2:], b2[None, :, 2:])
-                inter_wh = (inter_rb - inter_lt).clamp(min=0.0)
-                inter = inter_wh[..., 0] * inter_wh[..., 1]
-                a1 = (b1[:, 2] - b1[:, 0]).clamp(min=0.0) * (b1[:, 3] - b1[:, 1]).clamp(min=0.0)
-                a2 = (b2[:, 2] - b2[:, 0]).clamp(min=0.0) * (b2[:, 3] - b2[:, 1]).clamp(min=0.0)
-                max_iou = (inter / (a1[:, None] + a2[None, :] - inter).clamp(min=1e-6)).max(dim=1).values
-                neg_idx = torch.nonzero(neg_mask, as_tuple=False).squeeze(-1)
-                neg_mask[neg_idx[max_iou > 0.5]] = False
-        if neg_mask.any():
-            neg_c = cond_s[neg_mask]
-            l_neg = ((neg_c ** 2) * F.softplus(z_cond_s[neg_mask])).sum() / float(max(4, len(s_idx)))
-        else:
-            l_neg = torch.tensor(0.0, device=box_s.device)
+            inter_lt = torch.maximum(box_s[:, None, :2], box_t[None, :, :2])
+            inter_rb = torch.minimum(box_s[:, None, 2:], box_t[None, :, 2:])
+            inter_wh = (inter_rb - inter_lt).clamp(min=0.0)
+            inter = inter_wh[..., 0] * inter_wh[..., 1]
+            a1 = (box_s[:, 2] - box_s[:, 0]).clamp(min=0.0) * (box_s[:, 3] - box_s[:, 1]).clamp(min=0.0)
+            a2 = (box_t[:, 2] - box_t[:, 0]).clamp(min=0.0) * (box_t[:, 3] - box_t[:, 1]).clamp(min=0.0)
+            iou_mat = inter / (a1[:, None] + a2[None, :] - inter).clamp(min=1e-6)
+            max_soft_iou = (iou_mat * soft_t.unsqueeze(0).float()).max(dim=1).values
+            neg_mask = neg_mask & (max_soft_iou <= 0.5)
+
+        l_neg = (((cond_s ** 2) * F.softplus(z_cond_s)) * neg_mask.float()).sum() / float(max(4, s_idx.numel()))
 
         t_matched = cand[t_idx]
         if hs_s.ndim == 3 and hs_t.ndim == 3:
@@ -389,18 +674,119 @@ def smooth_grounding_loss(
         else:
             l_q = ((hs_s[s_idx] - hs_t[t_matched]).pow(2).mean(dim=-1) * w_norm).sum()
         l_obj = 2.0 * l_l1 + 1.0 * l_giou + 1.5 * l_pos + 0.5 * l_neg + 0.5 * l_q
-        tag = "pos" if w_gate >= 0.30 else "soft_pos"
-        return l_pres + w_gate * l_obj, (s_idx, cand[t_idx], w_norm), float(joint_s[s_idx].max().item()), tag
+        score_out: float | torch.Tensor = joint_s[s_idx].max().detach() if return_tensor_score else float(joint_s[s_idx].max().item())
+        return l_pres + w_gate * l_obj, (s_idx, t_matched, w_norm), score_out, tag
 
-    if float(pres_t.item()) < 0.12:
+    if tag == "neg":
         top5_js = (cond_s.detach() * pres_s).clamp(1e-5, 1.0 - 1e-5).topk(5).values
         top5_jt = joint_t.topk(5).values.clamp(1e-5, 1.0 - 1e-5)
         l_fp = 0.6 * F.binary_cross_entropy(top5_js, top5_jt)
-        return l_pres + l_fp, None, float(joint_s.max().item()), "neg"
-    return l_pres, None, float(joint_s.max().item()), "ambig"
+        score_out = joint_s.max().detach() if return_tensor_score else float(joint_s.max().item())
+        return l_pres + l_fp, None, score_out, "neg"
+
+    score_out = joint_s.max().detach() if return_tensor_score else float(joint_s.max().item())
+    return l_pres, None, score_out, "ambig"
 
 
-def run_phase_pyramid(args: argparse.Namespace, model: SAM3StudentModel, sam3: torch.nn.Module, proc, data_dir: Path, device: str, amp_dtype: torch.dtype) -> None:
+def batch_smooth_grounding_loss(
+    z_pres_s: torch.Tensor,
+    z_cond_s: torch.Tensor,
+    bx_s: torch.Tensor,
+    hs_s_top2: torch.Tensor,
+    z_pres_t: torch.Tensor,
+    z_cond_t: torch.Tensor,
+    bx_t: torch.Tensor,
+    hs_t_top2: torch.Tensor,
+) -> tuple[torch.Tensor, dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]], list[torch.Tensor], list[torch.Tensor]]:
+    """Batched grounding KD over all `n_tot` prompts with ONE packed D2H transfer and zero per-prompt CUDA syncs."""
+    n_tot = int(z_pres_s.shape[0])
+    q_dim = int(bx_s.shape[1])
+
+    with torch.no_grad():
+        pres_t_all = z_pres_t.sigmoid()
+        cond_t_all = z_cond_t.sigmoid()
+        joint_t_all = pres_t_all.unsqueeze(1) * cond_t_all
+        cond_s_all = z_cond_s.sigmoid()
+        # Single packed D2H transfer across all n_tot prompts (bx_s[0:4], bx_t[4:8], cond_s[8], cond_t[9], joint_t[10], pres_t[11])
+        pack = torch.cat(
+            [
+                bx_s,
+                bx_t,
+                cond_s_all.unsqueeze(-1),
+                cond_t_all.unsqueeze(-1),
+                joint_t_all.unsqueeze(-1),
+                pres_t_all.view(n_tot, 1, 1).expand(n_tot, q_dim, 1),
+            ],
+            dim=-1,
+        ).detach().cpu().numpy()
+
+    pre_list: list[dict[str, Any]] = []
+    for qi in range(n_tot):
+        p_q = pack[qi]
+        pres_t_val = float(p_q[0, 11])
+        jt = p_q[:, 10]
+        cand = np.flatnonzero(jt > 0.12)
+        if cand.size > 32:
+            top_ord = np.argpartition(-jt[cand], 32)[:32]
+            top_ord = top_ord[np.argsort(-jt[cand[top_ord]])]
+            cand = cand[top_ord]
+        if cand.size > 0 and pres_t_val > 0.12:
+            bs_np = p_q[:, 0:4]
+            tb_np = p_q[cand, 4:8]
+            cs_np = p_q[:, 8]
+            tc_np = p_q[cand, 9]
+            cost_l1 = np.abs(bs_np[:, None, :] - tb_np[None, :, :]).sum(axis=-1)
+            cost_giou = -_giou_matrix_np(bs_np, tb_np)
+            cost_cls = np.abs(cs_np[:, None] - tc_np[None, :])
+            row_ind, col_ind = linear_sum_assignment(2.0 * cost_l1 + cost_giou + cost_cls)
+            w_gate = float(np.clip(jt[cand].max(), 0.10, 1.0))
+            tag = "pos" if w_gate >= 0.30 else "soft_pos"
+            pre_list.append(
+                {
+                    "tag": tag,
+                    "cand": cand,
+                    "row_ind": row_ind,
+                    "col_ind": col_ind,
+                    "w_gate": w_gate,
+                }
+            )
+        elif pres_t_val < 0.12:
+            pre_list.append({"tag": "neg"})
+        else:
+            pre_list.append({"tag": "ambig"})
+
+    l_grd = torch.tensor(0.0, device=bx_s.device)
+    match_by_q: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    pos_scores: list[torch.Tensor] = []
+    neg_scores: list[torch.Tensor] = []
+    for qi in range(n_tot):
+        lq, m_tup, mp_t, tag = smooth_grounding_loss(
+            z_pres_s[qi], z_cond_s[qi], bx_s[qi], hs_s_top2[:, qi],
+            z_pres_t[qi], z_cond_t[qi], bx_t[qi], hs_t_top2[:, qi],
+            precomputed=pre_list[qi],
+            return_tensor_score=True,
+        )
+        l_grd = l_grd + lq
+        if m_tup is not None:
+            match_by_q[qi] = m_tup
+        if tag == "pos" and isinstance(mp_t, torch.Tensor):
+            pos_scores.append(mp_t)
+        elif tag == "neg" and isinstance(mp_t, torch.Tensor):
+            neg_scores.append(mp_t)
+    return l_grd / float(max(1, n_tot)), match_by_q, pos_scores, neg_scores
+
+
+def run_phase_pyramid(
+    args: argparse.Namespace,
+    model: SAM3StudentModel,
+    sam3: torch.nn.Module,
+    proc,
+    data_dir: Path,
+    device: str,
+    amp_dtype: torch.dtype,
+    rank: int = 0,
+    world_size: int = 1,
+) -> None:
     """Phase 1: Batched valid-region Dual-Pyramid KD (`[fpn0, fpn1, fpn2]` + `[hr0, hr1, emb2]`)."""
     no_mem = sam3.inst_interactive_predictor.model.no_mem_embed.detach().view(1, 256, 1, 1)
 
@@ -431,38 +817,46 @@ def run_phase_pyramid(args: argparse.Namespace, model: SAM3StudentModel, sam3: t
     coco_tr = json.loads((data_dir / "datasets" / "annotations" / "instances_train2017.json").read_text())
     imgs = [f"train2017/{im['file_name']}" for im in coco_tr["images"]]
     random.Random(42).shuffle(imgs)
-    reader = LazyZipReader(str(data_dir / "datasets" / "train2017.zip"))
-
-    import time
 
     bs = args.batch_size
-    print(f"[Phase: pyramid] backbone={model.backbone_name} only_cfpn_hr={args.only_concept_highres} bs={bs} steps={args.steps}...", flush=True)
-    run_loss = 0.0
+    teacher_res = int(getattr(proc, "resolution", 1008))
+    ds = PyramidZipDataset(
+        zip_path=data_dir / "datasets" / "train2017.zip",
+        imgs=imgs,
+        steps=args.steps,
+        batch_size=bs,
+        img_size=model.img_size,
+        teacher_resolution=teacher_res,
+        rank=rank,
+        world_size=world_size,
+    )
+    loader = _make_dataloader(ds, batch_size=bs, num_workers=args.num_workers, device=device, collate_fn=_collate_pyramid)
+    non_block = str(device).startswith("cuda")
+
+    if rank == 0:
+        print(
+            f"[Phase: pyramid] backbone={model.backbone_name} only_cfpn_hr={args.only_concept_highres} "
+            f"bs={bs}x{world_size} workers={args.num_workers} steps={args.steps}...",
+            flush=True,
+        )
+    run_loss_t = torch.tensor(0.0, device=device)
     n_acc = 0
     t_last = time.perf_counter()
     n_stepped = 0
-    for step in range(1, args.steps + 1):
-        start = ((step - 1) * bs) % len(imgs)
-        pil_b, x_b, hw56, hw112, hw224 = [], [], [], [], []
-        for i in range(bs):
-            rgb = reader.read_rgb(imgs[(start + i) % len(imgs)])
-            lb_rgb, (nh, nw), _ = letterbox_rgb(rgb, img_size=model.img_size)
-            pil_b.append(Image.fromarray(lb_rgb))
-            x_s, _, _ = preprocess_letterbox(rgb, img_size=model.img_size)
-            x_b.append(x_s)
-            hw56.append((max(2, round(nh / 16.0)), max(2, round(nw / 16.0))))
-            hw112.append((max(2, round(nh / 8.0)), max(2, round(nw / 8.0))))
-            hw224.append((max(2, round(nh / 4.0)), max(2, round(nw / 4.0))))
-        x_t = torch.stack(x_b, dim=0).to(device)
 
-        with torch.inference_mode(), torch.autocast("cuda", dtype=amp_dtype, cache_enabled=False):
-            stt = proc.set_image_batch(pil_b)
-            t_cfpn = [f.float() for f in stt["backbone_out"]["backbone_fpn"]]
-            t_sam2 = [f.float() for f in stt["backbone_out"]["sam2_backbone_out"]["backbone_fpn"]]
+    for step, batch in enumerate(loader, start=1):
+        x_t = batch["x_s"].to(device, non_blocking=non_block)
+        x_teach = batch["x_teach"].to(device, non_blocking=non_block)
+        hw56, hw112, hw224 = batch["hw56"], batch["hw112"], batch["hw224"]
+
+        with torch.no_grad(), _amp_ctx(device, amp_dtype):
+            bb_out = forward_teacher_image_batch(sam3, x_teach)
+            t_cfpn = [f.float() for f in bb_out["backbone_fpn"]]
+            t_sam2 = [f.float() for f in bb_out["sam2_backbone_out"]["backbone_fpn"]]
             t_emb2 = t_sam2[2] + no_mem.float()
 
         # Run student forward + loss in pure FP32 (prevents FP16 gradient overflow on V100 without GradScaler!)
-        with torch.autocast("cuda", enabled=False):
+        with _fp32_ctx(device):
             if args.only_concept_highres:
                 with torch.no_grad():
                     bb = model.trunk(x_t.float())
@@ -485,25 +879,44 @@ def run_phase_pyramid(args: argparse.Namespace, model: SAM3StudentModel, sam3: t
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        all_reduce_grads(trainable, world_size)
         gn = torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-        if torch.isfinite(gn):
+        if _sync_gn_finite(gn, device, world_size):
             opt.step()
             n_stepped += 1
         sched.step()
-        run_loss += float(loss.item())
+        run_loss_t = run_loss_t + loss.detach()
         n_acc += 1
 
-        if step == 1 or step % 100 == 0 or step == args.steps:
+        if rank == 0 and (step == 1 or step % 100 == 0 or step == args.steps):
             dt = (time.perf_counter() - t_last) / float(max(1, n_acc))
-            print(f"[pyramid] Step {step}/{args.steps} | lr={sched.get_last_lr()[0]:.2e} | loss={run_loss / n_acc:.4f} | stepped={n_stepped}/{step} | {dt:.2f}s/step", flush=True)
-            run_loss = 0.0
+            print(
+                f"[pyramid] Step {step}/{args.steps} | lr={sched.get_last_lr()[0]:.2e} | "
+                f"loss={float(run_loss_t.item()) / n_acc:.4f} | stepped={n_stepped}/{step} | {dt:.2f}s/step",
+                flush=True,
+            )
+            run_loss_t.zero_()
             n_acc = 0
             t_last = time.perf_counter()
 
-    save_student_ckpt(model, args.out_ckpt, {"phase": "pyramid", "steps": args.steps})
+        if rank == 0 and args.save_every > 0 and step % args.save_every == 0 and step < args.steps:
+            save_student_ckpt(model, _step_ckpt_path(args.out_ckpt, step), {"phase": "pyramid", "steps": step})
+
+    if rank == 0:
+        save_student_ckpt(model, args.out_ckpt, {"phase": "pyramid", "steps": args.steps})
 
 
-def run_phase_grounding(args: argparse.Namespace, model: SAM3StudentModel, sam3: torch.nn.Module, proc, data_dir: Path, device: str, amp_dtype: torch.dtype) -> None:
+def run_phase_grounding(
+    args: argparse.Namespace,
+    model: SAM3StudentModel,
+    sam3: torch.nn.Module,
+    proc,
+    data_dir: Path,
+    device: str,
+    amp_dtype: torch.dtype,
+    rank: int = 0,
+    world_size: int = 1,
+) -> None:
     """Phase 2: Vectorized Batched (`B` imgs x `M` prompts) Cliff-Free Grounding + `F_fused` + `UniversalSegmentationHead` KD."""
     from sam3.model.box_ops import box_cxcywh_to_xyxy
     from sam3.model.data_misc import FindStage
@@ -583,7 +996,8 @@ def run_phase_grounding(args: argparse.Namespace, model: SAM3StudentModel, sam3:
         sched.load_state_dict(st["scheduler"])
         if "rng_state" in st:
             rng.setstate(st["rng_state"])
-        print(f"Resumed grounding phase from {args.resume_state} at step {args.start_step}", flush=True)
+        if rank == 0:
+            print(f"Resumed grounding phase from {args.resume_state} at step {args.start_step}", flush=True)
 
     coco_tr = json.loads((data_dir / "datasets" / "annotations" / "instances_train2017.json").read_text())
     cat_id_to_info = {c["id"]: c for c in coco_tr["categories"]}
@@ -607,8 +1021,6 @@ def run_phase_grounding(args: argparse.Namespace, model: SAM3StudentModel, sam3:
         for ann in cap_tr["annotations"]:
             img_captions[ann["image_id"]].append(ann["caption"])
         del cap_tr
-
-    import re
 
     lvis_by_head: dict[str, list[str]] = defaultdict(list)
     noun_vocab: set[str] = set(cat_names)
@@ -652,11 +1064,54 @@ def run_phase_grounding(args: argparse.Namespace, model: SAM3StudentModel, sam3:
             common_pool.append((iid, rel_p, pcats, sorted(ch)))
     random.Random(404).shuffle(rare_pool)
     random.Random(505).shuffle(common_pool)
-    reader = LazyZipReader(str(data_dir / "datasets" / "train2017.zip"))
+
+    # Pre-sample lightweight `(rel_p, cand_p)` schedule on main thread so DataLoader workers stay lean
+    # (no caption/LVIS dicts forked to workers) and multi-GPU ranks get guaranteed disjoint batches!
+    hard_attrs = list(COLORS[:8]) + MATERIALS[:6]
+    bs = args.batch_size
+    m_per_img = args.prompts_per_image
+    rank_items: list[tuple[str, list[str]]] = []
+    for step in range(args.start_step + 1, args.end_step + 1):
+        step_items: list[tuple[str, list[str]]] = []
+        for gbi in range(bs * world_size):
+            u = rng.random()
+            matched_pos: list[str] = []
+            if rare_pool and u < 0.30:
+                img_id, rel_p, pcats, matched_pos = rare_pool[rng.randrange(len(rare_pool))]
+            elif common_pool and u < 0.55:
+                img_id, rel_p, pcats, matched_pos = common_pool[rng.randrange(len(common_pool))]
+            else:
+                img_id, rel_p, pcats = imgs[((step - 1) * bs * world_size + gbi) % len(imgs)]
+
+            pos_coco = rng.choice(pcats)
+            sc = cat_to_supercat.get(pos_coco, "")
+            p1 = rng.choice(matched_pos) if matched_pos else pos_coco
+            caps = extract_caption_phrases(img_captions.get(img_id, []), noun_vocab, rng)
+            p2 = caps[0] if (caps and rng.random() < 0.70) else f"{pos_coco} {rng.choice(PARTS_BY_SUPERCAT.get(sc, ['handle', 'wheel', 'head', 'edge', 'top']))}"
+            p3 = f"{rng.choice(hard_attrs)} {p1}"
+            pres_all = set(pcats) | set(matched_pos)
+            sibs = [s for s in (supercat_to_cats.get(sc, []) + lvis_by_head.get(pos_coco.split()[-1], [])) if s not in pres_all]
+            p4 = rng.choice(sibs) if (sibs and rng.random() < 0.65) else rng.choice([c for c in cat_names if c not in pres_all] or cat_names)
+            cand_p = list(dict.fromkeys([p1, p2, p3, p4, rng.choice(OPEN_VOCAB_PHRASES)]))[:m_per_img]
+            step_items.append((rel_p, cand_p))
+        rank_items.extend(step_items[rank * bs : (rank + 1) * bs])
+
+    # Free heavy metadata before spawning DataLoader workers
+    del coco_tr, img_cats, img_captions, imgs, rare_pool, common_pool, lvis_by_head, noun_vocab
+
+    teacher_res = int(getattr(proc, "resolution", 1008))
+    ds = GroundingZipDataset(
+        zip_path=data_dir / "datasets" / "train2017.zip",
+        items=rank_items,
+        img_size=model.img_size,
+        teacher_resolution=teacher_res,
+    )
+    loader = _make_dataloader(ds, batch_size=bs, num_workers=args.num_workers, device=device, collate_fn=_collate_grounding)
+    non_block = str(device).startswith("cuda")
 
     t_txt_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     s_txt_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-    with torch.inference_mode(), torch.autocast("cuda", dtype=amp_dtype, cache_enabled=False):
+    with torch.no_grad(), _amp_ctx(device, amp_dtype):
         tv_d = sam3.backbone.forward_text(["visual"], device=device)
         t_vis_lf, t_vis_lm = tv_d["language_features"], tv_d["language_mask"]
         sv_f, sv_m = model.text_encoder.forward_tokens(tokenizer(["visual"], context_length=32).to(device))
@@ -667,7 +1122,7 @@ def run_phase_grounding(args: argparse.Namespace, model: SAM3StudentModel, sam3:
             s_txt_cache.clear()
         missing = [p for p in dict.fromkeys(phrases) if p not in t_txt_cache]
         if missing:
-            with torch.inference_mode(), torch.autocast("cuda", dtype=amp_dtype, cache_enabled=False):
+            with torch.no_grad(), _amp_ctx(device, amp_dtype):
                 td = sam3.backbone.forward_text(missing, device=device)
                 tlf, tlm = td["language_features"], td["language_mask"]
                 tok = tokenizer(missing, context_length=32).to(device)
@@ -682,65 +1137,34 @@ def run_phase_grounding(args: argparse.Namespace, model: SAM3StudentModel, sam3:
             torch.cat([s_txt_cache[p][1] for p in phrases], dim=0),
         )
 
-    import time
-
-    hard_attrs = list(COLORS[:8]) + MATERIALS[:6]
-    bs = args.batch_size
-    m_per_img = args.prompts_per_image
-    print(f"[Phase: grounding] backbone={model.backbone_name} bs={bs}x{m_per_img} prompts | steps {args.start_step + 1}..{args.end_step}...", flush=True)
-    run_loss = 0.0
+    if rank == 0:
+        print(
+            f"[Phase: grounding] backbone={model.backbone_name} bs={bs}x{world_size}x{m_per_img} prompts "
+            f"workers={args.num_workers} | steps {args.start_step + 1}..{args.end_step}...",
+            flush=True,
+        )
+    run_loss_t = torch.tensor(0.0, device=device)
     n_acc = 0
     t_last = time.perf_counter()
-    pos_ps, neg_ps = [], []
+    pos_ps_t: list[torch.Tensor] = []
+    neg_ps_t: list[torch.Tensor] = []
 
-    for step in range(args.start_step + 1, args.end_step + 1):
-        pil_b, x_b, hw56, hw112, hw224 = [], [], [], [], []
-        flat_phrases: list[str] = []
-        flat_img_ids: list[int] = []
+    for step, batch in enumerate(loader, start=args.start_step + 1):
+        x_t = batch["x_s"].to(device, non_blocking=non_block)
+        x_teach = batch["x_teach"].to(device, non_blocking=non_block)
+        hw56, hw112, hw224 = batch["hw56"], batch["hw112"], batch["hw224"]
+        flat_phrases: list[str] = batch["flat_phrases"]
+        flat_img_ids: list[int] = batch["flat_img_ids"]
 
-        for bi in range(bs):
-            u = rng.random()
-            matched_pos: list[str] = []
-            if rare_pool and u < 0.30:
-                img_id, rel_p, pcats, matched_pos = rare_pool[rng.randrange(len(rare_pool))]
-            elif common_pool and u < 0.55:
-                img_id, rel_p, pcats, matched_pos = common_pool[rng.randrange(len(common_pool))]
-            else:
-                img_id, rel_p, pcats = imgs[((step - 1) * bs + bi) % len(imgs)]
-
-            rgb = reader.read_rgb(rel_p)
-            lb_rgb, (nh, nw), _ = letterbox_rgb(rgb, img_size=model.img_size)
-            pil_b.append(Image.fromarray(lb_rgb))
-            x_s, _, _ = preprocess_letterbox(rgb, img_size=model.img_size)
-            x_b.append(x_s)
-            hw56.append((max(2, round(nh / 16.0)), max(2, round(nw / 16.0))))
-            hw112.append((max(2, round(nh / 8.0)), max(2, round(nw / 8.0))))
-            hw224.append((max(2, round(nh / 4.0)), max(2, round(nw / 4.0))))
-
-            pos_coco = rng.choice(pcats)
-            sc = cat_to_supercat.get(pos_coco, "")
-            p1 = rng.choice(matched_pos) if matched_pos else pos_coco
-            caps = extract_caption_phrases(img_captions.get(img_id, []), noun_vocab, rng)
-            p2 = caps[0] if (caps and rng.random() < 0.70) else f"{pos_coco} {rng.choice(PARTS_BY_SUPERCAT.get(sc, ['handle', 'wheel', 'head', 'edge', 'top']))}"
-            p3 = f"{rng.choice(hard_attrs)} {p1}"
-            pres_all = set(pcats) | set(matched_pos)
-            sibs = [s for s in (supercat_to_cats.get(sc, []) + lvis_by_head.get(pos_coco.split()[-1], [])) if s not in pres_all]
-            p4 = rng.choice(sibs) if (sibs and rng.random() < 0.65) else rng.choice([c for c in cat_names if c not in pres_all] or cat_names)
-            cand_p = list(dict.fromkeys([p1, p2, p3, p4, rng.choice(OPEN_VOCAB_PHRASES)]))[:m_per_img]
-            for cp in cand_p:
-                flat_phrases.append(cp)
-                flat_img_ids.append(bi)
-
-        x_t = torch.stack(x_b, dim=0).to(device)
         n_tot = len(flat_phrases)
         img_ids_t = torch.tensor(flat_img_ids, dtype=torch.long, device=device)
         tlf_b, tlm_b, slf_b, slm_b = _encode_batch_phrases(flat_phrases)
 
         # Single vectorized teacher forward over all `B` images and all `N = B*M` prompts!
-        with torch.no_grad(), torch.autocast("cuda", dtype=amp_dtype, cache_enabled=False):
-            stt = proc.set_image_batch(pil_b)
-            t_cfpn = stt["backbone_out"]["backbone_fpn"]
-            t_sam2 = stt["backbone_out"]["sam2_backbone_out"]["backbone_fpn"]
+        with torch.no_grad(), _amp_ctx(device, amp_dtype):
+            bb_out = forward_teacher_image_batch(sam3, x_teach)
+            t_cfpn = bb_out["backbone_fpn"]
+            t_sam2 = bb_out["sam2_backbone_out"]["backbone_fpn"]
             t_emb2 = t_sam2[2] + no_mem.to(t_sam2[2].dtype)
 
             find_t = FindStage(
@@ -749,7 +1173,7 @@ def run_phase_grounding(args: argparse.Namespace, model: SAM3StudentModel, sam3:
                 input_boxes=None, input_boxes_mask=None, input_boxes_label=None,
                 input_points=None, input_points_mask=None,
             )
-            bb_t = {**stt["backbone_out"], "language_features": tlf_b, "language_mask": tlm_b}
+            bb_t = {**bb_out, "language_features": tlf_b, "language_mask": tlm_b}
             pt_t, pm_t, bb_t = sam3._encode_prompt(bb_t, find_t, sam3._get_dummy_prompt(num_prompts=n_tot))
             bb_t, enc_t, _ = sam3._run_encoder(bb_t, find_t, pt_t, pm_t)
             out_t = {"encoder_hidden_states": enc_t["encoder_hidden_states"]}
@@ -805,7 +1229,7 @@ def run_phase_grounding(args: argparse.Namespace, model: SAM3StudentModel, sam3:
                         input_boxes=None, input_boxes_mask=None, input_boxes_label=None,
                         input_points=None, input_points_mask=None,
                     )
-                    bb_e = {**stt["backbone_out"], "language_features": t_vis_lf, "language_mask": t_vis_lm}
+                    bb_e = {**bb_out, "language_features": t_vis_lf, "language_mask": t_vis_lm}
                     geo_e = sam3._get_dummy_prompt(num_prompts=1)
                     geo_e.append_boxes(ex_seed, torch.ones((1, 1), dtype=torch.long, device=device))
                     pe_t, pme_t, bb_e = sam3._encode_prompt(bb_e, find_e, geo_e)
@@ -821,176 +1245,199 @@ def run_phase_grounding(args: argparse.Namespace, model: SAM3StudentModel, sam3:
                         hse_t[-2:, 0].float(),
                     )
 
-        if args.only_seg_head and pos_q_idx.numel() == 0:
-            sched.step()
-            continue
+        skip_local_backward = False
+        if args.only_seg_head:
+            local_has_pos = 1 if pos_q_idx.numel() > 0 else 0
+            if world_size > 1 and dist.is_available() and dist.is_initialized():
+                any_pos = torch.tensor([local_has_pos], dtype=torch.int32, device=device)
+                dist.all_reduce(any_pos, op=dist.ReduceOp.SUM)
+                if int(any_pos.item()) == 0:
+                    sched.step()
+                    continue
+                skip_local_backward = local_has_pos == 0
+            elif local_has_pos == 0:
+                sched.step()
+                continue
 
         # Student forward + loss in FP32
-        with torch.autocast("cuda", enabled=False):
-            if args.only_seg_head:
-                with torch.no_grad():
-                    bb_s = model.trunk(x_t.float())
-                    p2_mid_s, fpn2_s = model.neck.encode_p2(bb_s)
-                    out_s, _ = model.forward_grounding([fpn2_s], slf_b.float(), slm_b, valid_hw56=hw56, img_ids=img_ids_t)
+        loss = torch.tensor(0.0, device=device)
+        if not skip_local_backward:
+            with _fp32_ctx(device):
+                if args.only_seg_head:
+                    with torch.no_grad():
+                        bb_s = model.trunk(x_t.float())
+                        p2_mid_s, fpn2_s = model.neck.encode_p2(bb_s)
+                        out_s, _ = model.forward_grounding([fpn2_s], slf_b.float(), slm_b, valid_hw56=hw56, img_ids=img_ids_t)
+                        z_pres_s = out_s["presence_logit_dec"].float()[:, 0]
+                        z_cond_s = out_s["pred_logits"].float().squeeze(-1)
+                        bx_s = (out_s["pred_boxes_xyxy"].float() if "pred_boxes_xyxy" in out_s else box_cxcywh_to_xyxy(out_s["pred_boxes"].float())).clamp(0.0, 1.0)
+                        hs_s_top2 = out_s["_hs_all"][-2:].float()
+                        _, match_by_q, p_sc, n_sc = batch_smooth_grounding_loss(
+                            z_pres_s, z_cond_s, bx_s, hs_s_top2,
+                            z_pres_t, z_cond_t, bx_t, hs_t_top2,
+                        )
+                        pos_ps_t.extend(p_sc)
+                        neg_ps_t.extend(n_sc)
+                    cfpn_s = model.neck.encode_concept(bb_s, p2_mid_s, fpn2_s)
+                    l_feat = 0.5 * (
+                        valid_feature_kd_loss(cfpn_s[1], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
+                        + valid_feature_kd_loss(cfpn_s[0], t_cfpn[0], hw224, raw_weight=1.0, pad_weight=0.10)
+                    )
+                    l_grd = torch.tensor(0.0, device=device)
+                    l_fus = torch.tensor(0.0, device=device)
+                    l_ex = torch.tensor(0.0, device=device)
+                else:
+                    cfpn_s, emb2_s, (hr0_s, hr1_s) = model.encode_vision(x_t.float())
+                    l_feat = (
+                        valid_feature_kd_loss(cfpn_s[2], t_cfpn[2], hw56, pad_weight=0.25)
+                        + 0.4 * valid_feature_kd_loss(cfpn_s[1], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
+                        + 0.4 * valid_feature_kd_loss(cfpn_s[0], t_cfpn[0], hw224, raw_weight=1.0, pad_weight=0.10)
+                        + 0.3 * valid_feature_kd_loss(emb2_s, t_emb2, hw56, pad_weight=0.25)
+                        + 0.15 * valid_feature_kd_loss(hr1_s, t_sam2[1], hw112, pad_weight=0.10)
+                        + 0.15 * valid_feature_kd_loss(hr0_s, t_sam2[0], hw224, pad_weight=0.10)
+                    )
+
+                    out_s, _ = model.forward_grounding(cfpn_s, slf_b.float(), slm_b, valid_hw56=hw56, img_ids=img_ids_t)
                     z_pres_s = out_s["presence_logit_dec"].float()[:, 0]
                     z_cond_s = out_s["pred_logits"].float().squeeze(-1)
                     bx_s = (out_s["pred_boxes_xyxy"].float() if "pred_boxes_xyxy" in out_s else box_cxcywh_to_xyxy(out_s["pred_boxes"].float())).clamp(0.0, 1.0)
                     hs_s_top2 = out_s["_hs_all"][-2:].float()
-                    match_by_q: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-                    for qi in range(n_tot):
-                        _, m_tup, mp, tag = smooth_grounding_loss(
-                            z_pres_s[qi], z_cond_s[qi], bx_s[qi], hs_s_top2[:, qi],
-                            z_pres_t[qi], z_cond_t[qi], bx_t[qi], hs_t_top2[:, qi],
+
+                    l_grd, match_by_q, p_sc, n_sc = batch_smooth_grounding_loss(
+                        z_pres_s, z_cond_s, bx_s, hs_s_top2,
+                        z_pres_t, z_cond_t, bx_t, hs_t_top2,
+                    )
+                    pos_ps_t.extend(p_sc)
+                    neg_ps_t.extend(n_sc)
+
+                    s_fused = out_s["encoder_hidden_states"][: g_sz * g_sz].permute(1, 2, 0).reshape(n_tot, 256, g_sz, g_sz)
+                    l_fus = valid_feature_kd_loss(s_fused, t_fused, [hw56[i] for i in flat_img_ids], pad_weight=0.25)
+
+                    l_ex = torch.tensor(0.0, device=device)
+                    if ex_seed is not None and ex_target is not None:
+                        oe_s, _ = model.forward_grounding(
+                            [f[:1] for f in cfpn_s], sv_f.float(), sv_m,
+                            valid_hw56=hw56[:1],
+                            boxes_cxcywh=ex_seed.float(),
+                            box_labels=torch.ones((1, 1), dtype=torch.long, device=device),
                         )
-                        if m_tup is not None:
-                            match_by_q[qi] = m_tup
-                        if tag == "pos":
-                            pos_ps.append(mp)
-                        elif tag == "neg":
-                            neg_ps.append(mp)
-                cfpn_s = model.neck.encode_concept(bb_s, p2_mid_s, fpn2_s)
-                l_feat = 0.5 * (
-                    valid_feature_kd_loss(cfpn_s[1], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
-                    + valid_feature_kd_loss(cfpn_s[0], t_cfpn[0], hw224, raw_weight=1.0, pad_weight=0.10)
-                )
-                l_grd = torch.tensor(0.0, device=device)
-                l_fus = torch.tensor(0.0, device=device)
-                l_ex = torch.tensor(0.0, device=device)
-            else:
-                cfpn_s, emb2_s, (hr0_s, hr1_s) = model.encode_vision(x_t.float())
-                l_feat = (
-                    valid_feature_kd_loss(cfpn_s[2], t_cfpn[2], hw56, pad_weight=0.25)
-                    + 0.4 * valid_feature_kd_loss(cfpn_s[1], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
-                    + 0.4 * valid_feature_kd_loss(cfpn_s[0], t_cfpn[0], hw224, raw_weight=1.0, pad_weight=0.10)
-                    + 0.3 * valid_feature_kd_loss(emb2_s, t_emb2, hw56, pad_weight=0.25)
-                    + 0.15 * valid_feature_kd_loss(hr1_s, t_sam2[1], hw112, pad_weight=0.10)
-                    + 0.15 * valid_feature_kd_loss(hr0_s, t_sam2[0], hw224, pad_weight=0.10)
-                )
+                        eb_s = (oe_s["pred_boxes_xyxy"][0].float() if "pred_boxes_xyxy" in oe_s else box_cxcywh_to_xyxy(oe_s["pred_boxes"][0].float())).clamp(0.0, 1.0)
+                        l_ex, _, _, _ = smooth_grounding_loss(
+                            oe_s["presence_logit_dec"].float()[0, 0], oe_s["pred_logits"].float()[0, :, 0], eb_s, oe_s["_hs_all"][-2:, 0].float(),
+                            *ex_target,
+                            return_tensor_score=True,
+                        )
 
-                out_s, _ = model.forward_grounding(cfpn_s, slf_b.float(), slm_b, valid_hw56=hw56, img_ids=img_ids_t)
-                z_pres_s = out_s["presence_logit_dec"].float()[:, 0]
-                z_cond_s = out_s["pred_logits"].float().squeeze(-1)
-                bx_s = (out_s["pred_boxes_xyxy"].float() if "pred_boxes_xyxy" in out_s else box_cxcywh_to_xyxy(out_s["pred_boxes"].float())).clamp(0.0, 1.0)
-                hs_s_top2 = out_s["_hs_all"][-2:].float()
-
-                l_grd = torch.tensor(0.0, device=device)
-                match_by_q = {}
-                for qi in range(n_tot):
-                    lq, m_tup, mp, tag = smooth_grounding_loss(
-                        z_pres_s[qi], z_cond_s[qi], bx_s[qi], hs_s_top2[:, qi],
-                        z_pres_t[qi], z_cond_t[qi], bx_t[qi], hs_t_top2[:, qi],
+                l_seg = torch.tensor(0.0, device=device)
+                l_pix = torch.tensor(0.0, device=device)
+                if pos_q_idx.numel() > 0 and t_seg_masks is not None and t_sem_masks is not None and t_inst_emb is not None:
+                    enc_s = out_s["_enc_out"]
+                    # Detach 56x56 DETR memory & queries from 224x224 pixel loss so fpn2 stays purely aligned to semantic grounding!
+                    seg_s = forward_seg_with_embeds(
+                        model.grounding_head.segmentation_head,
+                        backbone_feats=[cfpn_s[0], cfpn_s[1], cfpn_s[2].detach()],
+                        obj_queries=out_s["_hs_all"][:, pos_q_idx].detach(),
+                        image_ids=enc_s["img_ids"][pos_q_idx],
+                        encoder_hidden_states=enc_s["encoder_hidden_states"][:, pos_q_idx].detach(),
+                        prompt=enc_s["prompt_after_enc"][:, pos_q_idx].detach(),
+                        prompt_mask=enc_s["prompt_mask"][pos_q_idx],
                     )
-                    l_grd = l_grd + lq
-                    if m_tup is not None:
-                        match_by_q[qi] = m_tup
-                    if tag == "pos":
-                        pos_ps.append(mp)
-                    elif tag == "neg":
-                        neg_ps.append(mp)
-                l_grd = l_grd / float(n_tot)
-
-                s_fused = out_s["encoder_hidden_states"][: g_sz * g_sz].permute(1, 2, 0).reshape(n_tot, 256, g_sz, g_sz)
-                l_fus = valid_feature_kd_loss(s_fused, t_fused, [hw56[i] for i in flat_img_ids], pad_weight=0.25)
-
-                l_ex = torch.tensor(0.0, device=device)
-                if ex_seed is not None and ex_target is not None:
-                    oe_s, _ = model.forward_grounding(
-                        [f[:1] for f in cfpn_s], sv_f.float(), sv_m,
-                        valid_hw56=hw56[:1],
-                        boxes_cxcywh=ex_seed.float(),
-                        box_labels=torch.ones((1, 1), dtype=torch.long, device=device),
+                    pos_q_list = pos_q_idx.tolist()
+                    l_pix = valid_raw_embed_loss(
+                        seg_s["instance_embeds"].float(),
+                        t_inst_emb,
+                        [hw224[flat_img_ids[qi]] for qi in pos_q_list],
                     )
-                    eb_s = (oe_s["pred_boxes_xyxy"][0].float() if "pred_boxes_xyxy" in oe_s else box_cxcywh_to_xyxy(oe_s["pred_boxes"][0].float())).clamp(0.0, 1.0)
-                    l_ex, _, _, _ = smooth_grounding_loss(
-                        oe_s["presence_logit_dec"].float()[0, 0], oe_s["pred_logits"].float()[0, :, 0], eb_s, oe_s["_hs_all"][-2:, 0].float(),
-                        *ex_target,
-                    )
-
-            l_seg = torch.tensor(0.0, device=device)
-            l_pix = torch.tensor(0.0, device=device)
-            if pos_q_idx.numel() > 0 and t_seg_masks is not None and t_sem_masks is not None and t_inst_emb is not None:
-                enc_s = out_s["_enc_out"]
-                # Detach 56x56 DETR memory & queries from 224x224 pixel loss so fpn2 stays purely aligned to semantic grounding!
-                seg_s = forward_seg_with_embeds(
-                    model.grounding_head.segmentation_head,
-                    backbone_feats=[cfpn_s[0], cfpn_s[1], cfpn_s[2].detach()],
-                    obj_queries=out_s["_hs_all"][:, pos_q_idx].detach(),
-                    image_ids=enc_s["img_ids"][pos_q_idx],
-                    encoder_hidden_states=enc_s["encoder_hidden_states"][:, pos_q_idx].detach(),
-                    prompt=enc_s["prompt_after_enc"][:, pos_q_idx].detach(),
-                    prompt_mask=enc_s["prompt_mask"][pos_q_idx],
-                )
-                l_pix = valid_raw_embed_loss(
-                    seg_s["instance_embeds"].float(),
-                    t_inst_emb,
-                    [hw224[flat_img_ids[qi]] for qi in pos_q_idx.tolist()],
-                )
-                pm_s_all = seg_s["pred_masks"].float()
-                sm_s_all = seg_s["semantic_seg"].float()
-                n_seg = 0
-                for li, qi in enumerate(pos_q_idx.tolist()):
-                    vh_m, vw_m = hw224[flat_img_ids[qi]]
-                    sm_l = valid_mask_loss(sm_s_all[li : li + 1], t_sem_masks[li : li + 1], (t_sem_masks[li : li + 1] > 0.0).float(), vh_m, vw_m)
-                    if qi in match_by_q:
-                        s_i, t_orig_i, w_m = match_by_q[qi]
-                        k_cap = min(8, len(s_i))
-                        if len(s_i) > k_cap:
-                            top_ord = torch.argsort(w_m, descending=True)[:k_cap]
-                            s_sel, t_sel = s_i[top_ord], t_orig_i[top_ord]
+                    pm_s_all = seg_s["pred_masks"].float()
+                    sm_s_all = seg_s["semantic_seg"].float()
+                    n_seg = 0
+                    for li, qi in enumerate(pos_q_list):
+                        vh_m, vw_m = hw224[flat_img_ids[qi]]
+                        sm_l = valid_mask_loss(sm_s_all[li : li + 1], t_sem_masks[li : li + 1], (t_sem_masks[li : li + 1] > 0.0).float(), vh_m, vw_m)
+                        if qi in match_by_q:
+                            s_i, t_orig_i, w_m = match_by_q[qi]
+                            k_cap = min(8, len(s_i))
+                            if len(s_i) > k_cap:
+                                top_ord = torch.argsort(w_m, descending=True)[:k_cap]
+                                s_sel, t_sel = s_i[top_ord], t_orig_i[top_ord]
+                            else:
+                                s_sel, t_sel = s_i, t_orig_i
+                            tm_sub = t_seg_masks[li, t_sel].unsqueeze(1)
+                            sm_sub = pm_s_all[li, s_sel].unsqueeze(1)
+                            inst_l = valid_mask_loss(sm_sub, tm_sub, (tm_sub > 0.0).float(), vh_m, vw_m)
+                            l_seg = l_seg + inst_l + 0.35 * sm_l
                         else:
-                            s_sel, t_sel = s_i, t_orig_i
-                        tm_sub = t_seg_masks[li, t_sel].unsqueeze(1)
-                        sm_sub = pm_s_all[li, s_sel].unsqueeze(1)
-                        inst_l = valid_mask_loss(sm_sub, tm_sub, (tm_sub > 0.0).float(), vh_m, vw_m)
-                        l_seg = l_seg + inst_l + 0.35 * sm_l
-                    else:
-                        l_seg = l_seg + 0.35 * sm_l
-                    n_seg += 1
-                if n_seg > 0:
-                    l_seg = l_seg / float(n_seg)
+                            l_seg = l_seg + 0.35 * sm_l
+                        n_seg += 1
+                    if n_seg > 0:
+                        l_seg = l_seg / float(n_seg)
 
-            if args.only_seg_head:
-                loss = l_feat + 1.5 * l_pix + 1.5 * l_seg
-            else:
-                loss = 0.55 * l_feat + l_grd + args.fusion_kd_weight * l_fus + 1.0 * l_pix + 1.25 * l_seg + 0.5 * l_ex
+                if args.only_seg_head:
+                    loss = l_feat + 1.5 * l_pix + 1.5 * l_seg
+                else:
+                    loss = 0.55 * l_feat + l_grd + args.fusion_kd_weight * l_fus + 1.0 * l_pix + 1.25 * l_seg + 0.5 * l_ex
 
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        if not skip_local_backward:
+            loss.backward()
+        all_reduce_grads(all_trainable, world_size)
         gn = torch.nn.utils.clip_grad_norm_(all_trainable, 1.0)
-        if torch.isfinite(gn):
+        if _sync_gn_finite(gn, device, world_size):
             opt.step()
         sched.step()
-        run_loss += float(loss.item())
+        run_loss_t = run_loss_t + loss.detach()
         n_acc += 1
 
-        if step == args.start_step + 1 or step % 150 == 0 or step == args.end_step:
+        if rank == 0 and (step == args.start_step + 1 or step % 150 == 0 or step == args.end_step):
             dt = (time.perf_counter() - t_last) / float(max(1, n_acc))
-            pp = sum(pos_ps) / max(1, len(pos_ps))
-            np_ = sum(neg_ps) / max(1, len(neg_ps))
-            print(f"[grounding] Step {step}/{args.end_step} | lr={sched.get_last_lr()[0]:.2e} | loss={run_loss / n_acc:.4f} | pos_p={pp:.3f} neg_p={np_:.3f} | {dt:.2f}s/step", flush=True)
-            run_loss = 0.0
+            pp = float(torch.stack(pos_ps_t).mean().item()) if pos_ps_t else 0.0
+            np_ = float(torch.stack(neg_ps_t).mean().item()) if neg_ps_t else 0.0
+            print(
+                f"[grounding] Step {step}/{args.end_step} | lr={sched.get_last_lr()[0]:.2e} | "
+                f"loss={float(run_loss_t.item()) / n_acc:.4f} | pos_p={pp:.3f} neg_p={np_:.3f} | {dt:.2f}s/step",
+                flush=True,
+            )
+            run_loss_t.zero_()
             n_acc = 0
             t_last = time.perf_counter()
-            pos_ps.clear()
-            neg_ps.clear()
+            pos_ps_t.clear()
+            neg_ps_t.clear()
+        elif rank != 0 and (step % 150 == 0):
+            # Prevent unbounded tensor list growth on non-zero ranks
+            pos_ps_t.clear()
+            neg_ps_t.clear()
 
-    if args.save_state:
-        sp = Path(args.save_state)
-        sp.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "model_raw": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                "optimizer": opt.state_dict(),
-                "scheduler": sched.state_dict(),
-                "rng_state": rng.getstate(),
-                "step": args.end_step,
-            },
-            sp,
-        )
-    save_student_ckpt(model, args.out_ckpt, {"phase": "grounding", "step": args.end_step})
+        if rank == 0 and args.save_every > 0 and step % args.save_every == 0 and step < args.end_step:
+            save_student_ckpt(model, _step_ckpt_path(args.out_ckpt, step), {"phase": "grounding", "step": step})
+
+    if rank == 0:
+        if args.save_state:
+            sp = Path(args.save_state)
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "model_raw": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                    "optimizer": opt.state_dict(),
+                    "scheduler": sched.state_dict(),
+                    "rng_state": rng.getstate(),
+                    "step": args.end_step,
+                },
+                sp,
+            )
+        save_student_ckpt(model, args.out_ckpt, {"phase": "grounding", "step": args.end_step})
 
 
-def run_phase_interactive(args: argparse.Namespace, model: SAM3StudentModel, sam3: torch.nn.Module, proc, data_dir: Path, device: str, amp_dtype: torch.dtype) -> None:
+def run_phase_interactive(
+    args: argparse.Namespace,
+    model: SAM3StudentModel,
+    sam3: torch.nn.Module,
+    proc,
+    data_dir: Path,
+    device: str,
+    amp_dtype: torch.dtype,
+    rank: int = 0,
+    world_size: int = 1,
+) -> None:
     """Phase 3: Pure Interactive `MaskDecoder` KD (`0.00%` concept/box/mask drift, zero adapter glue)."""
     no_mem = sam3.inst_interactive_predictor.model.no_mem_embed.detach().view(1, 256, 1, 1)
 
@@ -1009,7 +1456,7 @@ def run_phase_interactive(args: argparse.Namespace, model: SAM3StudentModel, sam
 
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, build_lr_lambda(warmup_steps=200, total_steps=args.steps))
-    rng = random.Random(2030)
+    rng = random.Random(2030 + rank * 100003)
 
     coco_tr = json.loads((data_dir / "datasets" / "annotations" / "instances_train2017.json").read_text())
     img_boxes: dict[int, list[list[float]]] = defaultdict(list)
@@ -1018,14 +1465,23 @@ def run_phase_interactive(args: argparse.Namespace, model: SAM3StudentModel, sam
             img_boxes[a["image_id"]].append(a["bbox"])
     imgs = [(im["id"], f"train2017/{im['file_name']}") for im in coco_tr["images"] if img_boxes.get(im["id"])]
     random.Random(42).shuffle(imgs)
+    if world_size > 1:
+        imgs = imgs[rank::world_size]
     reader = LazyZipReader(str(data_dir / "datasets" / "train2017.zip"))
 
     hq_splits = index_hqseg_zip_splits(data_dir / "datasets" / "DIS5K.zip", data_dir / "datasets" / "thin_object_detection.zip")
     hq_pairs = list(hq_splits.get("HQSeg-Train", []))
     random.Random(99).shuffle(hq_pairs)
+    if world_size > 1 and hq_pairs:
+        hq_pairs = hq_pairs[rank::world_size]
     hq_ds = HQSegZipDataset(hq_pairs) if hq_pairs else None
 
-    print(f"[Phase: interactive] Pure MaskDecoder KD ({args.steps} steps, HQSeg-Train={len(hq_ds) if hq_ds else 0})...", flush=True)
+    if rank == 0:
+        print(
+            f"[Phase: interactive] Pure MaskDecoder KD ({args.steps} steps, world_size={world_size}, "
+            f"HQSeg-Train={len(hq_ds) if hq_ds else 0}, dynamic_multimask_stability={getattr(model, 'dynamic_multimask_stability', False)})...",
+            flush=True,
+        )
     run_loss = 0.0
     updates = 0
     im_cursor = 0
@@ -1056,12 +1512,12 @@ def run_phase_interactive(args: argparse.Namespace, model: SAM3StudentModel, sam
 
         rollouts: list[tuple[torch.Tensor, torch.Tensor]] = []
         with torch.no_grad():
-            with torch.autocast("cuda", dtype=amp_dtype, cache_enabled=False):
+            with _amp_ctx(device, amp_dtype):
                 stt = proc.set_image(Image.fromarray(lb_rgb))
                 t_sam2 = [f.float() for f in stt["backbone_out"]["sam2_backbone_out"]["backbone_fpn"]]
                 t_emb2_ref = t_sam2[2] + no_mem.float()
 
-            with torch.autocast("cuda", enabled=False):
+            with _fp32_ctx(device):
                 bb = model.trunk(x_s.float())
                 p2_mid, fpn2 = model.neck.encode_p2(bb)
 
@@ -1077,7 +1533,7 @@ def run_phase_interactive(args: argparse.Namespace, model: SAM3StudentModel, sam
             elif gt_bxs:
                 for bx0, by0, bw0, bh0 in rng.sample(gt_bxs, k=min(2, len(gt_bxs))):
                     b896 = torch.tensor([bx0 * sx, by0 * sy, (bx0 + bw0) * sx, (by0 + bh0) * sy], device=device, dtype=torch.float32)
-                    with torch.autocast("cuda", dtype=amp_dtype, cache_enabled=False):
+                    with _amp_ctx(device, amp_dtype):
                         tm_np, ti_np, _ = sam3.predict_inst(stt, box=b896.cpu().numpy()[None, :], multimask_output=True, return_logits=True)
                     bk = int(np.argmax(ti_np))
                     tm_224 = F.interpolate(torch.from_numpy(tm_np[bk : bk + 1]).float().to(device).unsqueeze(0), size=(m_sz, m_sz), mode="bilinear", align_corners=False)[0, 0]
@@ -1088,7 +1544,7 @@ def run_phase_interactive(args: argparse.Namespace, model: SAM3StudentModel, sam
         if not rollouts:
             continue
 
-        with torch.autocast("cuda", enabled=False):
+        with _fp32_ctx(device):
             emb2, hr_feats = model.neck.encode_interactive(bb, p2_mid, fpn2)
             hr0, hr1 = hr_feats
             loss = 0.25 * (
@@ -1108,7 +1564,7 @@ def run_phase_interactive(args: argparse.Namespace, model: SAM3StudentModel, sam
                 clicked_yx = {(iy1, ix1)}
                 pts_list, lbl_list = [[px1, py1]], [1]
 
-                with torch.no_grad(), torch.autocast("cuda", dtype=amp_dtype, cache_enabled=False):
+                with torch.no_grad(), _amp_ctx(device, amp_dtype):
                     tm1_np, ti1_np, tl1_np = sam3.predict_inst(stt, point_coords=np.array(pts_list, dtype=np.float32), point_labels=np.array(lbl_list, dtype=np.int32), multimask_output=True, return_logits=True)
                     tm1_224 = F.interpolate(torch.from_numpy(tm1_np).float().to(device).unsqueeze(0), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
                     ti1_t = torch.from_numpy(ti1_np).float().to(device).unsqueeze(0)
@@ -1129,7 +1585,7 @@ def run_phase_interactive(args: argparse.Namespace, model: SAM3StudentModel, sam
                     px_c, py_c, lbl_c = sample_error_click(tgt_err, cur_s_logits[0, 0].float(), nh224, nw224, rng, (px1, py1), clicked_yx=clicked_yx)
                     pts_list.append([px_c, py_c])
                     lbl_list.append(lbl_c)
-                    with torch.no_grad(), torch.autocast("cuda", dtype=amp_dtype, cache_enabled=False):
+                    with torch.no_grad(), _amp_ctx(device, amp_dtype):
                         tmc_np, tic_np, tlc_np = sam3.predict_inst(stt, point_coords=np.array(pts_list, dtype=np.float32), point_labels=np.array(lbl_list, dtype=np.int32), mask_input=t_lowres, multimask_output=False, return_logits=True)
                         tmc_224 = F.interpolate(torch.from_numpy(tmc_np).float().to(device).unsqueeze(0), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
                         tic_t = torch.from_numpy(tic_np).float().to(device).unsqueeze(0)
@@ -1151,7 +1607,7 @@ def run_phase_interactive(args: argparse.Namespace, model: SAM3StudentModel, sam
                     cur_s_logits = smc.detach()
 
                 # Supervise ALL 4 box mask slots (`slot 0` AND `slots 1..3`) so both `multimask_output=False` and `True` excel!
-                with torch.no_grad(), torch.autocast("cuda", dtype=amp_dtype, cache_enabled=False):
+                with torch.no_grad(), _amp_ctx(device, amp_dtype):
                     tb0_np, ti0_np, _ = sam3.predict_inst(stt, box=tgt_box_896.cpu().numpy()[None, :], multimask_output=False, return_logits=True)
                     tb3_np, ti3_np, _ = sam3.predict_inst(stt, box=tgt_box_896.cpu().numpy()[None, :], multimask_output=True, return_logits=True)
                     tbm_all = F.interpolate(torch.from_numpy(np.concatenate([tb0_np, tb3_np], axis=0)).float().to(device).unsqueeze(0), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
@@ -1171,22 +1627,28 @@ def run_phase_interactive(args: argparse.Namespace, model: SAM3StudentModel, sam
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        all_reduce_grads(trainable, world_size)
         gn = torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-        if torch.isfinite(gn):
+        if _sync_gn_finite(gn, device, world_size):
             opt.step()
         sched.step()
         run_loss += float(loss.item())
         updates += 1
 
-        if updates % 200 == 0 or updates == args.steps:
+        if rank == 0 and (updates % 200 == 0 or updates == args.steps):
             denom = 200.0 if updates % 200 == 0 else float(updates % 200)
             print(f"[interactive] Update {updates}/{args.steps} | lr={sched.get_last_lr()[0]:.2e} | loss={run_loss / denom:.4f}", flush=True)
             run_loss = 0.0
 
-    save_student_ckpt(model, args.out_ckpt, {"phase": "interactive", "steps": args.steps})
+        if rank == 0 and args.save_every > 0 and updates % args.save_every == 0 and updates < args.steps:
+            save_student_ckpt(model, _step_ckpt_path(args.out_ckpt, updates), {"phase": "interactive", "steps": updates})
+
+    if rank == 0:
+        save_student_ckpt(model, args.out_ckpt, {"phase": "interactive", "steps": args.steps})
 
 
 def main() -> None:
+    default_workers = 4 if (os.name == "posix" and os.uname().sysname == "Linux" and torch.cuda.is_available()) else 0
     parser = argparse.ArgumentParser()
     parser.add_argument("--phase", type=str, choices=("pyramid", "grounding", "interactive"), required=True)
     parser.add_argument("--backbone", type=str, default="efficientvit_l1", choices=("efficientvit_l1", "convnext_base_w"))
@@ -1200,6 +1662,8 @@ def main() -> None:
     parser.add_argument("--out_ckpt", type=str, required=True)
     parser.add_argument("--resume_state", type=str, default="")
     parser.add_argument("--save_state", type=str, default="")
+    parser.add_argument("--save_every", type=int, default=0, help="Save intermediate <out_stem>_step<k>.pt every N steps (0=disabled)")
+    parser.add_argument("--num_workers", type=int, default=default_workers, help="DataLoader CPU prefetch workers (default 4 on Linux/CUDA, 0 fallback)")
     parser.add_argument("--steps", type=int, default=3000)
     parser.add_argument("--start_step", type=int, default=0)
     parser.add_argument("--end_step", type=int, default=3000)
@@ -1213,6 +1677,7 @@ def main() -> None:
     parser.add_argument("--only_seg_head", action="store_true")
     parser.add_argument("--enable_padding_mask", action="store_true")
     parser.add_argument("--freeze_bn", action="store_true", help="Freeze BatchNorm2d running stats in vision trunk during training")
+    parser.add_argument("--dynamic_multimask_stability", action="store_true", help="Enable MaskDecoder dynamic_multimask_via_stability (e.g. pure interactive training)")
     args = parser.parse_args()
 
     os.environ["HF_HUB_OFFLINE"] = "1"
@@ -1220,45 +1685,58 @@ def main() -> None:
     os.environ["HF_HOME"] = str(data_dir / "checkpoints" / "openclip_cache")
     ensure_repo_paths(args.repos_dir)
 
-    from sam3.model.sam3_image_processor import Sam3Processor
-    from sam3.model_builder import build_sam3_image_model
+    rank, _local_rank, world_size, device = init_distributed()
+    amp_dtype = torch.bfloat16 if (str(device).startswith("cuda") and _cuda_supports_hw_bf16()) else torch.float16
 
-    device = "cuda"
-    amp_dtype = torch.bfloat16 if _cuda_supports_hw_bf16() else torch.float16
+    try:
+        from sam3.model.sam3_image_processor import Sam3Processor
+        from sam3.model_builder import build_sam3_image_model
 
-    sam3 = build_sam3_image_model(
-        checkpoint_path=str(data_dir / "checkpoints" / "sam3.pt"),
-        load_from_HF=False, device=device, eval_mode=True,
-        enable_segmentation=True, enable_inst_interactivity=True,
-    ).eval()
-    reset_leaked_cuda_autocast()
-    for p in sam3.parameters():
-        p.requires_grad_(False)
-    proc = Sam3Processor(sam3, device=device, confidence_threshold=0.35)
+        sam3 = build_sam3_image_model(
+            checkpoint_path=str(data_dir / "checkpoints" / "sam3.pt"),
+            load_from_HF=False, device=device, eval_mode=True,
+            enable_segmentation=True, enable_inst_interactivity=True,
+        ).eval()
+        reset_leaked_cuda_autocast()
+        for p in sam3.parameters():
+            p.requires_grad_(False)
+        proc = Sam3Processor(sam3, device=device, confidence_threshold=0.35)
 
-    if args.init_ckpt and Path(args.init_ckpt).exists():
-        from model import load_student_model
+        if args.init_ckpt and Path(args.init_ckpt).exists():
+            from model import load_student_model
 
-        model, _ = load_student_model(args.init_ckpt, repos_dir=args.repos_dir, device=device, eval_mode=False)
-        model.use_padding_mask = bool(args.enable_padding_mask)
-    else:
-        model = SAM3StudentModel(
-            backbone_name=args.backbone,
-            img_size=args.img_size,
-            neck_variant=args.neck_variant,
-            use_padding_mask=bool(args.enable_padding_mask),
-            repos_dir=args.repos_dir,
-        )
-        copy_sam3_pretrained_heads(model, sam3, args.text_ckpt)
-        init_vision_trunk(model, data_dir, warmstart_v2_ckpt=args.warmstart_v2_ckpt)
-        model = model.to(device)
+            model, ck_init = load_student_model(args.init_ckpt, repos_dir=args.repos_dir, device=device, eval_mode=False)
+            model.use_padding_mask = bool(args.enable_padding_mask)
+            dms = bool(ck_init.get("dynamic_multimask_stability", getattr(model, "dynamic_multimask_stability", False)))
+            model.dynamic_multimask_stability = dms
+            model.mask_decoder.dynamic_multimask_via_stability = dms
+        else:
+            model = SAM3StudentModel(
+                backbone_name=args.backbone,
+                img_size=args.img_size,
+                neck_variant=args.neck_variant,
+                use_padding_mask=bool(args.enable_padding_mask),
+                repos_dir=args.repos_dir,
+            )
+            copy_sam3_pretrained_heads(model, sam3, args.text_ckpt)
+            init_vision_trunk(model, data_dir, warmstart_v2_ckpt=args.warmstart_v2_ckpt)
+            model = model.to(device)
 
-    if args.phase == "pyramid":
-        run_phase_pyramid(args, model, sam3, proc, data_dir, device, amp_dtype)
-    elif args.phase == "grounding":
-        run_phase_grounding(args, model, sam3, proc, data_dir, device, amp_dtype)
-    else:
-        run_phase_interactive(args, model, sam3, proc, data_dir, device, amp_dtype)
+        if args.dynamic_multimask_stability:
+            model.dynamic_multimask_stability = True
+            model.mask_decoder.dynamic_multimask_via_stability = True
+
+        broadcast_model_state(model, world_size)
+
+        if args.phase == "pyramid":
+            run_phase_pyramid(args, model, sam3, proc, data_dir, device, amp_dtype, rank=rank, world_size=world_size)
+        elif args.phase == "grounding":
+            run_phase_grounding(args, model, sam3, proc, data_dir, device, amp_dtype, rank=rank, world_size=world_size)
+        else:
+            run_phase_interactive(args, model, sam3, proc, data_dir, device, amp_dtype, rank=rank, world_size=world_size)
+    finally:
+        if world_size > 1 and dist.is_available() and dist.is_initialized():
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
