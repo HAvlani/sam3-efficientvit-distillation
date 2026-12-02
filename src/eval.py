@@ -256,16 +256,21 @@ def decode_any_coco_seg(seg: Any, h: int, w: int) -> np.ndarray | None:
     """Decode polygon list or compressed/uncompressed RLE segmentation into a boolean (H, W) mask."""
     if seg is None:
         return None
-    if isinstance(seg, list):
-        if not seg:
+    try:
+        if isinstance(seg, list):
+            if not seg:
+                return None
+            rle = mask_utils.merge(mask_utils.frPyObjects(seg, h, w))
+        elif isinstance(seg, dict) and "counts" in seg:
+            rle = seg if isinstance(seg["counts"], (bytes, str)) else mask_utils.frPyObjects(seg, h, w)
+        else:
             return None
-        rle = mask_utils.merge(mask_utils.frPyObjects(seg, h, w))
-    elif isinstance(seg, dict) and "counts" in seg:
-        rle = seg if isinstance(seg["counts"], (bytes, str)) else mask_utils.frPyObjects(seg, h, w)
-    else:
+        m = mask_utils.decode(rle)
+        if m is None:
+            return None
+        return np.any(m > 0, axis=2) if m.ndim == 3 else (m > 0)
+    except Exception:
         return None
-    m = mask_utils.decode(rle)
-    return m.astype(bool) if m is not None else None
 
 
 class InteractiveClicker:
@@ -530,12 +535,14 @@ def _stateful_3click(
     w: int,
     device: str,
     amp_dtype: torch.dtype,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return_oracle3: bool = False,
+) -> tuple[np.ndarray, ...]:
     sx, sy = float(nw) / max(1, w), float(nh) / max(1, h)
     clicker = InteractiveClicker(gt_mask)
     cur_pred: np.ndarray | None = None
     cur_logits: torch.Tensor | None = None
     preds: list[np.ndarray] = []
+    preds_1_all3: np.ndarray | None = None
     for k in (1, 2, 3):
         coords, labels = clicker.make_next_click(cur_pred)
         pts = coords.copy()
@@ -553,9 +560,52 @@ def _stateful_3click(
             )
         best = int(iou_k[0].argmax().item()) if k == 1 else 0
         cur_logits = m_k[:, best : best + 1]
-        cur_pred = unpad_mask_logits(m_k[0, best : best + 1], nh, nw, h, w, img_size=model.img_size)[0]
+        if k == 1 and return_oracle3:
+            preds_1_all3 = unpad_mask_logits(m_k[0], nh, nw, h, w, img_size=model.img_size)
+            cur_pred = preds_1_all3[best]
+        else:
+            cur_pred = unpad_mask_logits(m_k[0, best : best + 1], nh, nw, h, w, img_size=model.img_size)[0]
         preds.append(cur_pred)
+    if return_oracle3:
+        assert preds_1_all3 is not None
+        return preds[0], preds[1], preds[2], preds_1_all3
     return preds[0], preds[1], preds[2]
+
+
+def _decode_interactive_chunked(
+    model: SAM3StudentModel,
+    emb2: torch.Tensor,
+    hr_feats: list[torch.Tensor],
+    device: str,
+    amp_dtype: torch.dtype,
+    points: tuple[torch.Tensor, torch.Tensor] | None = None,
+    boxes: torch.Tensor | None = None,
+    mask_input: torch.Tensor | None = None,
+    multimask_output: bool = True,
+    max_inst_batch: int = 64,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run `model.decode_interactive` across `M` prompts on 1 image with bounded VRAM chunking."""
+    m_cnt = int(points[0].shape[0]) if points is not None else int(boxes.shape[0])  # type: ignore[union-attr]
+    step = max(1, int(max_inst_batch))
+    if m_cnt <= step:
+        with torch.inference_mode(), _autocast(device, amp_dtype):
+            return model.decode_interactive(
+                emb2, hr_feats, points=points, boxes=boxes, mask_input=mask_input, multimask_output=multimask_output
+            )
+    m_parts: list[torch.Tensor] = []
+    iou_parts: list[torch.Tensor] = []
+    with torch.inference_mode(), _autocast(device, amp_dtype):
+        for s in range(0, m_cnt, step):
+            e = min(m_cnt, s + step)
+            pts_c = (points[0][s:e], points[1][s:e]) if points is not None else None
+            box_c = boxes[s:e] if boxes is not None else None
+            msk_c = mask_input[s:e] if mask_input is not None else None
+            mk, ik = model.decode_interactive(
+                emb2, hr_feats, points=pts_c, boxes=box_c, mask_input=msk_c, multimask_output=multimask_output
+            )
+            m_parts.append(mk)
+            iou_parts.append(ik)
+    return torch.cat(m_parts, dim=0), torch.cat(iou_parts, dim=0)
 
 
 def _batched_stateful_3click(
@@ -571,16 +621,21 @@ def _batched_stateful_3click(
     device: str,
     amp_dtype: torch.dtype,
     cpu_pool: ThreadPoolExecutor | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return_oracle3: bool = False,
+    max_inst_batch: int = 64,
+) -> tuple[np.ndarray, ...]:
     """Run `1-click`, `2-click`, and `3-click` decoding batched across all `M` instances `(M, h, w)`."""
     m_cnt = len(clickers)
     if m_cnt == 0:
         empty = np.zeros((0, h, w), dtype=bool)
+        if return_oracle3:
+            return empty, empty, empty, np.zeros((0, 3, h, w), dtype=bool)
         return empty, empty, empty
     sx, sy = float(nw) / max(1, w), float(nh) / max(1, h)
     cur_preds: np.ndarray | None = None
     cur_logits: torch.Tensor | None = None
     stage_preds: list[np.ndarray] = []
+    preds_1_all3: np.ndarray | None = None
 
     for k in (1, 2, 3):
         if k == 1 and init_clicks is not None:
@@ -605,23 +660,42 @@ def _batched_stateful_3click(
         pt_t = torch.from_numpy(pts).to(device)
         lb_t = torch.from_numpy(lbs).to(device)
 
-        with torch.inference_mode(), _autocast(device, amp_dtype):
-            m_k, iou_k = model.decode_interactive(
-                emb2,
-                hr_feats,
-                points=(pt_t, lb_t),
-                mask_input=None if k == 1 else cur_logits,
-                multimask_output=(k == 1),
-            )
+        m_k, iou_k = _decode_interactive_chunked(
+            model,
+            emb2,
+            hr_feats,
+            device,
+            amp_dtype,
+            points=(pt_t, lb_t),
+            mask_input=None if k == 1 else cur_logits,
+            multimask_output=(k == 1),
+            max_inst_batch=max_inst_batch,
+        )
         if k == 1:
             best = iou_k.argmax(dim=1)
             m_idx = torch.arange(m_cnt, device=m_k.device)
             cur_logits = m_k[m_idx, best].unsqueeze(1)
+            if return_oracle3:
+                c_slots = int(m_k.shape[1])
+                preds_1_all3 = unpad_mask_logits(
+                    m_k.reshape(m_cnt * c_slots, m_k.shape[-2], m_k.shape[-1]),
+                    nh,
+                    nw,
+                    h,
+                    w,
+                    img_size=model.img_size,
+                ).reshape(m_cnt, c_slots, h, w)
+                cur_preds = preds_1_all3[np.arange(m_cnt), best.cpu().numpy()]
+            else:
+                cur_preds = unpad_mask_logits(cur_logits[:, 0], nh, nw, h, w, img_size=model.img_size)
         else:
             cur_logits = m_k[:, 0:1]
-        cur_preds = unpad_mask_logits(cur_logits[:, 0], nh, nw, h, w, img_size=model.img_size)
+            cur_preds = unpad_mask_logits(cur_logits[:, 0], nh, nw, h, w, img_size=model.img_size)
         stage_preds.append(cur_preds)
 
+    if return_oracle3:
+        assert preds_1_all3 is not None
+        return stage_preds[0], stage_preds[1], stage_preds[2], preds_1_all3
     return stage_preds[0], stage_preds[1], stage_preds[2]
 
 
@@ -634,7 +708,7 @@ def eval_interactive_coco(
     amp_dtype: torch.dtype,
     max_instances: int | None = None,
 ) -> dict[str, float]:
-    ious_1, bious_1, ious_2, ious_3, bious_3, ious_box, bious_box = [], [], [], [], [], [], []
+    ious_1, bious_1, ious_1_o3, ious_2, ious_3, bious_3, ious_box, bious_box = [], [], [], [], [], [], [], []
     count = 0
     img_size = model.img_size
 
@@ -684,7 +758,7 @@ def eval_interactive_coco(
 
             clickers = [it[2] for it in insts]
             init_clicks = [it[3] for it in insts]
-            preds_1, preds_2, preds_3 = _batched_stateful_3click(
+            preds_1, preds_2, preds_3, preds_1_all3 = _batched_stateful_3click(
                 model,
                 emb2,
                 hr_feats,
@@ -697,19 +771,24 @@ def eval_interactive_coco(
                 device,
                 amp_dtype,
                 cpu_pool=cpu_pool,
+                return_oracle3=True,
             )
 
             boxes_t = torch.tensor([it[4] for it in insts], device=device, dtype=torch.float32)
-            with torch.inference_mode(), _autocast(device, amp_dtype):
-                mb, _ = model.decode_interactive(emb2, hr_feats, boxes=boxes_t, multimask_output=False)
+            mb, _ = _decode_interactive_chunked(
+                model, emb2, hr_feats, device, amp_dtype, boxes=boxes_t, multimask_output=False
+            )
             preds_b = unpad_mask_logits(mb[:, 0], nh, nw, h, w, img_size=img_size)
 
-            def _score_idx(j: int) -> tuple[float, float, float, float, float, float, float]:
+            def _score_idx(j: int) -> tuple[float, float, float, float, float, float, float, float]:
                 gt, gt_bd = insts[j][0], insts[j][1]
-                m1, m2, m3, pb = preds_1[j], preds_2[j], preds_3[j], preds_b[j]
+                m1, m2, m3, pb, m1_3 = preds_1[j], preds_2[j], preds_3[j], preds_b[j], preds_1_all3[j]
+                i1 = compute_iou(m1, gt)
+                o3 = max([i1, *(compute_iou(m1_3[c], gt) for c in range(m1_3.shape[0]))])
                 return (
-                    compute_iou(m1, gt),
+                    i1,
                     _compute_biou_with_gt_bd(m1, gt_bd),
+                    o3,
                     compute_iou(m2, gt),
                     compute_iou(m3, gt),
                     _compute_biou_with_gt_bd(m3, gt_bd),
@@ -719,9 +798,10 @@ def eval_interactive_coco(
 
             m_cnt = len(insts)
             scored = list(cpu_pool.map(_score_idx, range(m_cnt))) if m_cnt >= 4 else [_score_idx(j) for j in range(m_cnt)]
-            for i1, b1, i2, i3, b3, ib, bb in scored:
+            for i1, b1, o3, i2, i3, b3, ib, bb in scored:
                 ious_1.append(i1)
                 bious_1.append(b1)
+                ious_1_o3.append(o3)
                 ious_2.append(i2)
                 ious_3.append(i3)
                 bious_3.append(b3)
@@ -735,11 +815,180 @@ def eval_interactive_coco(
         "instances": count,
         "1pt_mIoU": round(float(np.mean(ious_1)), 2) if ious_1 else 0.0,
         "1pt_BIoU": round(float(np.mean(bious_1)), 2) if bious_1 else 0.0,
+        "1pt_oracle3_mIoU": round(float(np.mean(ious_1_o3)), 2) if ious_1_o3 else 0.0,
         "2pt_mIoU": round(float(np.mean(ious_2)), 2) if ious_2 else 0.0,
         "3pt_mIoU": round(float(np.mean(ious_3)), 2) if ious_3 else 0.0,
         "3pt_BIoU": round(float(np.mean(bious_3)), 2) if bious_3 else 0.0,
         "box_mIoU": round(float(np.mean(ious_box)), 2) if ious_box else 0.0,
         "box_BIoU": round(float(np.mean(bious_box)), 2) if bious_box else 0.0,
+    }
+
+
+def eval_interactive_lvis(
+    model: SAM3StudentModel,
+    data_dir: Path,
+    reader: LazyZipReader | None = None,
+    device: str = "cpu",
+    amp_dtype: torch.dtype = torch.float32,
+    max_instances: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate LVIS v1 Interactive (`Random(42)` 300-img, `4,398`-instance split) with rare/common/frequent breakdown."""
+    lvis_path = data_dir / "datasets" / "annotations" / "lvis_v1_val.json"
+    val_zip_path = data_dir / "datasets" / "val2017.zip"
+    if not lvis_path.exists() or not val_zip_path.exists():
+        return {}
+
+    lvis = json.loads(lvis_path.read_text())
+    own_reader = reader is None
+    rd = LazyZipReader(str(val_zip_path)) if reader is None else reader
+    try:
+        va_names = set(rd.namelist())
+        cat_freq = {c["id"]: str(c.get("frequency", "f")) for c in lvis["categories"]}
+        im2anns: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for a in lvis["annotations"]:
+            im2anns[a["image_id"]].append(a)
+
+        valid_imgs, has_rare = [], []
+        for im in lvis["images"]:
+            fn = "val2017/" + im["coco_url"].split("/")[-1]
+            if fn in va_names and im["id"] in im2anns:
+                if any(cat_freq.get(a["category_id"]) == "r" for a in im2anns[im["id"]]):
+                    has_rare.append((im, fn))
+                else:
+                    valid_imgs.append((im, fn))
+
+        rng = random.Random(42)
+        rng.shuffle(has_rare)
+        rng.shuffle(valid_imgs)
+        eval_imgs = (has_rare[:150] + valid_imgs[: (300 - min(150, len(has_rare)))])[:300]
+
+        img_size = model.img_size
+        metric_keys = ("i1", "b1", "o3", "i2", "i3", "b3", "ib", "bb")
+        all_d: dict[str, list[float]] = {k: [] for k in metric_keys}
+        by_freq: dict[str, dict[str, list[float]]] = {
+            fk: {k: [] for k in metric_keys} for fk in ("r", "c", "f")
+        }
+        count = 0
+
+        def _prep_lvis_int(entry: tuple[dict[str, Any], str]):
+            im, fn = entry
+            rgb = rd.read_rgb(fn)
+            x_s, (nh, nw), (h, w) = preprocess_letterbox(rgb, img_size=img_size)
+            sx, sy = float(nw) / max(1, w), float(nh) / max(1, h)
+            insts: list[tuple[np.ndarray, np.ndarray, InteractiveClicker, tuple[np.ndarray, np.ndarray], list[float], str]] = []
+            for ann in im2anns[im["id"]]:
+                if ann.get("iscrowd", 0) != 0 or ann.get("area", 1.0) <= 0:
+                    continue
+                gt = decode_any_coco_seg(ann.get("segmentation"), h, w)
+                if gt is None or not np.any(gt):
+                    continue
+                if "bbox" in ann and len(ann["bbox"]) == 4 and ann["bbox"][2] > 0 and ann["bbox"][3] > 0:
+                    bx, by, bw, bh = ann["bbox"]
+                    b_lb = [bx * sx, by * sy, (bx + bw) * sx, (by + bh) * sy]
+                else:
+                    tb = mask_to_bbox_xyxy(gt)
+                    if tb is None:
+                        continue
+                    b_lb = [float(tb[0]) * sx, float(tb[1]) * sy, float(tb[2]) * sx, float(tb[3]) * sy]
+                gt_bd = _mask_to_boundary(gt)
+                clicker = InteractiveClicker(gt)
+                c1 = clicker.make_next_click(None)
+                fr = cat_freq.get(ann["category_id"], "f")
+                insts.append((gt, gt_bd, clicker, c1, b_lb, fr if fr in by_freq else "f"))
+            return x_s, (nh, nw), (h, w), insts
+
+        with ThreadPoolExecutor(max_workers=4) as cpu_pool:
+            for x_s, (nh, nw), (h, w), insts in _prefetch_iter(eval_imgs, _prep_lvis_int, max_workers=4, prefetch=8):
+                if max_instances is not None and count >= max_instances:
+                    break
+                if not insts:
+                    continue
+                if max_instances is not None and count + len(insts) > max_instances:
+                    insts = insts[: max_instances - count]
+
+                x_dev = x_s.unsqueeze(0).to(device)
+                with torch.inference_mode(), _autocast(device, amp_dtype):
+                    emb2, hr_feats = model.encode_vision_interactive(x_dev)
+
+                clickers = [it[2] for it in insts]
+                init_clicks = [it[3] for it in insts]
+                preds_1, preds_2, preds_3, preds_1_all3 = _batched_stateful_3click(
+                    model,
+                    emb2,
+                    hr_feats,
+                    clickers,
+                    init_clicks,
+                    nh,
+                    nw,
+                    h,
+                    w,
+                    device,
+                    amp_dtype,
+                    cpu_pool=cpu_pool,
+                    return_oracle3=True,
+                )
+
+                boxes_t = torch.tensor([it[4] for it in insts], device=device, dtype=torch.float32)
+                mb, _ = _decode_interactive_chunked(
+                    model, emb2, hr_feats, device, amp_dtype, boxes=boxes_t, multimask_output=False
+                )
+                preds_b = unpad_mask_logits(mb[:, 0], nh, nw, h, w, img_size=img_size)
+
+                def _score_lvis_idx(j: int) -> tuple[str, float, float, float, float, float, float, float, float]:
+                    gt, gt_bd, _, _, _, fr = insts[j]
+                    m1, m2, m3, pb, m1_3 = preds_1[j], preds_2[j], preds_3[j], preds_b[j], preds_1_all3[j]
+                    i1 = compute_iou(m1, gt)
+                    o3 = max([i1, *(compute_iou(m1_3[c], gt) for c in range(m1_3.shape[0]))])
+                    return (
+                        fr,
+                        i1,
+                        _compute_biou_with_gt_bd(m1, gt_bd),
+                        o3,
+                        compute_iou(m2, gt),
+                        compute_iou(m3, gt),
+                        _compute_biou_with_gt_bd(m3, gt_bd),
+                        compute_iou(pb, gt),
+                        _compute_biou_with_gt_bd(pb, gt_bd),
+                    )
+
+                m_cnt = len(insts)
+                scored = (
+                    list(cpu_pool.map(_score_lvis_idx, range(m_cnt)))
+                    if m_cnt >= 4
+                    else [_score_lvis_idx(j) for j in range(m_cnt)]
+                )
+                for fr, i1, b1, o3, i2, i3, b3, ib, bb in scored:
+                    vals = (i1, b1, o3, i2, i3, b3, ib, bb)
+                    fd = by_freq[fr]
+                    for mk, mv in zip(metric_keys, vals):
+                        all_d[mk].append(mv)
+                        fd[mk].append(mv)
+                count += m_cnt
+                if max_instances is not None and count >= max_instances:
+                    break
+    finally:
+        if own_reader and hasattr(rd, "close"):
+            rd.close()
+
+    def _pack_bucket(d: dict[str, list[float]]) -> dict[str, Any]:
+        return {
+            "instances": len(d["i1"]),
+            "1pt_mIoU": round(float(np.mean(d["i1"])), 2) if d["i1"] else 0.0,
+            "1pt_BIoU": round(float(np.mean(d["b1"])), 2) if d["b1"] else 0.0,
+            "1pt_oracle3_mIoU": round(float(np.mean(d["o3"])), 2) if d["o3"] else 0.0,
+            "2pt_mIoU": round(float(np.mean(d["i2"])), 2) if d["i2"] else 0.0,
+            "3pt_mIoU": round(float(np.mean(d["i3"])), 2) if d["i3"] else 0.0,
+            "3pt_BIoU": round(float(np.mean(d["b3"])), 2) if d["b3"] else 0.0,
+            "box_mIoU": round(float(np.mean(d["ib"])), 2) if d["ib"] else 0.0,
+            "box_BIoU": round(float(np.mean(d["bb"])), 2) if d["bb"] else 0.0,
+        }
+
+    return {
+        **_pack_bucket(all_d),
+        "by_frequency": {
+            fname: _pack_bucket(by_freq[fk])
+            for fk, fname in (("r", "rare"), ("c", "common"), ("f", "frequent"))
+        },
     }
 
 
@@ -777,7 +1026,7 @@ def eval_hqseg(
             c1 = clicker.make_next_click(None)
             return x_s, (nh, nw), (h, w), gt, gt_bd, bbox, clicker, c1
 
-        c1_i, c2_i, c3_i, c3_b, bx_i, bx_b = [], [], [], [], [], []
+        c1_i, c1_o3, c2_i, c3_i, c3_b, bx_i, bx_b = [], [], [], [], [], [], []
         try:
             for prep in _prefetch_iter(range(len(ds)), _prep_hq, max_workers=4, prefetch=8):
                 if prep is None:
@@ -786,11 +1035,13 @@ def eval_hqseg(
                 x_dev = x_s.unsqueeze(0).to(device)
                 with torch.inference_mode(), _autocast(device, amp_dtype):
                     emb2, hr_feats = model.encode_vision_interactive(x_dev)
-                p1, p2, p3 = _batched_stateful_3click(
-                    model, emb2, hr_feats, [clicker], [c1], nh, nw, h, w, device, amp_dtype
+                p1, p2, p3, p1_all3 = _batched_stateful_3click(
+                    model, emb2, hr_feats, [clicker], [c1], nh, nw, h, w, device, amp_dtype, return_oracle3=True
                 )
-                m1, m2, m3 = p1[0], p2[0], p3[0]
-                c1_i.append(compute_iou(m1, gt))
+                m1, m2, m3, m1_3 = p1[0], p2[0], p3[0], p1_all3[0]
+                i1 = compute_iou(m1, gt)
+                c1_i.append(i1)
+                c1_o3.append(max([i1, *(compute_iou(m1_3[c], gt) for c in range(m1_3.shape[0]))]))
                 c2_i.append(compute_iou(m2, gt))
                 c3_i.append(compute_iou(m3, gt))
                 c3_b.append(_compute_biou_with_gt_bd(m3, gt_bd))
@@ -812,6 +1063,7 @@ def eval_hqseg(
             "box_mIoU": round(float(np.mean(bx_i)), 2) if bx_i else 0.0,
             "box_BIoU": round(float(np.mean(bx_b)), 2) if bx_b else 0.0,
             "1click_mIoU": round(float(np.mean(c1_i)), 2) if c1_i else 0.0,
+            "1click_oracle3_mIoU": round(float(np.mean(c1_o3)), 2) if c1_o3 else 0.0,
             "2click_mIoU": round(float(np.mean(c2_i)), 2) if c2_i else 0.0,
             "3click_mIoU": round(float(np.mean(c3_i)), 2) if c3_i else 0.0,
             "3click_BIoU": round(float(np.mean(c3_b)), 2) if c3_b else 0.0,
@@ -820,7 +1072,15 @@ def eval_hqseg(
         vals = list(results.values())
         results["HQSeg_MacroAvg"] = {
             k: round(float(np.mean([v[k] for v in vals])), 2)
-            for k in ("box_mIoU", "box_BIoU", "1click_mIoU", "2click_mIoU", "3click_mIoU", "3click_BIoU")
+            for k in (
+                "box_mIoU",
+                "box_BIoU",
+                "1click_mIoU",
+                "1click_oracle3_mIoU",
+                "2click_mIoU",
+                "3click_mIoU",
+                "3click_BIoU",
+            )
         }
     return results
 
@@ -983,8 +1243,10 @@ def eval_coco_concept(
         sx, sy = float(nw) / max(1, w), float(nh) / max(1, h)
         if cat_prep:
             def _to_cxcywh_lb(b_xyxy: np.ndarray) -> list[float]:
-                x1n, x2n = (float(b_xyxy[0]) * sx) / s_f, (float(b_xyxy[2]) * sx) / s_f
-                y1n, y2n = (float(b_xyxy[1]) * sy) / s_f, (float(b_xyxy[3]) * sy) / s_f
+                x1n = max(0.0, min(1.0, (float(b_xyxy[0]) * sx) / s_f))
+                x2n = max(0.0, min(1.0, (float(b_xyxy[2]) * sx) / s_f))
+                y1n = max(0.0, min(1.0, (float(b_xyxy[1]) * sy) / s_f))
+                y2n = max(0.0, min(1.0, (float(b_xyxy[3]) * sy) / s_f))
                 return [0.5 * (x1n + x2n), 0.5 * (y1n + y2n), max(1e-4, x2n - x1n), max(1e-4, y2n - y1n)]
 
             n_cats = len(cat_prep)
@@ -1497,6 +1759,7 @@ def run_dev_eval(
     device: str,
     amp_dtype: torch.dtype,
     prompt_chunk: int | None = None,
+    eval_lvis_interactive: bool = False,
 ) -> dict[str, Any]:
     chunk_sz = resolve_prompt_chunk(device, prompt_chunk)
     img_size = model.img_size
@@ -1690,13 +1953,18 @@ def run_dev_eval(
             )
 
         int_probe = eval_interactive_coco(model, coco_gt, reader, dev_ids, device, amp_dtype, max_instances=100)
+        int_lvis = (
+            eval_interactive_lvis(model, data_dir, reader, device, amp_dtype, max_instances=None)
+            if (eval_lvis_interactive and lvis_path.exists())
+            else None
+        )
         lat = bench_latency(model, tokenizer, device, amp_dtype, runs=15)
         meta = build_eval_metadata(model)
     finally:
         if hasattr(reader, "close"):
             reader.close()
 
-    return {
+    out_dev: dict[str, Any] = {
         "backbone": model.backbone_name,
         "neck_variant": getattr(model, "neck_variant", "dual"),
         "img_size": model.img_size,
@@ -1718,6 +1986,9 @@ def run_dev_eval(
         "interactive_probe_dev": int_probe,
         "latency": lat,
     }
+    if int_lvis is not None:
+        out_dev["interactive_lvis"] = int_lvis
+    return out_dev
 
 
 def run_full_eval(
@@ -1733,6 +2004,7 @@ def run_full_eval(
     num_interactive_imgs: int = 1000,
     saco_out_json: str | None = None,
     prompt_chunk: int | None = None,
+    eval_lvis_interactive: bool = True,
 ) -> dict[str, Any]:
     """Protocol-matched full benchmark suite across all 5 prompt modes + SA-Co/Gold."""
     t0 = time.perf_counter()
@@ -1768,6 +2040,12 @@ def run_full_eval(
 
         results["hqseg"] = eval_hqseg(model, data_dir, device, amp_dtype)
         print("HQSeg:", results["hqseg"], flush=True)
+
+        if eval_lvis_interactive and (data_dir / "datasets" / "annotations" / "lvis_v1_val.json").exists():
+            results["interactive_lvis"] = eval_interactive_lvis(
+                model, data_dir, reader, device, amp_dtype, max_instances=None
+            )
+            print("Interactive LVIS:", results["interactive_lvis"], flush=True)
 
         results["coco_concept"] = eval_coco_concept(
             model, coco_gt, reader, img_ids_500, tokenizer, device, amp_dtype, prompt_chunk=chunk_sz
@@ -1855,6 +2133,19 @@ def main() -> None:
     parser.add_argument("--saco_out_json", type=str, default="")
     parser.add_argument("--num_coco_imgs", type=int, default=500)
     parser.add_argument("--num_interactive_imgs", type=int, default=1000)
+    parser.add_argument(
+        "--eval_lvis_interactive",
+        dest="eval_lvis_interactive",
+        action="store_true",
+        default=None,
+        help="Evaluate LVIS v1 Interactive (300-img, 4,398-instance split; enabled by default in --mode full when lvis_v1_val.json exists)",
+    )
+    parser.add_argument(
+        "--no_eval_lvis_interactive",
+        dest="eval_lvis_interactive",
+        action="store_false",
+        help="Skip LVIS v1 Interactive benchmark in --mode full",
+    )
     args = parser.parse_args()
 
     os.environ["HF_HUB_OFFLINE"] = "1"
@@ -1880,8 +2171,10 @@ def main() -> None:
             device,
             amp_dtype,
             prompt_chunk=prompt_chunk,
+            eval_lvis_interactive=bool(args.eval_lvis_interactive),
         )
     else:
+        run_lvis_int = True if args.eval_lvis_interactive is None else bool(args.eval_lvis_interactive)
         entry = run_full_eval(
             model,
             tokenizer,
@@ -1895,6 +2188,7 @@ def main() -> None:
             num_interactive_imgs=args.num_interactive_imgs,
             saco_out_json=args.saco_out_json or None,
             prompt_chunk=prompt_chunk,
+            eval_lvis_interactive=run_lvis_int,
         )
     entry["ckpt"] = args.ckpt
     entry["detr_layers"] = f"{model.num_enc_layers}E/{model.num_dec_layers}D"

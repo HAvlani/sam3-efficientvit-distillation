@@ -12,8 +12,8 @@
        `model.text_encoder` (including `"visual"`), `F_fused`, and `UniversalSegmentationHead` end-to-end.
   3. `interactive` (Zero-Label Batched `R`-Proposal `MaskDecoder` KD, `0.00%` Grounding Drift):
      - Freezes `trunk`, `encode_p2`, concept-only neck heads, `grounding_head`, and `text_encoder`.
-     - Batches all `R=1..3` SAM 3 teacher point-grid proposals per image across `1/2/3-click` DT corrective rollouts
-       and `box` (`multimask_output=False` & `True`) in `5` batched passes instead of `5*R` sequential `B=1` calls.
+     - Applies multi-scale random crop augmentation (`--multiscale_crop_prob`) and batches `R` SAM 3 teacher `4x4`
+       point-grid proposals (`min_area_224=4`) across `1/2/3-click` DT corrective rollouts and `box` in `5` passes.
   4. `text_align` (Standalone `<15s` `model.text_encoder` Alignment Including `"visual"`, Zero Sidecars):
      - Aligns `model.text_encoder` token-wise (`MSE + 1 - Cosine` over `~lm`) to SAM 3's text encoder on random
        open-vocab batches + `"visual"` every step and saves a self-contained `strict=True` checkpoint.
@@ -3372,9 +3372,9 @@ def sample_teacher_interactive_proposals(
     rng: random.Random,
     device: str,
     max_proposals: int = 3,
-    grid_side: int = 3,
+    grid_side: int = 4,
     iou_thr: float = 0.85,
-    min_area_224: int = 17,
+    min_area_224: int = 4,
     dedup_iou_thr: float = 0.55,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """Generate deduplicated `(tgt_bin, box_896)` proposals purely from SAM 3 teacher on a jittered point grid."""
@@ -3430,7 +3430,8 @@ def sample_teacher_interactive_proposals(
     if nw224 < m_sz:
         tbin_all[:, :, :, nw224:] = 0.0
 
-    areas = tbin_all[:, :, :nh224, :nw224].flatten(2).sum(dim=-1).detach().cpu().numpy()
+    tbin_valid_np = (tbin_all[:, :, :nh224, :nw224] > 0.5).detach().cpu().numpy()
+    areas = tbin_valid_np.reshape(p_cnt, c_cnt, -1).sum(axis=-1)
     max_valid_area = 0.94 * float(nh224 * nw224)
     min_a = max(1, int(min_area_224))
 
@@ -3444,36 +3445,35 @@ def sample_teacher_interactive_proposals(
     cands.sort(key=lambda x: x[0], reverse=True)
 
     rollouts: list[tuple[torch.Tensor, torch.Tensor]] = []
-    kept_valid: list[torch.Tensor] = []
+    kept_valid: list[np.ndarray] = []
     for _, pi, ci in cands:
         if len(rollouts) >= int(max_proposals):
             break
-        m_bin = tbin_all[pi, ci]
-        mv = m_bin[:nh224, :nw224]
+        mv_np = tbin_valid_np[pi, ci]
         is_dup = False
-        for prev_v in kept_valid:
-            inter = float((mv * prev_v).sum().item())
-            union = float(((mv + prev_v) > 0.0).float().sum().clamp(min=1.0).item())
-            if (inter / union) >= float(dedup_iou_thr):
+        for prev_np in kept_valid:
+            inter = int(np.count_nonzero(mv_np & prev_np))
+            union = max(1, int(np.count_nonzero(mv_np | prev_np)))
+            if (float(inter) / float(union)) >= float(dedup_iou_thr):
                 is_dup = True
                 break
         if is_dup:
             continue
-        ys_t, xs_t = torch.where(mv > 0.5)
-        if ys_t.numel() < min_a:
+        ys_np, xs_np = np.nonzero(mv_np)
+        if ys_np.size < min_a:
             continue
         b896 = torch.tensor(
             [
-                float(xs_t.min()) * 4.0,
-                float(ys_t.min()) * 4.0,
-                min(float(nw), float(xs_t.max() + 1) * 4.0),
-                min(float(nh), float(ys_t.max() + 1) * 4.0),
+                float(xs_np.min()) * 4.0,
+                float(ys_np.min()) * 4.0,
+                min(float(nw), float(xs_np.max() + 1) * 4.0),
+                min(float(nh), float(ys_np.max() + 1) * 4.0),
             ],
             device=device,
             dtype=torch.float32,
         )
-        kept_valid.append(mv)
-        rollouts.append((m_bin, b896))
+        kept_valid.append(mv_np)
+        rollouts.append((tbin_all[pi, ci], b896))
     return rollouts
 
 
@@ -3486,11 +3486,17 @@ class InteractiveZipDataset(Dataset):
         img_size: int = 896,
         teacher_resolution: int = 1008,
         teacher_cache_dir: str | Path = "",
+        multiscale_crop_prob: float = 0.25,
+        seed: int = 42,
+        rank: int = 0,
     ):
         self.schedule_items = schedule_items  # (zip_path, member, cache_id, use_hq)
         self.img_size = int(img_size)
         self.teacher_resolution = int(teacher_resolution)
         self.teacher_cache = TeacherTrunkCache(teacher_cache_dir)
+        self.multiscale_crop_prob = max(0.0, min(1.0, float(multiscale_crop_prob)))
+        self.seed = int(seed)
+        self.rank = int(rank)
         self._readers: dict[tuple[int, str], LazyZipReader] = {}
 
     def __len__(self) -> int:
@@ -3504,24 +3510,35 @@ class InteractiveZipDataset(Dataset):
             reader = LazyZipReader(zp)
             self._readers[rk] = reader
         rgb = reader.read_rgb(member)
+        base_seed = (self.seed * 1000003) + int(idx) * 9176 + 17
+        coin_rng = random.Random(base_seed)
+        is_cropped = (self.multiscale_crop_prob > 0.0) and (coin_rng.random() < self.multiscale_crop_prob)
+        if is_cropped:
+            crop_rng = random.Random(base_seed + self.rank * 7919)
+            rgb = apply_multiscale_crop(rgb, crop_rng, scale_range=(0.55, 0.85))
+            xs_cached = None
+        else:
+            xs_cached = self.teacher_cache.get(cache_id)
         x_s, (nh, nw), _ = preprocess_letterbox(rgb, img_size=self.img_size)
-        xs_cached = self.teacher_cache.get(cache_id)
         if xs_cached is None:
             lb_rgb, _, _ = letterbox_rgb(rgb, img_size=self.img_size)
             x_teach: torch.Tensor | None = preprocess_teacher_letterbox(lb_rgb, resolution=self.teacher_resolution)
         else:
             x_teach = None
-        return x_s, x_teach, xs_cached, (nh, nw), bool(use_hq)
+        return x_s, x_teach, xs_cached, (nh, nw), bool(use_hq), bool(is_cropped)
 
 
 def _collate_interactive(batch: list[tuple[Any, ...]]) -> dict[str, Any]:
-    x_s, x_teach, xs_cached, lb_hw, use_hq = zip(*batch)
+    cols = list(zip(*batch))
+    x_s, x_teach, xs_cached, lb_hw, use_hq = cols[:5]
+    is_cropped = [bool(c) for c in cols[5]] if len(cols) >= 6 else [False] * len(x_s)
     out: dict[str, Any] = {
         "x_s": torch.stack(x_s, dim=0),
         "xs_cached": list(xs_cached),
         "x_teach_opt": list(x_teach),
         "lb_hw": list(lb_hw),
         "use_hq": list(use_hq),
+        "is_cropped": is_cropped,
     }
     if all(t is not None for t in x_teach):
         out["x_teach"] = torch.stack(x_teach, dim=0)
@@ -3561,13 +3578,15 @@ def run_batched_interactive_rollouts(
     amp_dtype: torch.dtype = torch.float16,
     use_student_amp: bool = False,
     proposal_seeds: list[int] | None = None,
+    min_area_224: int = 4,
 ) -> tuple[torch.Tensor, int]:
-    """Batch all `R` valid proposals (`R=1..3`) into `5` batched passes (`1-click`, `2-click`, `3-click`, `box`x2)."""
+    """Batch all `R` valid proposals (`R=1..max_proposals`) into `5` batched passes (`1-click`, `2-click`, `3-click`, `box`x2)."""
+    min_a = max(1, int(min_area_224))
     valid_props: list[tuple[torch.Tensor, torch.Tensor, np.ndarray, random.Random]] = []
     for idx_r, (tgt_bin, tgt_box_896) in enumerate(rollouts):
         p_seed = proposal_seeds[idx_r] if (proposal_seeds is not None and idx_r < len(proposal_seeds)) else rng.randrange(1 << 30)
         tgt_np = (tgt_bin[:nh224, :nw224] > 0.5).cpu().numpy()
-        if int(tgt_np.sum()) >= 4:
+        if int(tgt_np.sum()) >= min_a:
             valid_props.append((tgt_bin, tgt_box_896, tgt_np, random.Random(p_seed)))
 
     r_cnt = len(valid_props)
@@ -3789,23 +3808,29 @@ def run_phase_interactive(
             schedule_items.append((str(coco_zip), rel_p, rel_p, False))
 
     teacher_res = int(getattr(proc, "resolution", 1008))
+    crop_prob = float(getattr(args, "multiscale_crop_prob", 0.25))
     int_ds = InteractiveZipDataset(
         schedule_items=schedule_items,
         img_size=model.img_size,
         teacher_resolution=teacher_res,
         teacher_cache_dir=tcache_dir,
+        multiscale_crop_prob=crop_prob,
+        seed=2030,
+        rank=rank,
     )
     loader = _make_dataloader(int_ds, batch_size=1, num_workers=args.num_workers, device=device, collate_fn=_collate_interactive)
 
-    prop_grid_side = int(getattr(args, "proposal_grid_side", 3))
+    prop_grid_side = int(getattr(args, "proposal_grid_side", 4))
     prop_iou_thr = float(getattr(args, "proposal_iou_thr", 0.85))
+    prop_min_area = max(1, int(getattr(args, "proposal_min_area_224", 4)))
     max_props = max(1, int(getattr(args, "max_proposals", 3)))
 
     if rank == 0:
         print(
             f"[Phase: interactive] Zero-Label Batched MaskDecoder KD ({args.steps} steps, max_proposals={max_props}, "
             f"world_size={world_size}, workers={args.num_workers}, student_amp={use_student_amp}, cache={bool(teacher_cache.enabled)}, "
-            f"grid={prop_grid_side}x{prop_grid_side} iou>{prop_iou_thr:.2f}, unlabeled_hq={len(hq_items)})...",
+            f"crop_prob={crop_prob:.2f}, grid={prop_grid_side}x{prop_grid_side} min_area={prop_min_area} iou>{prop_iou_thr:.2f}, "
+            f"unlabeled_hq={len(hq_items)})...",
             flush=True,
         )
     run_loss_t = torch.tensor(0.0, device=device)
@@ -3851,7 +3876,7 @@ def run_phase_interactive(
                     max_proposals=max_props,
                     grid_side=prop_grid_side,
                     iou_thr=prop_iou_thr,
-                    min_area_224=17,
+                    min_area_224=prop_min_area,
                 )
 
             local_has_prop = 1 if rollouts else 0
@@ -3896,6 +3921,7 @@ def run_phase_interactive(
                 device=device,
                 amp_dtype=amp_dtype,
                 use_student_amp=use_student_amp,
+                min_area_224=prop_min_area,
             )
             if n_r > 0:
                 with _fp32_ctx(device):
@@ -3955,7 +3981,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lr", type=float, default=1.0e-4)
     parser.add_argument("--fusion_kd_weight", type=float, default=0.35)
     parser.add_argument("--exemplar_every", type=int, default=2)
-    parser.add_argument("--multiscale_crop_prob", type=float, default=0.25, help="Probability of random multi-scale crop (scale in [0.55, 0.85]) in GroundingZipDataset")
+    parser.add_argument("--multiscale_crop_prob", type=float, default=0.25, help="Probability of random multi-scale crop (scale in [0.55, 0.85]) in grounding and interactive phases")
     parser.add_argument("--only_concept_highres", action="store_true")
     parser.add_argument("--only_seg_head", action="store_true")
     parser.add_argument("--enable_padding_mask", action="store_true")
@@ -3975,8 +4001,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--readout_anchor_w", type=float, default=100.0, help="L2 anchor weight on tuned DETR readout params: w * mean((theta - theta_init)**2)")
     parser.add_argument("--vocab_file", type=str, default="", help="Optional standalone .txt or .json concept phrase list (default: flat built-in zero-label vocabulary)")
     parser.add_argument("--vocab_pool_size", type=int, default=8, help="Candidate phrases scored per unlabeled image by SAM 3 teacher before selecting --prompts_per_image prompts")
-    parser.add_argument("--proposal_grid_side", type=int, default=3, help="Grid side (GxG points) for automatic SAM 3 teacher proposals in --phase interactive")
+    parser.add_argument("--proposal_grid_side", type=int, default=4, help="Grid side (GxG points) for automatic SAM 3 teacher proposals in --phase interactive (default 4)")
     parser.add_argument("--proposal_iou_thr", type=float, default=0.85, help="Minimum SAM 3 teacher predicted IoU (> thr) for automatic interactive proposals")
+    parser.add_argument("--proposal_min_area_224", type=int, default=4, help="Minimum mask area on the 1/4-res (224/256) grid for automatic interactive proposals (default 4)")
     parser.add_argument("--max_proposals", type=int, default=3, help="Max batched proposals per image in --phase interactive (default 3)")
     return parser
 
