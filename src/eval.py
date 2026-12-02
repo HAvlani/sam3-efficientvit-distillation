@@ -1,0 +1,1168 @@
+"""Unified Protocol-Matched Evaluator for `SAM3StudentModel` (`--mode dev | full`).
+
+Uses the EXACT same datasets, RNG seeds, `InteractiveClicker` (`cv2.distanceTransform`), two-step unpadding,
+and `CGF1Evaluator` / `COCOeval` protocols as `v2_eval_scaling_ckpt.py` (`dev`) and `v2_eval_and_export.py` (`full`).
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import pickle
+import random
+import tempfile
+import time
+import zipfile
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from PIL import Image
+from pycocotools import mask as mask_utils
+from pycocotools.coco import COCO
+from pycocotools.cocoeval import COCOeval
+
+from datasets_zip import HQSegZipDataset, LazyZipReader, decode_coco_ann_mask, index_hqseg_zip_splits
+from metrics import InteractiveClicker, compute_boundary_iou, compute_iou, mask_to_bbox_xyxy
+from model import (
+    AUTO_DATA_DIR,
+    AUTO_REPOS_DIR,
+    SAM3StudentModel,
+    boxes_lb_to_orig_xyxy,
+    build_sam3_tokenizer,
+    load_student_model,
+    preprocess_letterbox,
+    unpack_grounding_outputs,
+    unpad_mask_logits,
+)
+from models_wrapper import ensure_repo_paths
+from v2_diag_rec_vs_loc import boxes_xyxy_to_gt_ious
+from v2_eval_and_export import decode_any_coco_seg
+
+try:
+    from model import cuda_supports_hw_bf16
+except ImportError:
+    def cuda_supports_hw_bf16() -> bool:
+        """Return True only on Ampere (sm_80) or newer GPUs with native BF16 Tensor Cores."""
+        return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+
+
+def resolve_device_and_amp() -> tuple[str, torch.dtype]:
+    """Select CUDA / MPS / CPU and native AMP dtype (BF16 on sm_80+, FP16 on Volta sm_70, FP32 on MPS/CPU)."""
+    if torch.cuda.is_available():
+        amp_dtype = torch.bfloat16 if cuda_supports_hw_bf16() else torch.float16
+        return "cuda", amp_dtype
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return "mps", torch.float32
+    return "cpu", torch.float32
+
+
+def _autocast(device: str, amp_dtype: torch.dtype):
+    if device == "cuda":
+        return torch.autocast("cuda", dtype=amp_dtype, enabled=True, cache_enabled=False)
+    return contextlib.nullcontext()
+
+
+def _encode_mask_rle(mask_bin: np.ndarray) -> dict[str, Any]:
+    rle = mask_utils.encode(np.asfortranarray(mask_bin.astype(np.uint8)))
+    if isinstance(rle["counts"], bytes):
+        rle["counts"] = rle["counts"].decode("utf-8")
+    return rle
+
+
+def compute_mask_rescored_confidence(
+    score: float,
+    mask_logits: torch.Tensor,
+    power: float = 0.25,
+) -> float:
+    """Rescore detection confidence by foreground mask quality: `score * sigmoid(mean_fg_logit)^power`.
+
+    Returns `0.0` when a predicted mask has zero foreground pixels (`mask_logits <= 0` everywhere).
+    """
+    logits_f = mask_logits.float()
+    fg = logits_f > 0.0
+    if not bool(fg.any().item()):
+        return 0.0
+    mean_fg = logits_f[fg].mean()
+    mask_conf = float(torch.sigmoid(mean_fg).item())
+    return float(score) * (mask_conf ** power)
+
+
+def run_coco_eval(coco_gt: COCO, preds: list[dict], iou_type: str, img_ids: list[int]) -> dict[str, float]:
+    """Hardened COCOeval wrapper: handles empty predictions/img_ids, avoids mutating caller dicts, clamps -1 buckets."""
+    zero = {"AP": 0.0, "AP50": 0.0, "AP75": 0.0, "AP_S": 0.0, "AP_M": 0.0, "AP_L": 0.0}
+    if not preds or not img_ids:
+        return zero
+    valid_ids = set(img_ids)
+    filtered = [dict(p) for p in preds if p.get("image_id") in valid_ids]
+    if not filtered:
+        return zero
+    coco_dt = coco_gt.loadRes(filtered)
+    ev = COCOeval(coco_gt, coco_dt, iou_type)
+    ev.params.imgIds = list(img_ids)
+    ev.evaluate()
+    ev.accumulate()
+    ev.summarize()
+    s = ev.stats
+    return {
+        "AP": round(max(0.0, float(s[0])) * 100.0, 2),
+        "AP50": round(max(0.0, float(s[1])) * 100.0, 2),
+        "AP75": round(max(0.0, float(s[2])) * 100.0, 2),
+        "AP_S": round(max(0.0, float(s[3])) * 100.0, 2),
+        "AP_M": round(max(0.0, float(s[4])) * 100.0, 2),
+        "AP_L": round(max(0.0, float(s[5])) * 100.0, 2),
+    }
+
+
+def _stateful_3click(
+    model: SAM3StudentModel,
+    emb2: torch.Tensor,
+    hr_feats: list[torch.Tensor],
+    gt_mask: np.ndarray,
+    nh: int,
+    nw: int,
+    h: int,
+    w: int,
+    device: str,
+    amp_dtype: torch.dtype,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    sx, sy = float(nw) / max(1, w), float(nh) / max(1, h)
+    clicker = InteractiveClicker(gt_mask)
+    cur_pred: np.ndarray | None = None
+    cur_logits: torch.Tensor | None = None
+    preds: list[np.ndarray] = []
+    for k in (1, 2, 3):
+        coords, labels = clicker.make_next_click(cur_pred)
+        pts = coords.copy()
+        pts[:, 0] *= sx
+        pts[:, 1] *= sy
+        pt_t = torch.from_numpy(pts).unsqueeze(0).to(device)
+        lb_t = torch.from_numpy(labels.astype(np.int64)).unsqueeze(0).to(device)
+        with torch.inference_mode(), _autocast(device, amp_dtype):
+            m_k, iou_k = model.decode_interactive(
+                emb2, hr_feats,
+                points=(pt_t, lb_t),
+                mask_input=None if k == 1 else cur_logits,
+                multimask_output=(k == 1),
+            )
+        best = int(iou_k[0].argmax().item()) if k == 1 else 0
+        cur_logits = m_k[:, best : best + 1]
+        cur_pred = unpad_mask_logits(m_k[0, best : best + 1], nh, nw, h, w, img_size=model.img_size)[0]
+        preds.append(cur_pred)
+    return preds[0], preds[1], preds[2]
+
+
+def eval_interactive_coco(
+    model: SAM3StudentModel,
+    coco_gt: COCO,
+    reader: LazyZipReader,
+    img_ids: list[int],
+    device: str,
+    amp_dtype: torch.dtype,
+    max_instances: int | None = None,
+) -> dict[str, float]:
+    ious_1, bious_1, ious_2, ious_3, bious_3, ious_box, bious_box = [], [], [], [], [], [], []
+    count = 0
+    for img_id in img_ids:
+        if max_instances is not None and count >= max_instances:
+            break
+        im_info = coco_gt.loadImgs([img_id])[0]
+        anns = [a for a in coco_gt.loadAnns(coco_gt.getAnnIds(imgIds=[img_id])) if a.get("iscrowd", 0) == 0 and a.get("area", 0) > 0]
+        if not anns:
+            continue
+        rgb = reader.read_rgb(f"val2017/{im_info['file_name']}")
+        h, w = rgb.shape[:2]
+        x_s, (nh, nw), _ = preprocess_letterbox(rgb, img_size=model.img_size)
+        x_s = x_s.unsqueeze(0).to(device)
+        with torch.inference_mode(), _autocast(device, amp_dtype):
+            emb2, hr_feats = model.encode_vision_interactive(x_s)
+
+        sx, sy = float(nw) / max(1, w), float(nh) / max(1, h)
+        for ann in (anns[:3] if max_instances is not None else anns):
+            if max_instances is not None and count >= max_instances:
+                break
+            gt = decode_coco_ann_mask(ann, h, w)
+            if gt is None or not np.any(gt):
+                continue
+            m1, m2, m3 = _stateful_3click(model, emb2, hr_feats, gt, nh, nw, h, w, device, amp_dtype)
+            ious_1.append(compute_iou(m1, gt))
+            bious_1.append(compute_boundary_iou(m1, gt))
+            ious_2.append(compute_iou(m2, gt))
+            ious_3.append(compute_iou(m3, gt))
+            bious_3.append(compute_boundary_iou(m3, gt))
+
+            bx, by, bw, bh = ann["bbox"]
+            box_t = torch.tensor([[bx * sx, by * sy, (bx + bw) * sx, (by + bh) * sy]], device=device, dtype=torch.float32)
+            with torch.inference_mode(), _autocast(device, amp_dtype):
+                mb, ioub = model.decode_interactive(emb2, hr_feats, boxes=box_t, multimask_output=True)
+            best_b = int(ioub[0].argmax().item())
+            predb = unpad_mask_logits(mb[0, best_b : best_b + 1], nh, nw, h, w, img_size=model.img_size)[0]
+            ious_box.append(compute_iou(predb, gt))
+            bious_box.append(compute_boundary_iou(predb, gt))
+            count += 1
+
+    return {
+        "instances": count,
+        "1pt_mIoU": round(float(np.mean(ious_1)), 2) if ious_1 else 0.0,
+        "1pt_BIoU": round(float(np.mean(bious_1)), 2) if bious_1 else 0.0,
+        "2pt_mIoU": round(float(np.mean(ious_2)), 2) if ious_2 else 0.0,
+        "3pt_mIoU": round(float(np.mean(ious_3)), 2) if ious_3 else 0.0,
+        "3pt_BIoU": round(float(np.mean(bious_3)), 2) if bious_3 else 0.0,
+        "box_mIoU": round(float(np.mean(ious_box)), 2) if ious_box else 0.0,
+        "box_BIoU": round(float(np.mean(bious_box)), 2) if bious_box else 0.0,
+    }
+
+
+def eval_hqseg(
+    model: SAM3StudentModel,
+    data_dir: Path,
+    device: str,
+    amp_dtype: torch.dtype,
+    eval_splits: tuple[str, ...] = ("COIFT", "ThinObject5K-TE", "DIS-VD"),
+) -> dict[str, Any]:
+    """Evaluate HQSeg-44K held-out splits (`COIFT`, `ThinObject5K-TE`, `DIS-VD`) matching `v2_eval_and_export.py`."""
+    dis_zip = data_dir / "datasets" / "DIS5K.zip"
+    thin_zip = data_dir / "datasets" / "thin_object_detection.zip"
+    if not dis_zip.exists() and not thin_zip.exists():
+        return {}
+    splits = index_hqseg_zip_splits(dis_zip, thin_zip)
+    results: dict[str, Any] = {}
+    for sp_name in eval_splits:
+        pairs = splits.get(sp_name, [])
+        if not pairs:
+            continue
+        ds = HQSegZipDataset(pairs)
+        c1_i, c2_i, c3_i, c3_b, bx_i, bx_b = [], [], [], [], [], []
+        for idx in range(len(ds)):
+            item = ds[idx]
+            gt = item["gt_mask"]
+            bbox = item["bbox"]
+            if bbox is None or not np.any(gt):
+                continue
+            rgb = item["image"]
+            h, w = rgb.shape[:2]
+            x_s, (nh, nw), _ = preprocess_letterbox(rgb, img_size=model.img_size)
+            x_s = x_s.unsqueeze(0).to(device)
+            with torch.inference_mode(), _autocast(device, amp_dtype):
+                emb2, hr_feats = model.encode_vision_interactive(x_s)
+            m1, m2, m3 = _stateful_3click(model, emb2, hr_feats, gt, nh, nw, h, w, device, amp_dtype)
+            c1_i.append(compute_iou(m1, gt))
+            c2_i.append(compute_iou(m2, gt))
+            c3_i.append(compute_iou(m3, gt))
+            c3_b.append(compute_boundary_iou(m3, gt))
+
+            sx, sy = float(nw) / max(1, w), float(nh) / max(1, h)
+            b_t = torch.tensor([[bbox[0] * sx, bbox[1] * sy, bbox[2] * sx, bbox[3] * sy]], device=device, dtype=torch.float32)
+            with torch.inference_mode(), _autocast(device, amp_dtype):
+                mb, ioub = model.decode_interactive(emb2, hr_feats, boxes=b_t, multimask_output=True)
+            best_b = int(ioub[0].argmax().item())
+            pb = unpad_mask_logits(mb[0, best_b : best_b + 1], nh, nw, h, w, img_size=model.img_size)[0]
+            bx_i.append(compute_iou(pb, gt))
+            bx_b.append(compute_boundary_iou(pb, gt))
+
+        results[sp_name] = {
+            "count": len(c1_i),
+            "box_mIoU": round(float(np.mean(bx_i)), 2) if bx_i else 0.0,
+            "box_BIoU": round(float(np.mean(bx_b)), 2) if bx_b else 0.0,
+            "1click_mIoU": round(float(np.mean(c1_i)), 2) if c1_i else 0.0,
+            "2click_mIoU": round(float(np.mean(c2_i)), 2) if c2_i else 0.0,
+            "3click_mIoU": round(float(np.mean(c3_i)), 2) if c3_i else 0.0,
+            "3click_BIoU": round(float(np.mean(c3_b)), 2) if c3_b else 0.0,
+        }
+    if results:
+        vals = list(results.values())
+        results["HQSeg_MacroAvg"] = {
+            k: round(float(np.mean([v[k] for v in vals])), 2)
+            for k in ("box_mIoU", "box_BIoU", "1click_mIoU", "2click_mIoU", "3click_mIoU", "3click_BIoU")
+        }
+    return results
+
+
+def eval_coco_concept(
+    model: SAM3StudentModel,
+    coco_gt: COCO,
+    reader: LazyZipReader,
+    img_ids: list[int],
+    tokenizer,
+    device: str,
+    amp_dtype: torch.dtype,
+    score_thresh: float = 0.25,
+) -> dict[str, Any]:
+    """Evaluate COCO-80 `det`/`seg` AP (`>0.25` & ranked `top-100/img`) + exact `500`-img Exemplar & 1-Click Find-All."""
+    cats = coco_gt.loadCats(coco_gt.getCatIds())
+    cat_names = [c["name"] for c in cats]
+
+    with torch.inference_mode(), _autocast(device, amp_dtype):
+        tok_cats = tokenizer(cat_names, context_length=32).to(device)
+        cf, cm = model.text_encoder.forward_tokens(tok_cats)
+        tok_vis = tokenizer(["visual"], context_length=32).to(device)
+        vf, vm = model.text_encoder.forward_tokens(tok_vis)
+
+    det_t25, seg_t25, det_ranked, seg_ranked, seg_ranked_rescored = [], [], [], [], []
+    ex_stats = {tau: {"all": [], "multi": [], "non_seed": [], "rec50": []} for tau in (0.50, 0.35)}
+    cfa_stats = {tau: {"all": [], "multi": [], "non_seed": [], "rec50": []} for tau in (0.50, 0.35)}
+    s_f = float(model.img_size)
+
+    for img_id in img_ids:
+        im_info = coco_gt.loadImgs([img_id])[0]
+        rgb = reader.read_rgb(f"val2017/{im_info['file_name']}")
+        h, w = rgb.shape[:2]
+        x_s, (nh, nw), _ = preprocess_letterbox(rgb, img_size=model.img_size)
+        x_s = x_s.unsqueeze(0).to(device)
+        hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
+        with torch.inference_mode(), _autocast(device, amp_dtype):
+            cfpn, emb2, hr_feats = model.encode_vision(x_s)
+
+        # 1. All-80-class COCO AP: collect top-20 per class + >score_thresh (top-25/class), decode union via O(1) seg head
+        chunk_outs: list[tuple[int, dict[str, Any], torch.Tensor, torch.Tensor]] = []
+        img_cands: list[tuple[float, int, int, int, list[float]]] = []
+        t25_by_p: dict[int, set[int]] = {}
+        with torch.inference_mode(), _autocast(device, amp_dtype):
+            for s in range(0, len(cats), 16):
+                e = min(len(cats), s + 16)
+                out, _ = model.forward_grounding(cfpn, cf[:, s:e], cm[s:e], valid_hw56=hw56)
+                _, _, probs, boxes_norm = unpack_grounding_outputs(out)
+                chunk_outs.append((s, out, probs, boxes_norm))
+                for bi in range(e - s):
+                    p_idx = s + bi
+                    cid = cats[p_idx]["id"]
+                    top_v, top_i = torch.topk(probs[bi], k=20)
+                    b_top_orig = boxes_lb_to_orig_xyxy(boxes_norm[bi, top_i], nh, nw, h, w, img_size=model.img_size)
+                    for j in range(20):
+                        x1, y1, x2, y2 = b_top_orig[j].tolist()
+                        img_cands.append((float(top_v[j].item()), p_idx, int(top_i[j].item()), cid, [x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)]))
+                    t25_idx = torch.nonzero(probs[bi] > score_thresh, as_tuple=False).squeeze(-1)
+                    if len(t25_idx) > 25:
+                        t25_idx = t25_idx[torch.topk(probs[bi, t25_idx], 25).indices]
+                    if len(t25_idx) > 0:
+                        t25_by_p[p_idx] = set(t25_idx.tolist())
+
+            img_cands.sort(key=lambda z: z[0], reverse=True)
+            top100 = img_cands[:100]
+            need_by_chunk: dict[int, dict[int, set[int]]] = defaultdict(lambda: defaultdict(set))
+            for sc, p_idx, q_idx, cid, bbox_xywh in top100:
+                det_ranked.append({"image_id": img_id, "category_id": cid, "bbox": bbox_xywh, "score": sc})
+                need_by_chunk[p_idx // 16][p_idx % 16].add(q_idx)
+            for p_idx, q_set in t25_by_p.items():
+                need_by_chunk[p_idx // 16][p_idx % 16].update(q_set)
+
+            rle_lookup: dict[tuple[int, int], dict] = {}
+            rescored_lookup: dict[tuple[int, int], float] = {}
+            for ci_idx, (s_off, out_c, probs_c, boxes_c) in enumerate(chunk_outs):
+                if ci_idx not in need_by_chunk:
+                    continue
+                loc_bis = sorted(need_by_chunk[ci_idx].keys())
+                seg_c = model.decode_concept_masks(cfpn, out_c, prompt_indices=loc_bis)["pred_masks"]
+                hm, wm = seg_c.shape[-2], seg_c.shape[-1]
+                vh_m = max(1, min(hm, int(round(nh * hm / s_f))))
+                vw_m = max(1, min(wm, int(round(nw * wm / s_f))))
+                for li, loc_bi in enumerate(loc_bis):
+                    p_idx = s_off + loc_bi
+                    cid = cats[p_idx]["id"]
+                    qs = sorted(need_by_chunk[ci_idx][loc_bi])
+                    q_t = torch.tensor(qs, dtype=torch.long, device=device)
+                    logits_q = seg_c[li, q_t]
+                    masks_bin = unpad_mask_logits(logits_q, nh, nw, h, w, img_size=model.img_size)
+                    t25_set = t25_by_p.get(p_idx, set())
+                    b_orig = boxes_lb_to_orig_xyxy(boxes_c[loc_bi, q_t], nh, nw, h, w, img_size=model.img_size) if t25_set else None
+                    for j, qi in enumerate(qs):
+                        rle = _encode_mask_rle(masks_bin[j])
+                        rle_lookup[(p_idx, qi)] = rle
+                        sc_q = float(probs_c[loc_bi, qi].item())
+                        rescored_lookup[(p_idx, qi)] = compute_mask_rescored_confidence(sc_q, logits_q[j, :vh_m, :vw_m])
+                        if qi in t25_set and b_orig is not None:
+                            x1, y1, x2, y2 = b_orig[j].tolist()
+                            det_t25.append({"image_id": img_id, "category_id": cid, "bbox": [x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)], "score": sc_q})
+                            seg_t25.append({"image_id": img_id, "category_id": cid, "segmentation": rle, "score": sc_q})
+
+        for sc, p_idx, q_idx, cid, _ in top100:
+            rle = rle_lookup[(p_idx, q_idx)]
+            seg_ranked.append({"image_id": img_id, "category_id": cid, "segmentation": rle, "score": sc})
+            seg_ranked_rescored.append({"image_id": img_id, "category_id": cid, "segmentation": rle, "score": rescored_lookup[(p_idx, q_idx)]})
+
+        # 2. Exact `Part B` 1-Box Exemplar & 1-Click Find-All across all category groups in `val2017[:500]`
+        anns = [a for a in coco_gt.loadAnns(coco_gt.getAnnIds(imgIds=[img_id])) if not a.get("iscrowd", 0)]
+        cat_insts: dict[int, list[tuple[int, np.ndarray, np.ndarray]]] = {}
+        for a in anns:
+            m = decode_any_coco_seg(a.get("segmentation"), h, w)
+            if m is None or int(m.sum()) < 36:
+                continue
+            bx, by, bw, bh = a["bbox"]
+            if bw < 4 or bh < 4:
+                continue
+            cat_insts.setdefault(a["category_id"], []).append((int(m.sum()), m, np.array([bx, by, bx + bw, by + bh], dtype=np.float32)))
+
+        sx, sy = float(nw) / max(1, w), float(nh) / max(1, h)
+        if cat_insts:
+            def _to_cxcywh_lb(b_xyxy: np.ndarray) -> list[float]:
+                x1n, x2n = (float(b_xyxy[0]) * sx) / s_f, (float(b_xyxy[2]) * sx) / s_f
+                y1n, y2n = (float(b_xyxy[1]) * sy) / s_f, (float(b_xyxy[3]) * sy) / s_f
+                return [0.5 * (x1n + x2n), 0.5 * (y1n + y2n), max(1e-4, x2n - x1n), max(1e-4, y2n - y1n)]
+
+            cat_records = []
+            box_batch_list = []
+            for _, inst_list in cat_insts.items():
+                inst_list.sort(key=lambda z: z[0], reverse=True)
+                _, seed_gt, seed_xyxy = inst_list[0]
+                gt_union = np.logical_or.reduce([z[1] for z in inst_list])
+                is_multi = len(inst_list) >= 2
+                gt_others = np.logical_or.reduce([z[1] for z in inst_list[1:]]) if is_multi else None
+
+                c_pt, c_lb = InteractiveClicker(seed_gt).make_next_click(None)
+                p1_lb = torch.tensor([[[float(c_pt[0, 0]) * sx, float(c_pt[0, 1]) * sy]]], device=device, dtype=torch.float32)
+                l1_lb = torch.tensor([[int(c_lb[0])]], device=device, dtype=torch.int64)
+                with torch.inference_mode(), _autocast(device, amp_dtype):
+                    m1_c, i1_c = model.decode_interactive(emb2, hr_feats, points=(p1_lb, l1_lb), multimask_output=True)
+                best_c = int(i1_c[0].argmax().item())
+                m_stu_seed = unpad_mask_logits(m1_c[0, best_c : best_c + 1], nh, nw, h, w, img_size=model.img_size)[0]
+                b_stu_seed = mask_to_bbox_xyxy(m_stu_seed)
+                if b_stu_seed is None:
+                    x0, y0 = float(c_pt[0, 0]), float(c_pt[0, 1])
+                    b_stu_seed = np.array([max(0.0, x0 - 8.0), max(0.0, y0 - 8.0), min(float(w), x0 + 8.0), min(float(h), y0 + 8.0)], dtype=np.float32)
+
+                box_batch_list.append(_to_cxcywh_lb(seed_xyxy))
+                box_batch_list.append(_to_cxcywh_lb(b_stu_seed))
+                cat_records.append((seed_gt, gt_union, is_multi, gt_others, m_stu_seed))
+
+            ex_unions: list[tuple[np.ndarray, np.ndarray]] = []
+            with torch.inference_mode(), _autocast(device, amp_dtype):
+                for s_ex in range(0, len(box_batch_list), 16):
+                    b_chunk = box_batch_list[s_ex : s_ex + 16]
+                    n_ex = len(b_chunk)
+                    ex_c = torch.tensor([b_chunk], device=device, dtype=torch.float32)
+                    oe_chunk, _ = model.forward_grounding(
+                        cfpn,
+                        vf.expand(-1, n_ex, -1),
+                        vm.expand(n_ex, -1),
+                        valid_hw56=hw56,
+                        boxes_cxcywh=ex_c,
+                        box_labels=torch.ones((1, n_ex), dtype=torch.long, device=device),
+                    )
+                    _, _, pe_chunk, _ = unpack_grounding_outputs(oe_chunk)
+                    pos_bi = [bi for bi in range(n_ex) if bool((pe_chunk[bi] > 0.35).any().item())]
+                    seg_by_bi: dict[int, torch.Tensor] = {}
+                    if pos_bi:
+                        seg_ex = model.decode_concept_masks(cfpn, oe_chunk, prompt_indices=pos_bi)["pred_masks"]
+                        for li, bi in enumerate(pos_bi):
+                            seg_by_bi[bi] = seg_ex[li]
+                    for bi in range(n_ex):
+                        if bi not in seg_by_bi:
+                            z = np.zeros((h, w), dtype=bool)
+                            ex_unions.append((z, z))
+                            continue
+                        pr_p = pe_chunk[bi]
+                        k_i = torch.nonzero(pr_p > 0.35, as_tuple=False).squeeze(-1)
+                        if len(k_i) > 25:
+                            k_i = k_i[torch.topk(pr_p[k_i], 25).indices]
+                        mb = unpad_mask_logits(seg_by_bi[bi][k_i], nh, nw, h, w, img_size=model.img_size)
+                        sc_i = pr_p[k_i].cpu().numpy()
+                        u35 = mb.any(axis=0)
+                        u50 = mb[sc_i > 0.50].any(axis=0) if (sc_i > 0.50).any() else np.zeros((h, w), dtype=bool)
+                        ex_unions.append((u50, u35))
+
+            for ci, (seed_gt, gt_union, is_multi, gt_others, m_stu_seed) in enumerate(cat_records):
+                ex_u50, ex_u35 = ex_unions[2 * ci]
+                cf_u50_raw, cf_u35_raw = ex_unions[2 * ci + 1]
+                for tau, u_ex, u_cf in ((0.50, ex_u50, np.logical_or(cf_u50_raw, m_stu_seed)), (0.35, ex_u35, np.logical_or(cf_u35_raw, m_stu_seed))):
+                    for st_d, pm_u in ((ex_stats[tau], u_ex), (cfa_stats[tau], u_cf)):
+                        st_d["all"].append(compute_iou(pm_u, gt_union))
+                        if is_multi and gt_others is not None and gt_others.any():
+                            st_d["multi"].append(compute_iou(pm_u, gt_union))
+                            ns = compute_iou(pm_u & (~seed_gt), gt_others)
+                            st_d["non_seed"].append(ns)
+                            st_d["rec50"].append(100.0 if ns >= 50.0 else 0.0)
+
+    def _pack_ex(st: dict) -> dict:
+        return {
+            f"t{tau:.2f}": {
+                "num_prompts": len(d["all"]),
+                "all_union_mIoU": round(float(np.mean(d["all"])), 2) if d["all"] else 0.0,
+                "multi_union_mIoU": round(float(np.mean(d["multi"])), 2) if d["multi"] else 0.0,
+                "non_seed_discovery_mIoU": round(float(np.mean(d["non_seed"])), 2) if d["non_seed"] else 0.0,
+                "non_seed_R50": round(float(np.mean(d["rec50"])), 2) if d["rec50"] else 0.0,
+            }
+            for tau, d in st.items()
+        }
+
+    ex_out = _pack_ex(ex_stats)
+    cfa_out = _pack_ex(cfa_stats)
+    return {
+        "det": run_coco_eval(coco_gt, det_t25, "bbox", img_ids),
+        "seg": run_coco_eval(coco_gt, seg_t25, "segm", img_ids),
+        "det_ranked_top100": run_coco_eval(coco_gt, det_ranked, "bbox", img_ids),
+        "seg_ranked_top100": run_coco_eval(coco_gt, seg_ranked, "segm", img_ids),
+        "seg_ranked_top100_rescored": run_coco_eval(coco_gt, seg_ranked_rescored, "segm", img_ids),
+        "exemplar_500": ex_out,
+        "one_click_findall_500": cfa_out,
+        "exemplar_mIoU_t50": ex_out["t0.50"]["all_union_mIoU"],
+        "one_click_findall_mIoU_t50": cfa_out["t0.50"]["all_union_mIoU"],
+    }
+
+
+def eval_lvis_subset(
+    model: SAM3StudentModel,
+    data_dir: Path,
+    reader: LazyZipReader,
+    tokenizer,
+    device: str,
+    amp_dtype: torch.dtype,
+) -> dict[str, Any]:
+    """Exact `lvis_v1_val2017_300img` (`Random(42)` stratified 300 imgs, `1,253` queries) segmentation mask union mIoU."""
+    lvis_path = data_dir / "datasets" / "annotations" / "lvis_v1_val.json"
+    val_zip_path = data_dir / "datasets" / "val2017.zip"
+    if not lvis_path.exists() or not val_zip_path.exists():
+        return {}
+    lvis = json.loads(lvis_path.read_text())
+    va_names = set(zipfile.ZipFile(val_zip_path).namelist())
+    cat_meta = {c["id"]: {"prompt": c["name"].replace("_", " "), "freq": c["frequency"]} for c in lvis["categories"]}
+    im2anns: dict[int, list[dict]] = defaultdict(list)
+    for a in lvis["annotations"]:
+        im2anns[a["image_id"]].append(a)
+
+    valid_imgs, has_rare = [], []
+    for im in lvis["images"]:
+        fn = "val2017/" + im["coco_url"].split("/")[-1]
+        if fn in va_names and im["id"] in im2anns:
+            if any(cat_meta[a["category_id"]]["freq"] == "r" for a in im2anns[im["id"]]):
+                has_rare.append((im, fn))
+            else:
+                valid_imgs.append((im, fn))
+
+    rng = random.Random(42)
+    rng.shuffle(has_rare)
+    rng.shuffle(valid_imgs)
+    eval_imgs = (has_rare[:150] + valid_imgs[: (300 - min(150, len(has_rare)))])[:300]
+
+    needed_cids = sorted({a["category_id"] for im, _ in eval_imgs for a in im2anns[im["id"]]})
+    txt_map: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    with torch.inference_mode(), _autocast(device, amp_dtype):
+        for s in range(0, len(needed_cids), 64):
+            c_sub = needed_cids[s : s + 64]
+            tok = tokenizer([cat_meta[c]["prompt"] for c in c_sub], context_length=32).to(device)
+            lf, lm = model.text_encoder.forward_tokens(tok)
+            for j, c in enumerate(c_sub):
+                txt_map[c] = (lf[:, j : j + 1], lm[j : j + 1])
+
+    stats = {tau: {"all": [], "r": [], "c": [], "f": [], "rec50": []} for tau in (0.35, 0.50)}
+    for im, fn in eval_imgs:
+        rgb = reader.read_rgb(fn)
+        h, w = rgb.shape[:2]
+        cat_gt: dict[int, np.ndarray] = {}
+        for a in im2anns[im["id"]]:
+            m = decode_any_coco_seg(a.get("segmentation"), h, w)
+            if m is not None and m.any():
+                cid = a["category_id"]
+                cat_gt[cid] = m if cid not in cat_gt else (cat_gt[cid] | m)
+        if not cat_gt:
+            continue
+        cids_im = sorted(cat_gt.keys())
+        x_s, (nh, nw), _ = preprocess_letterbox(rgb, img_size=model.img_size)
+        x_s = x_s.unsqueeze(0).to(device)
+        hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
+        with torch.inference_mode(), _autocast(device, amp_dtype):
+            cfpn, _, _ = model.encode_vision(x_s)
+            for s in range(0, len(cids_im), 16):
+                c_chunk = cids_im[s : s + 16]
+                lf_im = torch.cat([txt_map[c][0] for c in c_chunk], dim=1)
+                lm_im = torch.cat([txt_map[c][1] for c in c_chunk], dim=0)
+                out, _ = model.forward_grounding(cfpn, lf_im, lm_im, valid_hw56=hw56)
+                _, _, probs, _ = unpack_grounding_outputs(out)
+                pos_bi = [bi for bi in range(len(c_chunk)) if bool((probs[bi] > 0.35).any().item())]
+                seg_by_bi: dict[int, torch.Tensor] = {}
+                if pos_bi:
+                    seg_out = model.decode_concept_masks(cfpn, out, prompt_indices=pos_bi)["pred_masks"]
+                    for li, bi in enumerate(pos_bi):
+                        seg_by_bi[bi] = seg_out[li]
+
+                for bi, cid in enumerate(c_chunk):
+                    gt_u = cat_gt[cid]
+                    fr = cat_meta[cid]["freq"]
+                    if bi in seg_by_bi:
+                        k_i = torch.nonzero(probs[bi] > 0.35, as_tuple=False).squeeze(-1)
+                        if len(k_i) > 25:
+                            k_i = k_i[torch.topk(probs[bi, k_i], 25).indices]
+                        mb = unpad_mask_logits(seg_by_bi[bi][k_i], nh, nw, h, w, img_size=model.img_size)
+                        sc_i = probs[bi, k_i].cpu().numpy()
+                        u35 = mb.any(axis=0)
+                        u50 = mb[sc_i > 0.50].any(axis=0) if (sc_i > 0.50).any() else np.zeros((h, w), dtype=bool)
+                    else:
+                        u35 = np.zeros((h, w), dtype=bool)
+                        u50 = u35
+                    for tau, um in ((0.35, u35), (0.50, u50)):
+                        iou_v = compute_iou(um, gt_u)
+                        stats[tau]["all"].append(iou_v)
+                        stats[tau][fr].append(iou_v)
+                        stats[tau]["rec50"].append(100.0 if iou_v >= 50.0 else 0.0)
+
+    return {
+        f"t{tau:.2f}": {
+            "overall_mIoU": round(float(np.mean(d["all"])), 2) if d["all"] else 0.0,
+            "rare_mIoU": round(float(np.mean(d["r"])), 2) if d["r"] else 0.0,
+            "common_mIoU": round(float(np.mean(d["c"])), 2) if d["c"] else 0.0,
+            "frequent_mIoU": round(float(np.mean(d["f"])), 2) if d["f"] else 0.0,
+            "recall_at_50": round(float(np.mean(d["rec50"])), 2) if d["rec50"] else 0.0,
+            "counts": {"all": len(d["all"]), "r": len(d["r"]), "c": len(d["c"]), "f": len(d["f"])},
+        }
+        for tau, d in stats.items()
+    }
+
+
+def eval_refcoco(
+    model: SAM3StudentModel,
+    data_dir: Path,
+    tokenizer,
+    device: str,
+    amp_dtype: torch.dtype,
+    max_refs: int = 500,
+) -> dict[str, Any]:
+    """Exact `refcoco_val_500refs` (`Random(42)` shuffled 500 val refs) segmentation mask `top1_mIoU`, `cIoU`, `Pr50`."""
+    rp = data_dir / "datasets" / "refcoco" / "refcoco" / "refs(unc).p"
+    inst_p = data_dir / "datasets" / "refcoco" / "refcoco" / "instances.json"
+    tr_zip = data_dir / "datasets" / "train2017.zip"
+    if not rp.exists() or not inst_p.exists() or not tr_zip.exists():
+        return {}
+    with open(rp, "rb") as f:
+        refs = pickle.load(f)
+    ref_inst = json.loads(inst_p.read_text())
+    ann_by_id = {a["id"]: a for a in ref_inst["annotations"]}
+    tr_reader = LazyZipReader(str(tr_zip))
+
+    val_refs = [r for r in refs if r["split"] == "val" and r["ann_id"] in ann_by_id and r.get("sentences")]
+    random.Random(42).shuffle(val_refs)
+    eval_refs = val_refs[:max_refs]
+    refs_by_img: dict[int, list[tuple[str, dict]]] = defaultdict(list)
+    for r in eval_refs:
+        refs_by_img[r["image_id"]].append((r["sentences"][0]["sent"].strip().lower(), ann_by_id[r["ann_id"]]))
+
+    top1_ious, u35_ious = [], []
+    top1_inter, top1_union = 0.0, 0.0
+    for img_id, q_list in refs_by_img.items():
+        rgb = tr_reader.read_rgb(f"train2017/{img_id:012d}.jpg")
+        h, w = rgb.shape[:2]
+        x_s, (nh, nw), _ = preprocess_letterbox(rgb, img_size=model.img_size)
+        x_s = x_s.unsqueeze(0).to(device)
+        hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
+        with torch.inference_mode(), _autocast(device, amp_dtype):
+            cfpn, _, _ = model.encode_vision(x_s)
+            for s in range(0, len(q_list), 16):
+                q_chunk = q_list[s : s + 16]
+                sents = [q[0] for q in q_chunk]
+                gts = [decode_any_coco_seg(q[1].get("segmentation"), h, w) for q in q_chunk]
+                tok = tokenizer(sents, context_length=32).to(device)
+                lf, lm = model.text_encoder.forward_tokens(tok)
+                out, _ = model.forward_grounding(cfpn, lf, lm, valid_hw56=hw56)
+                _, _, probs, _ = unpack_grounding_outputs(out)
+                valid_bi = [bi for bi, gm in enumerate(gts) if gm is not None and gm.any()]
+                if not valid_bi:
+                    continue
+                seg_out = model.decode_concept_masks(cfpn, out, prompt_indices=valid_bi)["pred_masks"]
+                for li, bi in enumerate(valid_bi):
+                    gt_m = gts[bi]
+                    top_i = int(probs[bi].argmax().item())
+                    k35_idx = torch.nonzero(probs[bi] > 0.35, as_tuple=False).squeeze(-1)
+                    if len(k35_idx) > 15:
+                        k35_idx = k35_idx[torch.topk(probs[bi, k35_idx], 15).indices]
+                    q_ids = sorted(set(k35_idx.tolist()) | {top_i})
+                    q_t = torch.tensor(q_ids, device=device, dtype=torch.long)
+                    mb = unpad_mask_logits(seg_out[li, q_t], nh, nw, h, w, img_size=model.img_size)
+                    top_pos = q_ids.index(top_i)
+                    m_top = mb[top_pos]
+                    sc_sub = probs[bi, q_t].cpu().numpy()
+                    m_u35 = mb[sc_sub > 0.35].any(axis=0) if (sc_sub > 0.35).any() else m_top
+                    top1_ious.append(compute_iou(m_top, gt_m))
+                    top1_inter += float(np.logical_and(m_top, gt_m).sum())
+                    top1_union += float(np.logical_or(m_top, gt_m).sum())
+                    u35_ious.append(compute_iou(m_u35, gt_m))
+
+    return {
+        "num_refs": len(top1_ious),
+        "top1_mIoU": round(float(np.mean(top1_ious)), 2) if top1_ious else 0.0,
+        "top1_cIoU": round(100.0 * top1_inter / max(1.0, top1_union), 2),
+        "top1_Pr50": round(float(np.mean([100.0 if v >= 50.0 else 0.0 for v in top1_ious])), 2) if top1_ious else 0.0,
+        "union_t35_mIoU": round(float(np.mean(u35_ious)), 2) if u35_ious else 0.0,
+    }
+
+
+def eval_saco_split(
+    model: SAM3StudentModel,
+    tokenizer,
+    saco_dir: Path,
+    split_name: str,
+    img_subdir: str,
+    device: str,
+    amp_dtype: torch.dtype,
+    score_cutoff: float = 0.25,
+    eval_thresholds: tuple[float, ...] = (0.50,),
+) -> dict[str, Any]:
+    from sam3.eval.cgf1_eval import CGF1Evaluator
+
+    gt_paths = [str(saco_dir / "annotations" / f"{split_name}_{t}.json") for t in ("a", "b", "c")]
+    gt_a = json.loads(Path(gt_paths[0]).read_text())
+    by_file: dict[str, list[dict]] = defaultdict(list)
+    for im in gt_a["images"]:
+        by_file[im["file_name"]].append(im)
+
+    img_root = saco_dir / "images" / img_subdir
+    preds: list[dict] = []
+    txt_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _get_txt(phrases: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
+        missing = [p for p in dict.fromkeys(phrases) if p not in txt_cache]
+        if missing:
+            tok = tokenizer(missing, context_length=32).to(device)
+            sf, sm = model.text_encoder.forward_tokens(tok)
+            for i, p in enumerate(missing):
+                txt_cache[p] = (sf[:, i : i + 1], sm[i : i + 1])
+        return torch.cat([txt_cache[p][0] for p in phrases], dim=1), torch.cat([txt_cache[p][1] for p in phrases], dim=0)
+
+    for fname, entries in by_file.items():
+        img_path = img_root / fname
+        if not img_path.exists():
+            continue
+        rgb = np.asarray(Image.open(img_path).convert("RGB"), dtype=np.uint8)
+        x_s, (nh, nw), _ = preprocess_letterbox(rgb, img_size=model.img_size)
+        x_s = x_s.unsqueeze(0).to(device)
+        hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
+        with torch.inference_mode(), _autocast(device, amp_dtype):
+            cfpn, _, _ = model.encode_vision(x_s)
+            for s in range(0, len(entries), 16):
+                chunk = entries[s : s + 16]
+                lf, lm = _get_txt([e["text_input"] for e in chunk])
+                out, _ = model.forward_grounding(cfpn, lf, lm, valid_hw56=hw56)
+                _, _, probs, _ = unpack_grounding_outputs(out)
+                pos_bi = [bi for bi in range(len(chunk)) if bool((probs[bi] >= score_cutoff).any().item())]
+                if not pos_bi:
+                    continue
+                seg_out = model.decode_concept_masks(cfpn, out, prompt_indices=pos_bi)
+                for li, bi in enumerate(pos_bi):
+                    entry = chunk[bi]
+                    eh, ew = int(entry["height"]), int(entry["width"])
+                    k_idx = torch.nonzero(probs[bi] >= score_cutoff, as_tuple=False).squeeze(-1)
+                    if len(k_idx) > 25:
+                        k_idx = k_idx[torch.topk(probs[bi, k_idx], 25).indices]
+                    masks_bin = unpad_mask_logits(seg_out["pred_masks"][li, k_idx], nh, nw, eh, ew, img_size=model.img_size)
+                    for j, qi in enumerate(k_idx.tolist()):
+                        rle = _encode_mask_rle(masks_bin[j])
+                        preds.append({
+                            "image_id": entry["id"],
+                            "category_id": 1,
+                            "bbox": [float(v) for v in mask_utils.toBbox(rle).tolist()],
+                            "segmentation": rle,
+                            "score": float(probs[bi, qi].item()),
+                        })
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tf:
+        json.dump(preds, tf)
+        pred_file = tf.name
+    try:
+        by_thr = {}
+        for thr in eval_thresholds:
+            ev = CGF1Evaluator(gt_path=gt_paths, iou_type="segm", verbose=False)
+            for ce in ev.coco_evals:
+                ce.threshold = float(thr)
+            res = ev.evaluate(pred_file)
+            by_thr[f"t{thr:.2f}"] = {
+                "cgF1": round(res.get("cgF1_eval_segm_cgF1", 0.0) * 100.0, 2),
+                "cgF1_50": round(res.get("cgF1_eval_segm_cgF1@0.5", 0.0) * 100.0, 2),
+                "pos_micro_F1": round(res.get("cgF1_eval_segm_positive_micro_F1", 0.0) * 100.0, 2),
+                "pos_macro_F1": round(res.get("cgF1_eval_segm_positive_macro_F1", 0.0) * 100.0, 2),
+                "IL_MCC": round(res.get("cgF1_eval_segm_IL_MCC", 0.0) * 100.0, 2),
+                "IL_FPR": round(res.get("cgF1_eval_segm_IL_FPR", 0.0) * 100.0, 2),
+            }
+    finally:
+        os.unlink(pred_file)
+    t50 = by_thr.get("t0.50", next(iter(by_thr.values())))
+    out_s: dict[str, Any] = {"n_unique_imgs": len(by_file), "n_pairs": len(gt_a["images"]), "n_preds": len(preds), **t50}
+    if len(by_thr) > 1:
+        out_s["by_threshold"] = by_thr
+    return out_s
+
+
+def bench_latency(model: SAM3StudentModel, tokenizer, device: str, amp_dtype: torch.dtype, runs: int = 25) -> dict[str, Any]:
+    x = torch.randn(1, 3, model.img_size, model.img_size, device=device)
+    tok = tokenizer(["person"], context_length=32).to(device)
+    mid = float(model.img_size) * 0.5
+    pt = (torch.tensor([[[mid, mid]]], device=device), torch.ones((1, 1), device=device, dtype=torch.int64))
+    hw56 = [(max(1, round(model.grid_size * 0.75)), model.grid_size)]
+
+    def _sync():
+        if device == "cuda":
+            torch.cuda.synchronize()
+        elif device == "mps" and hasattr(torch, "mps"):
+            torch.mps.synchronize()
+
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+
+    with torch.inference_mode(), _autocast(device, amp_dtype):
+        for _ in range(5):
+            cfpn, emb2, hrs = model.encode_vision(x)
+            lf, lm = model.text_encoder.forward_tokens(tok)
+            out, _ = model.forward_grounding(cfpn, lf, lm, valid_hw56=hw56)
+            model.decode_concept_masks(cfpn, out, prompt_indices=[0])
+            model.decode_interactive(emb2, hrs, points=pt, multimask_output=True)
+        _sync()
+
+        def _t(fn):
+            t0 = time.perf_counter()
+            for _ in range(runs):
+                fn()
+            _sync()
+            return round((time.perf_counter() - t0) * 1000.0 / runs, 2)
+
+        t_vis_int = _t(lambda: model.encode_vision_interactive(x))
+        t_vis = _t(lambda: model.encode_vision(x))
+        t_txt = _t(lambda: model.text_encoder.forward_tokens(tok))
+        t_grd = _t(lambda: model.forward_grounding([cfpn[-1]], lf, lm, valid_hw56=hw56))
+        t_cseg = _t(lambda: model.decode_concept_masks(cfpn, out, prompt_indices=[0]))
+        t_idec = _t(lambda: model.decode_interactive(emb2, hrs, points=pt, multimask_output=True))
+        # UniversalSegmentationHead decodes ALL 200 queries in O(1); slice K=1..100 to verify constant latency!
+        many_obj = {f"K={k}": _t(lambda k=k: model.decode_concept_masks(cfpn, out, prompt_indices=[0])["pred_masks"][:, :k]) for k in (1, 10, 50, 100)}
+
+    return {
+        "device": torch.cuda.get_device_name(0) if device == "cuda" else device,
+        "amp_dtype": str(amp_dtype).replace("torch.", ""),
+        "encode_vision_interactive_ms": t_vis_int,
+        "encode_vision_full_ms": t_vis,
+        "text_encoder_ms": t_txt,
+        "detr_grounding_ms": t_grd,
+        "concept_seg_head_200q_ms": t_cseg,
+        "interactive_decoder_ms": t_idec,
+        "many_object_concept_mask_ms": many_obj,
+        "interactive_total_ms": round(t_vis_int + t_idec, 2),
+        "text_total_ms": round(t_vis + t_txt + t_grd + t_cseg, 2),
+        "peak_vram_mb": round(torch.cuda.max_memory_allocated() / (1024 ** 2), 1) if device == "cuda" else 0.0,
+    }
+
+
+def run_dev_eval(model: SAM3StudentModel, tokenizer, data_dir: Path, saco_dir: Path, device: str, amp_dtype: torch.dtype) -> dict[str, Any]:
+    coco_gt = COCO(str(data_dir / "datasets" / "annotations" / "instances_val2017.json"))
+    cats = coco_gt.loadCats(coco_gt.getCatIds())
+    cat_names = [c["name"] for c in cats]
+    cat_by_id = {c["id"]: c["name"] for c in cats}
+    all_ids = sorted(coco_gt.getImgIds())
+    test_500_files = {coco_gt.loadImgs([i])[0]["file_name"] for i in all_ids[:500]}
+    dev_ids = all_ids[4500:4600]
+    assert set(dev_ids).isdisjoint(set(all_ids[:500])), "dev_ids must be strictly disjoint from COCO-500 test split"
+    reader = LazyZipReader(str(data_dir / "datasets" / "val2017.zip"))
+
+    with torch.inference_mode(), _autocast(device, amp_dtype):
+        sf_all, sm_all = model.text_encoder.forward_tokens(tokenizer(cat_names, context_length=32).to(device))
+        vf, vm = model.text_encoder.forward_tokens(tokenizer(["visual"], context_length=32).to(device))
+
+    rng = random.Random(77)
+    pos_ious, pos_hit50, pos_pres, neg_fp35, neg_pres, ex_ious = [], [], [], [], [], []
+    det_ranked, seg_ranked, seg_ranked_rescored = [], [], []
+    s_f = float(model.img_size)
+
+    for img_id in dev_ids:
+        im_info = coco_gt.loadImgs([img_id])[0]
+        anns = [a for a in coco_gt.loadAnns(coco_gt.getAnnIds(imgIds=[img_id])) if a.get("iscrowd", 0) == 0]
+        if not anns:
+            continue
+        gt_by_cat: dict[str, list[dict]] = defaultdict(list)
+        for a in anns:
+            gt_by_cat[cat_by_id[a["category_id"]]].append(a)
+        pos_cats = list(gt_by_cat.keys())[:3]
+        neg_cats = rng.sample([c for c in cat_names if c not in gt_by_cat], k=3)
+        rgb = reader.read_rgb(f"val2017/{im_info['file_name']}")
+        h, w = rgb.shape[:2]
+        x_s, (nh, nw), _ = preprocess_letterbox(rgb, img_size=model.img_size)
+        x_s = x_s.unsqueeze(0).to(device)
+        hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
+
+        img_cand = []
+        chunk_outs = []
+        with torch.inference_mode(), _autocast(device, amp_dtype):
+            cfpn, _, _ = model.encode_vision(x_s)
+            for s in range(0, len(cats), 16):
+                e = min(len(cats), s + 16)
+                out, _ = model.forward_grounding(cfpn, sf_all[:, s:e], sm_all[s:e], valid_hw56=hw56)
+                pres, _, probs, bx = unpack_grounding_outputs(out)
+                chunk_outs.append((s, out, probs))
+                for bi in range(e - s):
+                    p_idx = s + bi
+                    cname, cid = cats[p_idx]["name"], cats[p_idx]["id"]
+                    top_v, top_i = torch.topk(probs[bi], k=20)
+                    b_top = boxes_lb_to_orig_xyxy(bx[bi, top_i], nh, nw, h, w, img_size=model.img_size)
+                    for j in range(20):
+                        x1, y1, x2, y2 = b_top[j].tolist()
+                        img_cand.append((float(top_v[j].item()), p_idx, int(top_i[j].item()), cid, [x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)]))
+                    if cname in pos_cats:
+                        k = probs[bi] > 0.35
+                        b_k = boxes_lb_to_orig_xyxy(bx[bi, k], nh, nw, h, w, img_size=model.img_size) if k.any() else np.zeros((0, 4))
+                        iou = float(boxes_xyxy_to_gt_ious(b_k, [a["bbox"] for a in gt_by_cat[cname]]).max()) if len(b_k) > 0 else 0.0
+                        pos_ious.append(iou)
+                        pos_hit50.append(1.0 if iou >= 0.5 else 0.0)
+                        pos_pres.append(float(pres[bi].item()))
+                    elif cname in neg_cats:
+                        neg_fp35.append(1.0 if (probs[bi] > 0.35).any().item() else 0.0)
+                        neg_pres.append(float(pres[bi].item()))
+
+            img_cand.sort(key=lambda z: z[0], reverse=True)
+            top100 = img_cand[:100]
+            need_by_chunk: dict[int, dict[int, set[int]]] = defaultdict(lambda: defaultdict(set))
+            for sc, p_idx, q_idx, cid, bbox in top100:
+                det_ranked.append({"image_id": img_id, "category_id": cid, "bbox": bbox, "score": sc})
+                need_by_chunk[p_idx // 16][p_idx % 16].add(q_idx)
+
+            rle_map: dict[tuple[int, int], dict] = {}
+            rescored_map: dict[tuple[int, int], float] = {}
+            for ci_idx, (s_off, out_c, probs_c) in enumerate(chunk_outs):
+                if ci_idx not in need_by_chunk:
+                    continue
+                loc_bis = sorted(need_by_chunk[ci_idx].keys())
+                seg_c = model.decode_concept_masks(cfpn, out_c, prompt_indices=loc_bis)["pred_masks"]
+                hm, wm = seg_c.shape[-2], seg_c.shape[-1]
+                vh_m = max(1, min(hm, int(round(nh * hm / s_f))))
+                vw_m = max(1, min(wm, int(round(nw * wm / s_f))))
+                for li, loc_bi in enumerate(loc_bis):
+                    p_idx = s_off + loc_bi
+                    qs = sorted(need_by_chunk[ci_idx][loc_bi])
+                    q_t = torch.tensor(qs, dtype=torch.long, device=device)
+                    logits_q = seg_c[li, q_t]
+                    mb = unpad_mask_logits(logits_q, nh, nw, h, w, img_size=model.img_size)
+                    for j, qi in enumerate(qs):
+                        rle_map[(p_idx, qi)] = _encode_mask_rle(mb[j])
+                        rescored_map[(p_idx, qi)] = compute_mask_rescored_confidence(
+                            float(probs_c[loc_bi, qi].item()), logits_q[j, :vh_m, :vw_m]
+                        )
+            for sc, p_idx, q_idx, cid, _ in top100:
+                rle = rle_map[(p_idx, q_idx)]
+                seg_ranked.append({"image_id": img_id, "category_id": cid, "segmentation": rle, "score": sc})
+                seg_ranked_rescored.append({"image_id": img_id, "category_id": cid, "segmentation": rle, "score": rescored_map[(p_idx, q_idx)]})
+
+            a0 = anns[0]
+            sx, sy = float(nw) / max(1, w), float(nh) / max(1, h)
+            gx, gy, gw, gh = a0["bbox"]
+            ex_box = torch.tensor([[[(gx + 0.5 * gw) * sx / s_f, (gy + 0.5 * gh) * sy / s_f, max(1e-3, gw * sx / s_f), max(1e-3, gh * sy / s_f)]]], device=device)
+            oe, _ = model.forward_grounding([cfpn[-1]], vf, vm, valid_hw56=hw56, boxes_cxcywh=ex_box, box_labels=torch.ones((1, 1), dtype=torch.long, device=device))
+            _, _, pe_all, bxe_all = unpack_grounding_outputs(oe)
+            ke = pe_all[0] > 0.30
+            same_gt = [a["bbox"] for a in anns if a["category_id"] == a0["category_id"]]
+            b_ex = boxes_lb_to_orig_xyxy(bxe_all[0, ke], nh, nw, h, w, img_size=model.img_size) if ke.any() else np.zeros((0, 4))
+            ex_ious.append(float(boxes_xyxy_to_gt_ious(b_ex, same_gt).max()) if len(b_ex) > 0 else 0.0)
+
+    lvis_dev = {}
+    lvis_path = data_dir / "datasets" / "annotations" / "lvis_v1_val.json"
+    if lvis_path.exists():
+        lvis = json.loads(lvis_path.read_text())
+        cat_lvis = {c["id"]: c for c in lvis["categories"]}
+        rare_anns = defaultdict(lambda: defaultdict(list))
+        for a in lvis["annotations"]:
+            if cat_lvis[a["category_id"]].get("frequency") == "r":
+                rare_anns[a["image_id"]][a["category_id"]].append(a["bbox"])
+        rare_imgs = [im for im in lvis["images"] if rare_anns[im["id"]] and im.get("coco_url", "").split("/")[-1] not in test_500_files][:80]
+        r_ious, r_hit50, r_pres = [], [], []
+        for im in rare_imgs:
+            fname = im.get("coco_url", "").split("/")[-1]
+            try:
+                rgb = reader.read_rgb(f"val2017/{fname}")
+            except Exception:
+                continue
+            h, w = rgb.shape[:2]
+            x_s, (nh, nw), _ = preprocess_letterbox(rgb, img_size=model.img_size)
+            x_s = x_s.unsqueeze(0).to(device)
+            hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
+            with torch.inference_mode(), _autocast(device, amp_dtype):
+                cfpn, _, _ = model.encode_vision(x_s)
+                cids = list(rare_anns[im["id"]].keys())[:2]
+                names = [cat_lvis[c]["name"].replace("_", " ") for c in cids]
+                lf, lm = model.text_encoder.forward_tokens(tokenizer(names, context_length=32).to(device))
+                out, _ = model.forward_grounding([cfpn[-1]], lf, lm, valid_hw56=hw56)
+                pres, _, probs, bx = unpack_grounding_outputs(out)
+                for bi, cid in enumerate(cids):
+                    k = probs[bi] > 0.25
+                    b_k = boxes_lb_to_orig_xyxy(bx[bi, k], nh, nw, h, w, img_size=model.img_size) if k.any() else np.zeros((0, 4))
+                    iou = float(boxes_xyxy_to_gt_ious(b_k, rare_anns[im["id"]][cid]).max()) if len(b_k) > 0 else 0.0
+                    r_ious.append(iou)
+                    r_hit50.append(1.0 if iou >= 0.5 else 0.0)
+                    r_pres.append(float(pres[bi].item()))
+        lvis_dev = {
+            "n": len(r_ious),
+            "rare_mIoU": round(float(np.mean(r_ious)) * 100.0, 2) if r_ious else 0.0,
+            "rare_recall50": round(float(np.mean(r_hit50)) * 100.0, 2) if r_hit50 else 0.0,
+            "rare_pres": round(float(np.mean(r_pres)), 3) if r_pres else 0.0,
+        }
+
+    saco_dev = {}
+    if (saco_dir / "annotations" / "sa1b_dev_a.json").exists():
+        saco_dev = eval_saco_split(model, tokenizer, saco_dir, "sa1b_dev", "sa1b", device, amp_dtype, eval_thresholds=(0.30, 0.35, 0.40, 0.45, 0.50))
+
+    int_probe = eval_interactive_coco(model, coco_gt, reader, dev_ids, device, amp_dtype, max_instances=100)
+    lat = bench_latency(model, tokenizer, device, amp_dtype, runs=15)
+
+    return {
+        "backbone": model.backbone_name,
+        "neck_variant": getattr(model, "neck_variant", "dual"),
+        "img_size": model.img_size,
+        "params_M": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
+        "coco_dev_100": {
+            "pos_mIoU": round(float(np.mean(pos_ious)) * 100.0, 2) if pos_ious else 0.0,
+            "pos_recall50": round(float(np.mean(pos_hit50)) * 100.0, 2) if pos_hit50 else 0.0,
+            "pos_pres": round(float(np.mean(pos_pres)), 3) if pos_pres else 0.0,
+            "neg_fp_rate35": round(float(np.mean(neg_fp35)) * 100.0, 2) if neg_fp35 else 0.0,
+            "neg_pres": round(float(np.mean(neg_pres)), 3) if neg_pres else 0.0,
+            "ranked_det_AP": run_coco_eval(coco_gt, det_ranked, "bbox", dev_ids),
+            "ranked_seg_AP": run_coco_eval(coco_gt, seg_ranked, "segm", dev_ids),
+            "ranked_seg_AP_rescored": run_coco_eval(coco_gt, seg_ranked_rescored, "segm", dev_ids),
+            "exemplar_box_mIoU": round(float(np.mean(ex_ious)) * 100.0, 2) if ex_ious else 0.0,
+        },
+        "lvis_rare_dev": lvis_dev,
+        "saco_sa1b_dev": saco_dev,
+        "interactive_probe_dev": int_probe,
+        "latency": lat,
+    }
+
+
+def run_full_eval(
+    model: SAM3StudentModel,
+    tokenizer,
+    data_dir: Path,
+    saco_dir: Path,
+    device: str,
+    amp_dtype: torch.dtype,
+    ckpt_path: str = "",
+    ckpt_meta: dict[str, Any] | None = None,
+    num_coco_imgs: int = 500,
+    num_interactive_imgs: int = 1000,
+    saco_out_json: str | None = None,
+) -> dict[str, Any]:
+    """Protocol-matched full benchmark suite mirroring `v2_eval_and_export.py` across all 5 prompt modes + SA-Co/Gold."""
+    t0 = time.perf_counter()
+    ck = ckpt_meta or {}
+    num_enc = int(ck.get("num_enc_layers", 6))
+    num_dec = int(ck.get("num_dec_layers", 6))
+
+    coco_gt = COCO(str(data_dir / "datasets" / "annotations" / "instances_val2017.json"))
+    all_val_ids = sorted(coco_gt.getImgIds())
+    img_ids_500 = all_val_ids[:num_coco_imgs]
+    img_ids_int = all_val_ids[:num_interactive_imgs]
+    reader = LazyZipReader(str(data_dir / "datasets" / "val2017.zip"))
+
+    results: dict[str, Any] = {
+        "model": "SAM3StudentModel",
+        "backbone": model.backbone_name,
+        "neck_variant": getattr(model, "neck_variant", "dual"),
+        "ckpt": str(ckpt_path),
+        "img_size": model.img_size,
+        "detr_layers": f"{num_enc}E/{num_dec}D",
+        "text_encoder": "12L_SVD192",
+        "num_coco_imgs": len(img_ids_500),
+        "num_interactive_imgs": len(img_ids_int),
+        "params_M": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
+    }
+
+    results["interactive_coco"] = eval_interactive_coco(model, coco_gt, reader, img_ids_int, device, amp_dtype, max_instances=None)
+    print("Interactive COCO:", results["interactive_coco"], flush=True)
+
+    results["hqseg"] = eval_hqseg(model, data_dir, device, amp_dtype)
+    print("HQSeg:", results["hqseg"], flush=True)
+
+    results["coco_concept"] = eval_coco_concept(model, coco_gt, reader, img_ids_500, tokenizer, device, amp_dtype)
+    print("COCO Concept & Exemplar:", results["coco_concept"], flush=True)
+
+    results["lvis_v1_val2017_300img"] = eval_lvis_subset(model, data_dir, reader, tokenizer, device, amp_dtype)
+    print("LVIS 300-img:", results["lvis_v1_val2017_300img"], flush=True)
+
+    results["refcoco_val_500refs"] = eval_refcoco(model, data_dir, tokenizer, device, amp_dtype)
+    print("RefCOCO 500-ref:", results["refcoco_val_500refs"], flush=True)
+
+    results["latency"] = bench_latency(model, tokenizer, device, amp_dtype, runs=30)
+    print("Latency:", results["latency"], flush=True)
+
+    if (saco_dir / "annotations").exists():
+        saco_out: dict[str, Any] = {}
+        tau_star = 0.50
+        dev_thrs = (0.25, 0.30, 0.35, 0.40, 0.45, 0.50)
+        if (saco_dir / "annotations" / "sa1b_dev_a.json").exists():
+            dev_saco = eval_saco_split(
+                model, tokenizer, saco_dir, "sa1b_dev", "sa1b", device, amp_dtype,
+                score_cutoff=0.25, eval_thresholds=dev_thrs,
+            )
+            best_k = max(dev_saco["by_threshold"].items(), key=lambda kv: kv[1]["cgF1"])[0]
+            tau_star = float(best_k[1:])
+            saco_out["sa1b_dev_calibration"] = {"selected_tau": tau_star, **dev_saco}
+            print(f"SA-Co sa1b_dev selected tau*={tau_star:.2f}:", dev_saco["by_threshold"][best_k], flush=True)
+
+        eval_thrs = (0.50,) if abs(tau_star - 0.50) < 1e-6 else (0.50, tau_star)
+        score_cut = min(0.25, tau_star)
+        for split_name, img_sub in (("sa1b_test", "sa1b"), ("attributes_test", "metaclip"), ("metaclip_test", "metaclip")):
+            if (saco_dir / "annotations" / f"{split_name}_a.json").exists():
+                saco_out[split_name] = eval_saco_split(
+                    model, tokenizer, saco_dir, split_name, img_sub, device, amp_dtype,
+                    score_cutoff=score_cut, eval_thresholds=eval_thrs,
+                )
+                print(f"SA-Co {split_name}:", saco_out[split_name], flush=True)
+        if saco_out:
+            results["saco_gold"] = saco_out
+            if saco_out_json:
+                sp = Path(saco_out_json)
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                sp.write_text(json.dumps(saco_out, indent=2) + "\n")
+
+    results["eval_seconds"] = round(time.perf_counter() - t0, 1)
+    return results
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", type=str, choices=("dev", "full"), default="dev")
+    parser.add_argument("--ckpt", type=str, required=True)
+    parser.add_argument("--tag", type=str, default="student")
+    parser.add_argument("--data_dir", type=str, default=AUTO_DATA_DIR)
+    parser.add_argument("--repos_dir", type=str, default=AUTO_REPOS_DIR)
+    parser.add_argument("--saco_dir", type=str, default=os.path.join(AUTO_DATA_DIR, "datasets/saco_gold"))
+    parser.add_argument("--override_padding_mask", type=str, choices=("auto", "on", "off"), default="auto")
+    parser.add_argument("--out_json", type=str, required=True)
+    parser.add_argument("--saco_out_json", type=str, default="")
+    parser.add_argument("--num_coco_imgs", type=int, default=500)
+    parser.add_argument("--num_interactive_imgs", type=int, default=1000)
+    args = parser.parse_args()
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    data_dir = Path(args.data_dir)
+    os.environ["HF_HOME"] = str(data_dir / "checkpoints" / "openclip_cache")
+    ensure_repo_paths(args.repos_dir)
+
+    device, amp_dtype = resolve_device_and_amp()
+    tokenizer = build_sam3_tokenizer(args.repos_dir)
+    model, ck = load_student_model(args.ckpt, repos_dir=args.repos_dir, device=device, eval_mode=True)
+    if args.override_padding_mask != "auto":
+        model.use_padding_mask = (args.override_padding_mask == "on")
+
+    if args.mode == "dev":
+        entry = run_dev_eval(model, tokenizer, data_dir, Path(args.saco_dir), device, amp_dtype)
+    else:
+        entry = run_full_eval(
+            model,
+            tokenizer,
+            data_dir,
+            Path(args.saco_dir),
+            device,
+            amp_dtype,
+            ckpt_path=args.ckpt,
+            ckpt_meta=ck,
+            num_coco_imgs=args.num_coco_imgs,
+            num_interactive_imgs=args.num_interactive_imgs,
+            saco_out_json=args.saco_out_json or None,
+        )
+    entry["ckpt"] = args.ckpt
+
+    out_p = Path(args.out_json)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    if args.mode == "dev":
+        existing = json.loads(out_p.read_text()) if out_p.exists() else {}
+        existing[args.tag] = entry
+        out_p.write_text(json.dumps(existing, indent=2) + "\n")
+    else:
+        out_p.write_text(json.dumps(entry, indent=2) + "\n")
+    print(f"=== [{args.mode}] {args.tag} ===", flush=True)
+    print(json.dumps(entry, indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    main()
