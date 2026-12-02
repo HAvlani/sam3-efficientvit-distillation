@@ -15,6 +15,7 @@ import tempfile
 import time
 import zipfile
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ from torch.utils.data import Dataset
 from model import (
     AUTO_DATA_DIR,
     AUTO_REPOS_DIR,
+    VISUAL_PROMPT_TOKENS,
     LazyZipReader,
     SAM3StudentModel,
     StandaloneCompactTextEncoder,
@@ -316,6 +318,31 @@ def apply_stability_override(
     return enabled
 
 
+def apply_encoder_layers_override(model: SAM3StudentModel, override_enc_layers: int = 0) -> int:
+    """Optionally slice `grounding_head.transformer.encoder.layers` to `N` layers (`0` keeps checkpoint depth)."""
+    n_req = int(override_enc_layers)
+    if n_req < 0:
+        raise ValueError(f"--override_enc_layers must be >= 0, got {n_req}")
+    enc = model.grounding_head.transformer.encoder
+    n_cur = len(enc.layers)
+    if n_req == 0:
+        n_eff = int(getattr(model, "num_enc_layers", n_cur))
+        model.num_enc_layers = n_eff
+        return n_eff
+    if n_req > n_cur:
+        raise ValueError(f"--override_enc_layers={n_req} exceeds checkpoint encoder depth ({n_cur})")
+    enc.layers = nn.ModuleList(list(enc.layers)[:n_req])
+    enc.num_layers = n_req
+    for idx, layer in enumerate(enc.layers):
+        if hasattr(layer, "layer_idx"):
+            layer.layer_idx = idx
+    meta_cache = getattr(enc, "_enc_meta_cache", None)
+    if isinstance(meta_cache, dict):
+        meta_cache.clear()
+    model.num_enc_layers = n_req
+    return n_req
+
+
 def apply_decoder_layers_override(model: SAM3StudentModel, override_dec_layers: int = 0) -> int:
     """Optionally slice `grounding_head.transformer.decoder.layers` to `N` layers (`0` keeps checkpoint depth)."""
     n_req = int(override_dec_layers)
@@ -341,28 +368,23 @@ def apply_decoder_layers_override(model: SAM3StudentModel, override_dec_layers: 
     return n_req
 
 
-def apply_text_ckpt_swap(
-    model: SAM3StudentModel,
-    swap_text_ckpt: str | Path,
-    device: str | torch.device | None = None,
-) -> StandaloneCompactTextEncoder:
-    """Load a standalone SVD text tower (`6L` / `12L` / looped `6Lx2`) into `model.text_encoder` cleanly."""
-    raw = torch.load(str(swap_text_ckpt), map_location="cpu", weights_only=False)
-    if isinstance(raw, dict) and isinstance(raw.get("state_dict"), dict):
+def _build_text_encoder_from_raw(raw: Any, ckpt_label: str) -> StandaloneCompactTextEncoder:
+    """Construct and load a `StandaloneCompactTextEncoder` from a standalone text or full student checkpoint dict."""
+    if isinstance(raw, Mapping) and isinstance(raw.get("state_dict"), Mapping):
         sd_raw = raw["state_dict"]
-    elif isinstance(raw, dict) and isinstance(raw.get("model"), dict):
+    elif isinstance(raw, Mapping) and isinstance(raw.get("model"), Mapping):
         sd_raw = raw["model"]
-    elif isinstance(raw, dict):
+    elif isinstance(raw, Mapping):
         sd_raw = raw
     else:
-        raise ValueError(f"Unsupported text checkpoint payload type: {type(raw)!r}")
+        raise ValueError(f"Unsupported text checkpoint payload type in {ckpt_label}: {type(raw)!r}")
 
     sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd_raw.items()}
     if "emb_u.weight" not in sd and any(k.startswith("text_encoder.") for k in sd):
         sd = {k[len("text_encoder.") :]: v for k, v in sd.items() if k.startswith("text_encoder.")}
     sd.pop("attn_mask", None)
     if "emb_u.weight" not in sd:
-        raise KeyError(f"Missing 'emb_u.weight' in --swap_text_ckpt={swap_text_ckpt}")
+        raise KeyError(f"Missing 'emb_u.weight' in {ckpt_label}")
 
     rank = int(sd["emb_u.weight"].shape[1])
     blk_idxs = [
@@ -370,12 +392,29 @@ def apply_text_ckpt_swap(
         for k in sd
         if k.startswith("transformer.resblocks.") and len(k.split(".")) > 2 and k.split(".")[2].isdigit()
     ]
-    meta = raw if isinstance(raw, dict) else {}
+    meta = raw if isinstance(raw, Mapping) else {}
     num_layers = (max(blk_idxs) + 1) if blk_idxs else int(meta.get("text_layers", meta.get("num_layers", 6)))
     if "loop_embed" in sd and sd["loop_embed"] is not None:
         num_loops = int(sd["loop_embed"].shape[0])
     else:
         num_loops = int(meta.get("text_loops", meta.get("num_loops", 1)))
+
+    te = StandaloneCompactTextEncoder(rank=rank, num_layers=num_layers, num_loops=num_loops)
+    te.load_state_dict(sd, strict=True)
+    return te
+
+
+def apply_text_ckpt_swap(
+    model: SAM3StudentModel,
+    swap_text_ckpt: str | Path,
+    device: str | torch.device | None = None,
+) -> StandaloneCompactTextEncoder:
+    """Load a standalone SVD text tower (`6L` / `12L` / looped `6Lx2`) into `model.text_encoder` cleanly.
+
+    Preserves `model._visual_prompt_override` (if already present on `model`) while clearing `model._visual_text_cache`.
+    """
+    saved_vis_override = getattr(model, "_visual_prompt_override", None)
+    raw = torch.load(str(swap_text_ckpt), map_location="cpu", weights_only=False)
 
     if device is not None:
         dev = torch.device(device)
@@ -383,16 +422,82 @@ def apply_text_ckpt_swap(
         first_p = next(model.text_encoder.parameters(), None)
         dev = first_p.device if first_p is not None else torch.device("cpu")
 
-    new_te = StandaloneCompactTextEncoder(rank=rank, num_layers=num_layers, num_loops=num_loops)
-    new_te.load_state_dict(sd, strict=True)
+    new_te = _build_text_encoder_from_raw(raw, f"--swap_text_ckpt={swap_text_ckpt}")
     new_te = new_te.to(dev)
     new_te.train(model.training)
     model.text_encoder = new_te
-    model.text_rank = rank
-    model.text_layers = num_layers
-    model.text_loops = num_loops
+    model.text_rank = new_te.rank
+    model.text_layers = new_te.num_layers
+    model.text_loops = new_te.num_loops
     model._visual_text_cache = None
+    if saved_vis_override is not None:
+        model._visual_prompt_override = (
+            torch.as_tensor(saved_vis_override, dtype=torch.float32, device=dev).detach().clone().reshape(3, 1, 256)
+        )
     return new_te
+
+
+def apply_visual_embed_from_ckpt(
+    model: SAM3StudentModel,
+    visual_embed_ckpt: str | Path,
+    device: str | torch.device | None = None,
+) -> torch.Tensor:
+    """Populate `model._visual_prompt_override` (`(3, 1, 256)` FP32) from `ck['visual_prompt_embed']` or `text_encoder`."""
+    if device is not None:
+        dev = torch.device(device)
+    else:
+        first_p = next(model.parameters(), None)
+        dev = first_p.device if first_p is not None else torch.device("cpu")
+
+    raw = torch.load(str(visual_embed_ckpt), map_location="cpu", weights_only=False)
+    if isinstance(raw, torch.Tensor):
+        vis_emb = raw.to(dtype=torch.float32).detach().clone().reshape(3, 1, 256)
+    elif isinstance(raw, Mapping) and raw.get("visual_prompt_embed") is not None:
+        vis_emb = torch.as_tensor(raw["visual_prompt_embed"], dtype=torch.float32).detach().clone().reshape(3, 1, 256)
+    else:
+        ref_te = _build_text_encoder_from_raw(raw, f"--visual_embed_from_ckpt={visual_embed_ckpt}").float().eval()
+        tok_t = torch.tensor([VISUAL_PROMPT_TOKENS], dtype=torch.long, device="cpu")
+        with torch.inference_mode():
+            lf, _ = ref_te.forward_tokens(tok_t)
+        vis_emb = lf[:3, :1, :].to(dtype=torch.float32).detach().clone().reshape(3, 1, 256)
+        del ref_te
+
+    vis_emb = vis_emb.to(device=dev, dtype=torch.float32)
+    model._visual_prompt_override = vis_emb
+    model._visual_text_cache = None
+    return vis_emb
+
+
+def build_eval_metadata(
+    model: SAM3StudentModel,
+    ckpt_meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return canonical architecture & override metadata (`detr_layers`, `text_encoder`, `visual_prompt_override`)."""
+    ck = ckpt_meta or {}
+    enc_layers_mod = getattr(getattr(getattr(model, "grounding_head", None), "transformer", None), "encoder", None)
+    dec_layers_mod = getattr(getattr(getattr(model, "grounding_head", None), "transformer", None), "decoder", None)
+    num_enc = int(
+        len(enc_layers_mod.layers)
+        if getattr(enc_layers_mod, "layers", None) is not None
+        else getattr(model, "num_enc_layers", ck.get("num_enc_layers", 6))
+    )
+    num_dec = int(
+        len(dec_layers_mod.layers)
+        if getattr(dec_layers_mod, "layers", None) is not None
+        else getattr(model, "num_dec_layers", ck.get("num_dec_layers", 6))
+    )
+    model.num_enc_layers = num_enc
+    model.num_dec_layers = num_dec
+    te = getattr(model, "text_encoder", None)
+    t_layers = int(getattr(te, "num_layers", getattr(model, "text_layers", ck.get("text_layers", 12))))
+    t_rank = int(getattr(te, "rank", getattr(model, "text_rank", ck.get("text_rank", 192))))
+    t_loops = int(getattr(te, "num_loops", getattr(model, "text_loops", ck.get("text_loops", 1))))
+    text_tag = f"{t_layers}L{'x' + str(t_loops) if t_loops > 1 else ''}_SVD{t_rank}"
+    return {
+        "detr_layers": f"{model.num_enc_layers}E/{model.num_dec_layers}D",
+        "text_encoder": text_tag,
+        "visual_prompt_override": bool(getattr(model, "_visual_prompt_override", None) is not None),
+    }
 
 
 def _autocast(device: str, amp_dtype: torch.dtype):
@@ -650,8 +755,8 @@ def eval_coco_concept(
     with torch.inference_mode(), _autocast(device, amp_dtype):
         tok_cats = tokenizer(cat_names, context_length=32).to(device)
         cf, cm = model.text_encoder.forward_tokens(tok_cats)
-        tok_vis = tokenizer(["visual"], context_length=32).to(device)
-        vf, vm = model.text_encoder.forward_tokens(tok_vis)
+        vf, vm = model.encode_visual_prompt(tokenizer)
+        vf, vm = vf.to(device), vm.to(device)
 
     det_t25, seg_t25, seg_t25_rescored, det_ranked, seg_ranked, seg_ranked_rescored = [], [], [], [], [], []
     ex_stats = {tau: {"all": [], "multi": [], "non_seed": [], "rec50": []} for tau in (0.50, 0.35)}
@@ -1344,6 +1449,7 @@ def bench_latency(model: SAM3StudentModel, tokenizer, device: str, amp_dtype: to
         "amp_dtype": str(amp_dtype).replace("torch.", ""),
         "backbone": getattr(model, "backbone_name", "efficientvit_l1"),
         "neck_variant": getattr(model, "neck_variant", "dual"),
+        "detr_layers": f"{getattr(model, 'num_enc_layers', 6)}E/{getattr(model, 'num_dec_layers', 6)}D",
         "encode_vision_interactive_ms": t_vis_int,
         "encode_vision_concept_ms": t_vis_concept,
         "encode_vision_full_ms": t_vis,
@@ -1387,7 +1493,8 @@ def run_dev_eval(
 
     with torch.inference_mode(), _autocast(device, amp_dtype):
         sf_all, sm_all = model.text_encoder.forward_tokens(tokenizer(cat_names, context_length=32).to(device))
-        vf, vm = model.text_encoder.forward_tokens(tokenizer(["visual"], context_length=32).to(device))
+        vf, vm = model.encode_visual_prompt(tokenizer)
+        vf, vm = vf.to(device), vm.to(device)
 
     rng = random.Random(77)
     pos_ious, pos_hit50, pos_pres, neg_fp35, neg_pres, ex_ious = [], [], [], [], [], []
@@ -1554,11 +1661,15 @@ def run_dev_eval(
 
     int_probe = eval_interactive_coco(model, coco_gt, reader, dev_ids, device, amp_dtype, max_instances=100)
     lat = bench_latency(model, tokenizer, device, amp_dtype, runs=15)
+    meta = build_eval_metadata(model)
 
     dev_out: dict[str, Any] = {
         "backbone": model.backbone_name,
         "neck_variant": getattr(model, "neck_variant", "dual"),
         "img_size": model.img_size,
+        "detr_layers": meta["detr_layers"],
+        "text_encoder": meta["text_encoder"],
+        "visual_prompt_override": meta["visual_prompt_override"],
         "params_M": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
         "coco_dev_100": {
             "pos_mIoU": round(float(np.mean(pos_ious)) * 100.0, 2) if pos_ious else 0.0,
@@ -1609,28 +1720,7 @@ def run_full_eval(
     """Protocol-matched full benchmark suite across all 5 prompt modes + SA-Co/Gold."""
     t0 = time.perf_counter()
     chunk_sz = resolve_prompt_chunk(device, prompt_chunk)
-    ck = ckpt_meta or {}
-    enc_layers_mod = getattr(getattr(getattr(model, "grounding_head", None), "transformer", None), "encoder", None)
-    dec_layers_mod = getattr(getattr(getattr(model, "grounding_head", None), "transformer", None), "decoder", None)
-    num_enc = int(
-        getattr(
-            model,
-            "num_enc_layers",
-            len(enc_layers_mod.layers) if getattr(enc_layers_mod, "layers", None) is not None else ck.get("num_enc_layers", 6),
-        )
-    )
-    num_dec = int(
-        getattr(
-            model,
-            "num_dec_layers",
-            len(dec_layers_mod.layers) if getattr(dec_layers_mod, "layers", None) is not None else ck.get("num_dec_layers", 6),
-        )
-    )
-    te = getattr(model, "text_encoder", None)
-    t_layers = int(getattr(te, "num_layers", getattr(model, "text_layers", ck.get("text_layers", 12))))
-    t_rank = int(getattr(te, "rank", getattr(model, "text_rank", ck.get("text_rank", 192))))
-    t_loops = int(getattr(te, "num_loops", getattr(model, "text_loops", ck.get("text_loops", 1))))
-    text_tag = f"{t_layers}L{'x' + str(t_loops) if t_loops > 1 else ''}_SVD{t_rank}"
+    meta = build_eval_metadata(model, ckpt_meta)
 
     coco_gt = COCO(str(data_dir / "datasets" / "annotations" / "instances_val2017.json"))
     all_val_ids = sorted(coco_gt.getImgIds())
@@ -1644,8 +1734,9 @@ def run_full_eval(
         "neck_variant": getattr(model, "neck_variant", "dual"),
         "ckpt": str(ckpt_path),
         "img_size": model.img_size,
-        "detr_layers": f"{num_enc}E/{num_dec}D",
-        "text_encoder": text_tag,
+        "detr_layers": meta["detr_layers"],
+        "text_encoder": meta["text_encoder"],
+        "visual_prompt_override": meta["visual_prompt_override"],
         "dynamic_multimask_via_stability": bool(getattr(model.mask_decoder, "dynamic_multimask_via_stability", False)),
         "prompt_chunk": chunk_sz,
         "num_coco_imgs": len(img_ids_500),
@@ -1752,8 +1843,10 @@ def main() -> None:
     parser.add_argument("--saco_dir", type=str, default=os.path.join(AUTO_DATA_DIR, "datasets/saco_gold"))
     parser.add_argument("--override_padding_mask", type=str, choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--override_stability", type=str, choices=("auto", "on", "off"), default="auto")
+    parser.add_argument("--override_enc_layers", type=int, default=0, help="Override DETR encoder layer count N (0 keeps checkpoint num_enc_layers)")
     parser.add_argument("--override_dec_layers", type=int, default=0, help="Override DETR decoder layer count N (0 keeps checkpoint num_dec_layers)")
     parser.add_argument("--swap_text_ckpt", type=str, default="", help="Standalone SVD text tower checkpoint to swap into model.text_encoder")
+    parser.add_argument("--visual_embed_from_ckpt", type=str, default="", help="Checkpoint to load ck['visual_prompt_embed'] or encode 'visual' into model._visual_prompt_override")
     parser.add_argument("--prompt_chunk", type=int, default=None, help="Prompts per DETR forward (default: 40 on CUDA, 16 on MPS/CPU)")
     parser.add_argument("--box_mask_gate", action="store_true", default=False, help="Softly attenuate mask logits outside dilated predicted boxes")
     parser.add_argument("--box_mask_dilate", type=float, default=0.10, help="Relative box dilation fraction per side for --box_mask_gate")
@@ -1776,12 +1869,19 @@ def main() -> None:
     prompt_chunk = resolve_prompt_chunk(device, args.prompt_chunk)
     tokenizer = build_sam3_tokenizer(args.repos_dir)
     model, ck = load_student_model(args.ckpt, repos_dir=args.repos_dir, device=device, eval_mode=True)
+    if ck.get("visual_prompt_embed") is not None and getattr(model, "_visual_prompt_override", None) is None:
+        model._visual_prompt_override = (
+            torch.as_tensor(ck["visual_prompt_embed"], dtype=torch.float32, device=device).detach().clone().reshape(3, 1, 256)
+        )
     if args.override_padding_mask != "auto":
         model.use_padding_mask = (args.override_padding_mask == "on")
     apply_stability_override(model, ck, args.override_stability)
+    apply_encoder_layers_override(model, args.override_enc_layers)
     apply_decoder_layers_override(model, args.override_dec_layers)
     if args.swap_text_ckpt:
         apply_text_ckpt_swap(model, args.swap_text_ckpt, device=device)
+    if args.visual_embed_from_ckpt:
+        apply_visual_embed_from_ckpt(model, args.visual_embed_from_ckpt, device=device)
 
     if args.mode == "dev":
         entry = run_dev_eval(
@@ -1819,10 +1919,16 @@ def main() -> None:
             rescore_pow=args.rescore_pow,
         )
     entry["ckpt"] = args.ckpt
+    entry["detr_layers"] = f"{model.num_enc_layers}E/{model.num_dec_layers}D"
+    entry["visual_prompt_override"] = bool(getattr(model, "_visual_prompt_override", None) is not None)
+    if args.override_enc_layers > 0:
+        entry["override_enc_layers"] = int(args.override_enc_layers)
     if args.override_dec_layers > 0:
         entry["override_dec_layers"] = int(args.override_dec_layers)
     if args.swap_text_ckpt:
         entry["swap_text_ckpt"] = str(args.swap_text_ckpt)
+    if args.visual_embed_from_ckpt:
+        entry["visual_embed_from_ckpt"] = str(args.visual_embed_from_ckpt)
 
     out_p = Path(args.out_json)
     out_p.parent.mkdir(parents=True, exist_ok=True)
