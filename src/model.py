@@ -152,6 +152,7 @@ def _patch_sam3_device_portability() -> None:
     from sam3.model.encoder import TransformerEncoderFusion, TransformerEncoderLayer, pool_text_feat
     from sam3.model.geometry_encoders import SequenceGeometryEncoder
     from sam3.model.model_misc import AttentionType, MultiheadAttention, gen_sineembed_for_position, inverse_sigmoid
+    from sam3.sam.prompt_encoder import PositionEmbeddingRandom
 
     _HALF = (torch.float16, torch.bfloat16)
 
@@ -210,6 +211,18 @@ def _patch_sam3_device_portability() -> None:
         torch.backends.cuda.enable_flash_sdp(True)
         torch.backends.cuda.enable_math_sdp(True)
         torch.backends.cuda.enable_mem_efficient_sdp(True)
+
+    if not getattr(PositionEmbeddingRandom, "_dtype_safe_patched", False):
+        def _dtype_safe_pe_encoding(self, coords: torch.Tensor) -> torch.Tensor:
+            coords = 2 * coords - 1
+            mat = self.positional_encoding_gaussian_matrix
+            if mat.dtype != coords.dtype:
+                mat = mat.to(dtype=coords.dtype)
+            coords = 2 * np.pi * (coords @ mat)
+            return torch.cat([torch.sin(coords), torch.cos(coords)], dim=-1)
+
+        PositionEmbeddingRandom._pe_encoding = _dtype_safe_pe_encoding
+        PositionEmbeddingRandom._dtype_safe_patched = True
 
     if not getattr(SequenceGeometryEncoder, "_portable_patched", False):
         def _portable_encode_boxes(self, boxes, boxes_mask, boxes_labels, img_feats):
@@ -419,8 +432,7 @@ def _patch_sam3_device_portability() -> None:
             vr_is_unit = memory_key_padding_mask is None and (
                 valid_ratios is None
                 or getattr(valid_ratios, "_all_ones", False)
-                or valid_ratios.is_cuda
-                or bool((valid_ratios == 1).all())
+                or (not valid_ratios.is_cuda and bool((valid_ratios == 1).all()))
             )
 
             output = tgt
@@ -676,7 +688,8 @@ def letterbox_rgb(
     """Resize aspect-preservingly so `max(h, w) == img_size` and zero-pad bottom/right to `(img_size, img_size)`."""
     h, w = rgb.shape[:2]
     scale = float(img_size) / float(max(h, w))
-    nh, nw = max(1, int(round(h * scale))), max(1, int(round(w * scale)))
+    nh = min(img_size, max(1, int(round(h * scale))))
+    nw = min(img_size, max(1, int(round(w * scale))))
     resized = np.asarray(Image.fromarray(rgb).resize((nw, nh), Image.BILINEAR), dtype=np.uint8)
     canvas = np.zeros((img_size, img_size, 3), dtype=np.uint8)
     canvas[:nh, :nw] = resized
@@ -690,11 +703,18 @@ def preprocess_letterbox(
     """Resize aspect-preservingly so `max(h, w) == img_size`, ImageNet-normalize, and zero-pad bottom/right."""
     h, w = rgb.shape[:2]
     scale = float(img_size) / float(max(h, w))
-    nh, nw = max(1, int(round(h * scale))), max(1, int(round(w * scale)))
+    nh = min(img_size, max(1, int(round(h * scale))))
+    nw = min(img_size, max(1, int(round(w * scale))))
     if not rgb.flags.writeable:
         rgb = np.ascontiguousarray(rgb)
     t = torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255.0)
-    t = F.interpolate(t.unsqueeze(0), size=(nh, nw), mode="bilinear", align_corners=False).squeeze(0)
+    t = F.interpolate(
+        t.unsqueeze(0),
+        size=(nh, nw),
+        mode="bilinear",
+        align_corners=False,
+        antialias=(t.device.type != "mps"),
+    ).squeeze(0)
     t = TF.normalize(t, IMAGENET_MEAN, IMAGENET_STD)
     pad_b, pad_r = img_size - nh, img_size - nw
     if pad_b > 0 or pad_r > 0:
@@ -1696,7 +1716,14 @@ class SAM3StudentModel(nn.Module):
             )
             boxes = None
 
+        if mask_input is not None and not torch.is_autocast_enabled(emb2.device.type) and mask_input.dtype != emb2.dtype:
+            mask_input = mask_input.to(dtype=emb2.dtype)
         sparse, dense = self.prompt_encoder(points=points, boxes=boxes, masks=mask_input)
+        if not torch.is_autocast_enabled(emb2.device.type):
+            if sparse.dtype != emb2.dtype:
+                sparse = sparse.to(dtype=emb2.dtype)
+            if dense.dtype != emb2.dtype:
+                dense = dense.to(dtype=emb2.dtype)
         pe = self.prompt_encoder.get_dense_pe().to(device=emb2.device, dtype=emb2.dtype)
         low_res_masks, iou_preds, _, _ = self.mask_decoder(
             image_embeddings=emb2,
