@@ -51,8 +51,11 @@ def feature_kd_loss(
     raw_mse = (((s_bhwc - t_bhwc) ** 2) * w_mask).sum() / w_sum
     gx_s, gy_s = s_ln[:, :, 1:, :] - s_ln[:, :, :-1, :], s_ln[:, 1:, :, :] - s_ln[:, :-1, :, :]
     gx_t, gy_t = t_ln[:, :, 1:, :] - t_ln[:, :, :-1, :], t_ln[:, 1:, :, :] - t_ln[:, :-1, :, :]
-    grad = F.mse_loss(gx_s, gx_t) + F.mse_loss(gy_s, gy_t)
-    return ln_mse + 0.25 * raw_mse + 0.5 * grad
+    wx = w_mask[:, :, 1:, :]
+    wy = w_mask[:, 1:, :, :]
+    grad_x = (((gx_s - gx_t) ** 2) * wx).sum() / (wx.sum() * c_dim + 1e-6)
+    grad_y = (((gy_s - gy_t) ** 2) * wy).sum() / (wy.sum() * c_dim + 1e-6)
+    return ln_mse + 0.25 * raw_mse + 0.5 * (grad_x + grad_y)
 
 
 def copy_frozen_sam3_grounding(gh: torch.nn.Module, sam3: torch.nn.Module) -> None:

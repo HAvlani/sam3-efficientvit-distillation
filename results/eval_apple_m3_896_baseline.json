@@ -1,0 +1,93 @@
+{
+  "model": "UnifiedV2Predictor (896^2 letterbox, 56x56 native grid)",
+  "chip": "Apple M3",
+  "ram_total_GB": 16.0,
+  "pytorch_version": "2.15.0",
+  "checkpoint_MB": 264.0,
+  "devices": {
+    "mps": {
+      "rss_delta_MB": 0.0,
+      "mps_allocated_MB": 547.1,
+      "mps_driver_MB": 1353.9,
+      "encode_vision_ms": {
+        "median": 193.84,
+        "mean": 190.86
+      },
+      "prompt_1click_decoder_ms": {
+        "median": 10.22,
+        "mean": 10.51
+      },
+      "prompt_refinement_click_ms": {
+        "median": 9.81,
+        "mean": 10.22
+      },
+      "prompt_1box_decoder_ms": {
+        "median": 9.74,
+        "mean": 9.72
+      },
+      "prompt_text_cold_ms": {
+        "median": 141.48,
+        "mean": 142.24
+      },
+      "prompt_text_cached_ms": {
+        "median": 129.63,
+        "mean": 131.92
+      },
+      "prompt_exemplar_cached_ms": {
+        "median": 161.18,
+        "mean": 160.96
+      },
+      "prompt_1click_find_all_ms": {
+        "median": 151.81,
+        "mean": 152.46
+      },
+      "e2e_interactive_1click_ms": 204.06,
+      "e2e_open_vocab_text_cold_ms": 335.32,
+      "e2e_open_vocab_text_cached_ms": 323.47,
+      "e2e_exemplar_1box_ms": 355.02,
+      "e2e_1click_find_all_ms": 345.65
+    },
+    "cpu": {
+      "rss_delta_MB": 1060.4,
+      "mps_allocated_MB": null,
+      "mps_driver_MB": null,
+      "encode_vision_ms": {
+        "median": 1014.49,
+        "mean": 1048.88
+      },
+      "prompt_1click_decoder_ms": {
+        "median": 14.17,
+        "mean": 13.98
+      },
+      "prompt_refinement_click_ms": {
+        "median": 15.65,
+        "mean": 15.69
+      },
+      "prompt_1box_decoder_ms": {
+        "median": 14.98,
+        "mean": 15.17
+      },
+      "prompt_text_cold_ms": {
+        "median": 408.71,
+        "mean": 408.47
+      },
+      "prompt_text_cached_ms": {
+        "median": 402.36,
+        "mean": 402.67
+      },
+      "prompt_exemplar_cached_ms": {
+        "median": 421.19,
+        "mean": 421.31
+      },
+      "prompt_1click_find_all_ms": {
+        "median": 421.13,
+        "mean": 420.73
+      },
+      "e2e_interactive_1click_ms": 1028.66,
+      "e2e_open_vocab_text_cold_ms": 1423.2,
+      "e2e_open_vocab_text_cached_ms": 1416.85,
+      "e2e_exemplar_1box_ms": 1435.68,
+      "e2e_1click_find_all_ms": 1435.62
+    }
+  }
+}

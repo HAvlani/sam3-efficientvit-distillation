@@ -1,0 +1,275 @@
+{
+  "model": "EfficientViTSAM3Model (v2.0 baseline, protocol-matched)",
+  "ckpt": "/home/gridsan/havlani/tinyml_sam3/checkpoints/v2/v2_unified_896_bf16.pt",
+  "img_size": 896,
+  "detr_layers": "6E/6D",
+  "text_encoder": "12L_SVD192",
+  "num_coco_imgs": 500,
+  "params_M": 137.84,
+  "interactive_coco": {
+    "instances": 7117,
+    "1pt_mIoU": 55.51,
+    "1pt_BIoU": 49.39,
+    "2pt_mIoU": 60.66,
+    "3pt_mIoU": 64.47,
+    "3pt_BIoU": 58.42,
+    "box_mIoU": 71.99,
+    "box_BIoU": 65.66
+  },
+  "hqseg": {
+    "COIFT": {
+      "count": 280,
+      "box_mIoU": 90.59,
+      "box_BIoU": 82.83,
+      "1click_mIoU": 80.23,
+      "2click_mIoU": 84.73,
+      "3click_mIoU": 87.15,
+      "3click_BIoU": 79.71
+    },
+    "ThinObject5K-TE": {
+      "count": 500,
+      "box_mIoU": 70.08,
+      "box_BIoU": 57.57,
+      "1click_mIoU": 54.48,
+      "2click_mIoU": 62.34,
+      "3click_mIoU": 69.21,
+      "3click_BIoU": 55.83
+    },
+    "DIS-VD": {
+      "count": 470,
+      "box_mIoU": 58.71,
+      "box_BIoU": 48.83,
+      "1click_mIoU": 31.76,
+      "2click_mIoU": 36.84,
+      "3click_mIoU": 43.05,
+      "3click_BIoU": 33.9
+    },
+    "HQSeg_MacroAvg": {
+      "box_mIoU": 73.13,
+      "box_BIoU": 63.08,
+      "1click_mIoU": 55.49,
+      "2click_mIoU": 61.3,
+      "3click_mIoU": 66.47,
+      "3click_BIoU": 56.48
+    }
+  },
+  "coco_concept": {
+    "det": {
+      "AP": 18.05,
+      "AP50": 24.59,
+      "AP75": 19.68,
+      "AP_S": 11.42,
+      "AP_M": 23.39,
+      "AP_L": 26.77
+    },
+    "seg": {
+      "AP": 16.43,
+      "AP50": 24.19,
+      "AP75": 17.34,
+      "AP_S": 8.0,
+      "AP_M": 19.11,
+      "AP_L": 27.05
+    },
+    "det_ranked_top100": {
+      "AP": 18.19,
+      "AP50": 24.81,
+      "AP75": 19.81,
+      "AP_S": 12.06,
+      "AP_M": 23.63,
+      "AP_L": 26.91
+    },
+    "seg_ranked_top100": {
+      "AP": 16.57,
+      "AP50": 24.42,
+      "AP75": 17.49,
+      "AP_S": 8.24,
+      "AP_M": 19.29,
+      "AP_L": 27.19
+    },
+    "exemplar_500": {
+      "t0.50": {
+        "num_prompts": 1476,
+        "all_union_mIoU": 65.45,
+        "multi_union_mIoU": 57.95,
+        "non_seed_discovery_mIoU": 32.1,
+        "non_seed_R50": 32.59
+      },
+      "t0.35": {
+        "num_prompts": 1476,
+        "all_union_mIoU": 59.48,
+        "multi_union_mIoU": 56.12,
+        "non_seed_discovery_mIoU": 36.05,
+        "non_seed_R50": 36.86
+      }
+    },
+    "one_click_findall_500": {
+      "t0.50": {
+        "num_prompts": 1476,
+        "all_union_mIoU": 56.32,
+        "multi_union_mIoU": 52.17,
+        "non_seed_discovery_mIoU": 30.63,
+        "non_seed_R50": 30.72
+      },
+      "t0.35": {
+        "num_prompts": 1476,
+        "all_union_mIoU": 52.45,
+        "multi_union_mIoU": 51.07,
+        "non_seed_discovery_mIoU": 33.81,
+        "non_seed_R50": 33.79
+      }
+    },
+    "exemplar_mIoU_t50": 65.45,
+    "one_click_findall_mIoU_t50": 56.32
+  },
+  "lvis_v1_val2017_300img": {
+    "t0.35": {
+      "overall_mIoU": 31.51,
+      "rare_mIoU": 13.11,
+      "common_mIoU": 13.82,
+      "frequent_mIoU": 34.52,
+      "recall_at_50": 32.08,
+      "counts": {
+        "all": 1253,
+        "r": 90,
+        "c": 89,
+        "f": 1074
+      }
+    },
+    "t0.50": {
+      "overall_mIoU": 27.94,
+      "rare_mIoU": 10.72,
+      "common_mIoU": 9.11,
+      "frequent_mIoU": 30.94,
+      "recall_at_50": 29.29,
+      "counts": {
+        "all": 1253,
+        "r": 90,
+        "c": 89,
+        "f": 1074
+      }
+    }
+  },
+  "refcoco_val_500refs": {
+    "num_refs": 500,
+    "top1_mIoU": 50.54,
+    "top1_cIoU": 45.34,
+    "top1_Pr50": 55.4,
+    "union_t35_mIoU": 48.52
+  },
+  "latency": {
+    "device": "Tesla V100-PCIE-32GB",
+    "encode_vision_ms": 48.19,
+    "text_encoder_ms": 11.31,
+    "detr_grounding_ms": 63.93,
+    "mask_decoder_ms": 5.31,
+    "many_object_mask_decoder_ms": {
+      "K=1": 5.85,
+      "K=5": 9.0,
+      "K=10": 14.13,
+      "K=25": 30.18,
+      "K=50": 60.53,
+      "K=100": 120.32
+    },
+    "interactive_total_ms": 53.5,
+    "text_total_ms": 128.74,
+    "peak_vram_mb": 1344.8
+  },
+  "saco_gold": {
+    "sa1b_dev_calibration": {
+      "selected_tau": 0.3,
+      "cgF1": 11.1,
+      "cgF1_50": 17.17,
+      "pos_micro_F1": 24.95,
+      "pos_macro_F1": 41.57,
+      "IL_MCC": 44.5,
+      "IL_FPR": 11.81
+    },
+    "sa1b_test": {
+      "n_unique_imgs": 200,
+      "n_pairs": 2442,
+      "n_preds": 6009,
+      "cgF1": 10.13,
+      "cgF1_50": 14.29,
+      "pos_micro_F1": 25.84,
+      "pos_macro_F1": 50.01,
+      "IL_MCC": 39.22,
+      "IL_FPR": 7.84,
+      "by_threshold": {
+        "t0.50": {
+          "cgF1": 10.13,
+          "cgF1_50": 14.29,
+          "pos_micro_F1": 25.84,
+          "pos_macro_F1": 50.01,
+          "IL_MCC": 39.22,
+          "IL_FPR": 7.84
+        },
+        "t0.30": {
+          "cgF1": 12.99,
+          "cgF1_50": 19.17,
+          "pos_micro_F1": 27.31,
+          "pos_macro_F1": 42.75,
+          "IL_MCC": 47.56,
+          "IL_FPR": 12.72
+        }
+      }
+    },
+    "attributes_test": {
+      "n_unique_imgs": 200,
+      "n_pairs": 769,
+      "n_preds": 579,
+      "cgF1": 11.46,
+      "cgF1_50": 13.67,
+      "pos_micro_F1": 35.55,
+      "pos_macro_F1": 72.22,
+      "IL_MCC": 32.23,
+      "IL_FPR": 10.66,
+      "by_threshold": {
+        "t0.50": {
+          "cgF1": 11.46,
+          "cgF1_50": 13.67,
+          "pos_micro_F1": 35.55,
+          "pos_macro_F1": 72.22,
+          "IL_MCC": 32.23,
+          "IL_FPR": 10.66
+        },
+        "t0.30": {
+          "cgF1": 11.76,
+          "cgF1_50": 13.53,
+          "pos_micro_F1": 37.37,
+          "pos_macro_F1": 65.63,
+          "IL_MCC": 31.47,
+          "IL_FPR": 17.65
+        }
+      }
+    },
+    "metaclip_test": {
+      "n_unique_imgs": 150,
+      "n_pairs": 8466,
+      "n_preds": 12422,
+      "cgF1": 9.89,
+      "cgF1_50": 13.44,
+      "pos_micro_F1": 28.95,
+      "pos_macro_F1": 50.65,
+      "IL_MCC": 34.17,
+      "IL_FPR": 11.16,
+      "by_threshold": {
+        "t0.50": {
+          "cgF1": 9.89,
+          "cgF1_50": 13.44,
+          "pos_micro_F1": 28.95,
+          "pos_macro_F1": 50.65,
+          "IL_MCC": 34.17,
+          "IL_FPR": 11.16
+        },
+        "t0.30": {
+          "cgF1": 11.76,
+          "cgF1_50": 16.35,
+          "pos_micro_F1": 30.74,
+          "pos_macro_F1": 44.49,
+          "IL_MCC": 38.27,
+          "IL_FPR": 17.71
+        }
+      }
+    }
+  }
+}
