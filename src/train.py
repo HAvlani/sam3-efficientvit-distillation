@@ -26,16 +26,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import inspect
 import io
 import json
 import math
 import os
 import random
 import re
-import sys
 import time
-import types
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -52,91 +49,19 @@ from torch.utils.data import DataLoader, Dataset
 from model import (
     AUTO_DATA_DIR,
     AUTO_REPOS_DIR,
+    LazyZipReader,
     SAM3StudentModel,
     build_sam3_tokenizer,
     cuda_supports_hw_bf16,
+    ensure_repo_paths,
     letterbox_rgb,
     load_student_model,
     preprocess_letterbox,
+    reset_leaked_cuda_autocast,
 )
 
 Image.MAX_IMAGE_PIXELS = None
 POS_CONCEPTS_FILENAME = "pos_concepts.json"
-
-
-def ensure_repo_paths(repos_dir: str | Path) -> None:
-    """Register local `efficientvit` and `sam3` repos on `sys.path` with lightweight Triton/ONNX shims."""
-    try:
-        import triton  # noqa: F401
-    except ImportError:
-        if "triton" not in sys.modules:
-            tl_mod = types.ModuleType("triton.language")
-            tl_mod.constexpr = int  # type: ignore[attr-defined]
-            tr_mod = types.ModuleType("triton")
-            tr_mod.jit = lambda fn=None, **_kw: (fn if fn is not None else (lambda f: f))  # type: ignore[attr-defined]
-            tr_mod.autotune = lambda **_kw: (lambda f: f)  # type: ignore[attr-defined]
-            tr_mod.heuristics = lambda *_a, **_kw: (lambda f: f)  # type: ignore[attr-defined]
-            tr_mod.Config = lambda *_a, **_kw: None  # type: ignore[attr-defined]
-            tr_mod.cdiv = lambda x, y: (x + y - 1) // y  # type: ignore[attr-defined]
-            tr_mod.next_power_of_2 = lambda n: 1 << (max(1, n) - 1).bit_length()  # type: ignore[attr-defined]
-            tr_mod.language = tl_mod  # type: ignore[attr-defined]
-            sys.modules["triton"] = tr_mod
-            sys.modules["triton.language"] = tl_mod
-
-    try:
-        import onnx  # noqa: F401
-    except Exception:
-        if "onnx" not in sys.modules:
-            sys.modules["onnx"] = types.ModuleType("onnx")
-
-    base = Path(repos_dir)
-    for sub in ("efficientvit", "sam3"):
-        p = str(base / sub)
-        if p not in sys.path:
-            sys.path.insert(0, p)
-
-
-def reset_leaked_cuda_autocast() -> None:
-    """Unwind any leaked global `torch.autocast('cuda').__enter__()` from SAM 3 imports/builders."""
-    def _nesting() -> int:
-        n1 = torch.autocast_increment_nesting()
-        torch.autocast_decrement_nesting()
-        return n1 - 1
-
-    while _nesting() > 0:
-        torch.autocast_decrement_nesting()
-    if torch.cuda.is_available():
-        torch.set_autocast_enabled("cuda", False)
-    torch.set_autocast_enabled("cpu", False)
-    torch.set_autocast_cache_enabled(True)
-    torch.clear_autocast_cache()
-
-
-class LazyZipReader:
-    """Process-safe lazy ZipFile reader (opens one handle per PID for multi-worker DataLoaders)."""
-
-    def __init__(self, zip_path: str | Path):
-        self.zip_path = str(zip_path)
-        self._zf: zipfile.ZipFile | None = None
-        self._pid: int | None = None
-
-    def _get_zf(self) -> zipfile.ZipFile:
-        pid = os.getpid()
-        if self._zf is None or self._pid != pid:
-            if self._zf is not None:
-                with contextlib.suppress(Exception):
-                    self._zf.close()
-            self._zf = zipfile.ZipFile(self.zip_path, "r")
-            self._pid = pid
-        return self._zf
-
-    def namelist(self) -> list[str]:
-        return self._get_zf().namelist()
-
-    def read_rgb(self, member: str) -> np.ndarray:
-        raw = self._get_zf().read(member)
-        with Image.open(io.BytesIO(raw)) as im:
-            return np.array(im.convert("RGB"), dtype=np.uint8)
 
 
 def build_lr_lambda(warmup_steps: int, total_steps: int):
@@ -3276,21 +3201,17 @@ def main() -> None:
             model.mask_decoder.dynamic_multimask_via_stability = dms
         else:
             t_rank, t_layers, t_loops = _infer_text_ckpt_arch(args.text_ckpt)
-            init_kw: dict[str, Any] = {
-                "backbone_name": args.backbone,
-                "img_size": args.img_size,
-                "neck_variant": args.neck_variant,
-                "num_dec_layers": int(args.num_dec_layers),
-                "text_rank": t_rank,
-                "text_layers": t_layers,
-                "use_padding_mask": bool(args.enable_padding_mask),
-                "repos_dir": args.repos_dir,
-            }
-            if "text_loops" in inspect.signature(SAM3StudentModel.__init__).parameters:
-                init_kw["text_loops"] = t_loops
-            model = SAM3StudentModel(**init_kw)
-            if t_loops != 1 and getattr(model.text_encoder, "num_loops", 1) != t_loops:
-                model.text_encoder = type(model.text_encoder)(rank=t_rank, num_layers=t_layers, num_loops=t_loops)
+            model = SAM3StudentModel(
+                backbone_name=args.backbone,
+                img_size=args.img_size,
+                neck_variant=args.neck_variant,
+                num_dec_layers=int(args.num_dec_layers),
+                text_rank=t_rank,
+                text_layers=t_layers,
+                text_loops=t_loops,
+                use_padding_mask=bool(args.enable_padding_mask),
+                repos_dir=args.repos_dir,
+            )
             copy_sam3_pretrained_heads(model, sam3, args.text_ckpt, args=args)
             init_vision_trunk(model, data_dir, warmstart_v2_ckpt=args.warmstart_v2_ckpt)
             model = model.to(device)

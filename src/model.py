@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import io
 import os
 import sys
 import types
+import zipfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from PIL import Image
 from torchvision.transforms import functional as TF
 
 DEFAULT_REPOS_DIR = os.environ.get("TINYML_REPOS_DIR", "/home/harshila/tinyml_sam3/repos")
@@ -108,12 +111,51 @@ def cuda_supports_hw_bf16() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
 
 
+class LazyZipReader:
+    """Process-safe lazy ZipFile reader (opens one handle per PID for multi-worker DataLoaders)."""
+
+    def __init__(self, zip_path: str | Path):
+        self.zip_path = str(zip_path)
+        self._zf: zipfile.ZipFile | None = None
+        self._pid: int | None = None
+
+    def _get_zf(self) -> zipfile.ZipFile:
+        pid = os.getpid()
+        if self._zf is None or self._pid != pid:
+            if self._zf is not None:
+                with contextlib.suppress(Exception):
+                    self._zf.close()
+            self._zf = zipfile.ZipFile(self.zip_path, "r")
+            self._pid = pid
+        return self._zf
+
+    def namelist(self) -> list[str]:
+        return self._get_zf().namelist()
+
+    def read_rgb(self, member: str) -> np.ndarray:
+        raw = self._get_zf().read(member)
+        with Image.open(io.BytesIO(raw)) as im:
+            return np.array(im.convert("RGB"), dtype=np.uint8)
+
+    def read_mask(self, member: str) -> np.ndarray:
+        raw = self._get_zf().read(member)
+        with Image.open(io.BytesIO(raw)) as im:
+            arr = np.array(im.convert("L"), dtype=np.uint8)
+        return arr > 127
+
+
 def _patch_sam3_device_portability() -> None:
-    """Patch SAM 3 device portability (`mps`/`cpu` RoIAlign) and `TransformerDecoderLayer` SDPA + AMP FFN."""
+    """Patch SAM 3 RoIAlign portability, half-precision DETR + Layer-0 RPB cache, and eval SDPA fast-path."""
     import torchvision
     from sam3.model.box_ops import box_cxcywh_to_xyxy
-    from sam3.model.decoder import TransformerDecoderLayer
+    from sam3.model.decoder import TransformerDecoder, TransformerDecoderLayer
     from sam3.model.geometry_encoders import SequenceGeometryEncoder
+    from sam3.model.model_misc import AttentionType, MultiheadAttention, gen_sineembed_for_position, inverse_sigmoid
+
+    if torch.cuda.is_available():
+        torch.backends.cuda.enable_flash_sdp(True)
+        torch.backends.cuda.enable_math_sdp(True)
+        torch.backends.cuda.enable_mem_efficient_sdp(True)
 
     if not getattr(SequenceGeometryEncoder, "_portable_patched", False):
         def _portable_encode_boxes(self, boxes, boxes_mask, boxes_labels, img_feats):
@@ -153,14 +195,128 @@ def _patch_sam3_device_portability() -> None:
         SequenceGeometryEncoder._encode_boxes = _portable_encode_boxes
         SequenceGeometryEncoder._portable_patched = True
 
+    if not getattr(MultiheadAttention, "_eval_sdpa_patched", False):
+        MultiheadAttention._orig_forward = MultiheadAttention.forward
+
+        def _fast_mha_forward(
+            self,
+            query: torch.Tensor,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            key_padding_mask: torch.Tensor | None = None,
+            need_weights: bool = False,
+            attn_mask: torch.Tensor | None = None,
+            average_attn_weights: bool = True,
+            attn_bias: torch.Tensor | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            if (
+                not self.training
+                and not need_weights
+                and query.dim() == 3
+                and self.attn_type == AttentionType.Vanilla
+                and self.bias_k is None
+                and self.bias_v is None
+                and not self.add_zero_attn
+                and not self.use_fa3
+            ):
+                num_heads = self.num_heads
+                head_dim = self.head_dim
+                embed_dim = self.embed_dim
+                if self._qkv_same_embed_dim:
+                    q, k, v = F._in_projection_packed(query, key, value, self.in_proj_weight, self.in_proj_bias)
+                else:
+                    if self.in_proj_bias is None:
+                        b_q = b_k = b_v = None
+                    else:
+                        b_q, b_k, b_v = self.in_proj_bias.chunk(3)
+                    q, k, v = F._in_projection(
+                        query, key, value, self.q_proj_weight, self.k_proj_weight, self.v_proj_weight, b_q, b_k, b_v
+                    )
+
+                if self.batch_first:
+                    bsz, tgt_len, _ = q.shape
+                    src_len = k.shape[1]
+                    q = q.reshape(bsz, tgt_len, num_heads, head_dim).transpose(1, 2)
+                    k = k.reshape(bsz, src_len, num_heads, head_dim).transpose(1, 2)
+                    v = v.reshape(bsz, src_len, num_heads, head_dim).transpose(1, 2)
+                else:
+                    tgt_len, bsz, _ = q.shape
+                    src_len = k.shape[0]
+                    q = q.contiguous().view(tgt_len, bsz, num_heads, head_dim).permute(1, 2, 0, 3)
+                    k = k.contiguous().view(src_len, bsz, num_heads, head_dim).permute(1, 2, 0, 3)
+                    v = v.contiguous().view(src_len, bsz, num_heads, head_dim).permute(1, 2, 0, 3)
+
+                q_dt = q.dtype
+                if attn_mask is not None:
+                    if attn_mask.dtype == torch.uint8:
+                        attn_mask = attn_mask.to(torch.bool)
+                    if attn_mask.dim() == 2:
+                        attn_mask = attn_mask.view(1, 1, tgt_len, src_len)
+                    elif attn_mask.dim() == 3:
+                        if attn_mask.size(0) == 1:
+                            attn_mask = attn_mask.unsqueeze(0)
+                        else:
+                            attn_mask = attn_mask.view(bsz, num_heads, tgt_len, src_len)
+                    else:
+                        raise RuntimeError(f"attn_mask's dimension {attn_mask.dim()} is not supported")
+
+                if key_padding_mask is not None:
+                    if key_padding_mask.dtype == torch.bool:
+                        kpm = key_padding_mask.view(bsz, 1, 1, src_len)
+                        if attn_mask is None:
+                            attn_mask = torch.zeros((bsz, 1, 1, src_len), dtype=q_dt, device=q.device).masked_fill_(
+                                kpm, float("-inf")
+                            )
+                        elif attn_mask.dtype == torch.bool:
+                            attn_mask = attn_mask.logical_or(kpm)
+                        else:
+                            attn_mask = attn_mask.to(dtype=q_dt).masked_fill(kpm, float("-inf"))
+                    else:
+                        kpm_f = key_padding_mask.to(dtype=q_dt).view(bsz, 1, 1, src_len)
+                        attn_mask = kpm_f if attn_mask is None else (attn_mask.to(dtype=q_dt) + kpm_f)
+
+                if attn_mask is not None:
+                    if attn_mask.dtype == torch.bool:
+                        attn_mask = torch.zeros_like(attn_mask, dtype=q_dt).masked_fill_(attn_mask, float("-inf"))
+                    elif attn_mask.dtype != q_dt:
+                        attn_mask = attn_mask.to(dtype=q_dt)
+
+                if attn_bias is not None:
+                    bias_q = attn_bias.to(dtype=q_dt)
+                    attn_mask = bias_q if attn_mask is None else (attn_mask + bias_q)
+
+                attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask, 0.0, False)
+                if self.batch_first:
+                    attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, tgt_len, embed_dim)
+                else:
+                    attn_out = attn_out.permute(2, 0, 1, 3).contiguous().view(tgt_len, bsz, embed_dim)
+                return F.linear(attn_out, self.out_proj.weight, self.out_proj.bias), None
+
+            return MultiheadAttention._orig_forward(
+                self,
+                query,
+                key,
+                value,
+                key_padding_mask=key_padding_mask,
+                need_weights=need_weights,
+                attn_mask=attn_mask,
+                average_attn_weights=average_attn_weights,
+                attn_bias=attn_bias,
+            )
+
+        MultiheadAttention.forward = _fast_mha_forward
+        MultiheadAttention._eval_sdpa_patched = True
+
     if not getattr(TransformerDecoderLayer, "_sdpa_amp_patched", False):
         TransformerDecoderLayer._orig_forward_ffn = TransformerDecoderLayer.forward_ffn
         TransformerDecoderLayer._orig_forward = TransformerDecoderLayer.forward
 
         def _fast_decoder_layer_ffn(self, tgt: torch.Tensor) -> torch.Tensor:
+            in_dt = tgt.dtype
             tgt2 = self.linear2(self.dropout3(self.activation(self.linear1(tgt))))
             tgt = tgt + self.dropout4(tgt2)
-            return self.norm3(tgt)
+            out = self.norm3(tgt)
+            return out.to(dtype=in_dt) if (in_dt in (torch.float16, torch.bfloat16) and out.dtype != in_dt) else out
 
         def _fast_decoder_layer_forward(
             self,
@@ -185,6 +341,21 @@ def _patch_sam3_device_portability() -> None:
             **kwargs: Any,
         ) -> tuple[torch.Tensor, torch.Tensor | None]:
             assert tgt is not None
+            half_dt = memory.dtype if (memory is not None and memory.dtype in (torch.float16, torch.bfloat16)) else None
+            if half_dt is not None:
+                if tgt.dtype != half_dt:
+                    tgt = tgt.to(dtype=half_dt)
+                if presence_token is not None and presence_token.dtype != half_dt:
+                    presence_token = presence_token.to(dtype=half_dt)
+                if tgt_query_pos is not None and tgt_query_pos.dtype != half_dt:
+                    tgt_query_pos = tgt_query_pos.to(dtype=half_dt)
+                if cross_attn_mask is not None and cross_attn_mask.is_floating_point() and cross_attn_mask.dtype != half_dt:
+                    cross_attn_mask = cross_attn_mask.to(dtype=half_dt)
+                if memory_text is not None and memory_text.is_floating_point() and memory_text.dtype != half_dt:
+                    memory_text = memory_text.to(dtype=half_dt)
+                if memory_pos is not None and memory_pos.is_floating_point() and memory_pos.dtype != half_dt:
+                    memory_pos = memory_pos.to(dtype=half_dt)
+
             if self.self_attn is not None:
                 if dac:
                     assert tgt.shape[0] % 2 == 0
@@ -214,6 +385,8 @@ def _patch_sam3_device_portability() -> None:
                         tgt = self.norm2(tgt)
                 else:
                     tgt = self.norm2(tgt_o2o)
+                if half_dt is not None and tgt.dtype != half_dt:
+                    tgt = tgt.to(dtype=half_dt)
 
             if self.use_text_cross_attention:
                 tgt2 = self.ca_text(
@@ -225,6 +398,8 @@ def _patch_sam3_device_portability() -> None:
                 )[0]
                 tgt = tgt + self.catext_dropout(tgt2)
                 tgt = self.catext_norm(tgt)
+                if half_dt is not None and tgt.dtype != half_dt:
+                    tgt = tgt.to(dtype=half_dt)
 
             if presence_token is not None and cross_attn_mask is not None:
                 presence_token_mask = torch.zeros_like(cross_attn_mask[:, :1, :])
@@ -243,6 +418,8 @@ def _patch_sam3_device_portability() -> None:
             )[0]
             tgt = tgt + self.dropout1(tgt2)
             tgt = self.norm1(tgt)
+            if half_dt is not None and tgt.dtype != half_dt:
+                tgt = tgt.to(dtype=half_dt)
             tgt = self.forward_ffn(tgt)
 
             presence_token_out = None
@@ -255,18 +432,188 @@ def _patch_sam3_device_portability() -> None:
         TransformerDecoderLayer.forward = _fast_decoder_layer_forward
         TransformerDecoderLayer._sdpa_amp_patched = True
 
+    if not getattr(TransformerDecoder, "_layer0_rpb_patched", False):
+        TransformerDecoder._orig_forward = TransformerDecoder.forward
+
+        def _fast_decoder_forward(
+            self, tgt: torch.Tensor, memory: torch.Tensor, tgt_mask: torch.Tensor | None = None,
+            memory_mask: torch.Tensor | None = None, tgt_key_padding_mask: torch.Tensor | None = None,
+            memory_key_padding_mask: torch.Tensor | None = None, pos: torch.Tensor | None = None,
+            reference_boxes: torch.Tensor | None = None, level_start_index: torch.Tensor | None = None,
+            spatial_shapes: torch.Tensor | None = None, valid_ratios: torch.Tensor | None = None,
+            memory_text: torch.Tensor | None = None, text_attention_mask: torch.Tensor | None = None,
+            apply_dac: bool | None = None, is_instance_prompt: bool = False,
+            decoder_extra_kwargs: dict[str, Any] | None = None, obj_roi_memory_feat: Any = None,
+            obj_roi_memory_mask: Any = None, box_head_trk: Any = None,
+        ):
+            if self.compilable_cord_cache is not None and self.compilable_cord_cache[0].device != memory.device:
+                self.compilable_cord_cache = None
+                self.compilable_stored_size = None
+                if isinstance(getattr(self, "coord_cache", None), dict):
+                    self.coord_cache.clear()
+
+            eff_dac = apply_dac if apply_dac is not None else self.dac
+            if self.training or not self.box_refine or eff_dac or box_head_trk is not None:
+                return TransformerDecoder._orig_forward(
+                    self, tgt=tgt, memory=memory, tgt_mask=tgt_mask, memory_mask=memory_mask,
+                    tgt_key_padding_mask=tgt_key_padding_mask, memory_key_padding_mask=memory_key_padding_mask,
+                    pos=pos, reference_boxes=reference_boxes, level_start_index=level_start_index,
+                    spatial_shapes=spatial_shapes, valid_ratios=valid_ratios, memory_text=memory_text,
+                    text_attention_mask=text_attention_mask, apply_dac=apply_dac,
+                    is_instance_prompt=is_instance_prompt, decoder_extra_kwargs=decoder_extra_kwargs,
+                    obj_roi_memory_feat=obj_roi_memory_feat, obj_roi_memory_mask=obj_roi_memory_mask,
+                    box_head_trk=box_head_trk,
+                )
+
+            if memory_mask is not None:
+                assert self.boxRPB == "none", "inputting a memory_mask in the presence of boxRPB is unexpected"
+
+            bs = tgt.shape[1]
+            if reference_boxes is None:
+                starts_from_ref_weight = True
+                reference_boxes = self.reference_points.weight.unsqueeze(1).repeat(1, bs, 1).sigmoid()
+            else:
+                ref0 = self.reference_points.weight.unsqueeze(1).sigmoid()
+                starts_from_ref_weight = (
+                    reference_boxes.shape == (ref0.shape[0], bs, 4)
+                    and reference_boxes.device == ref0.device
+                    and float((reference_boxes - ref0).abs().max().item()) == 0.0
+                )
+            intermediate_ref_boxes = [reference_boxes]
+
+            hw_py: tuple[int, int] | None = None
+            if spatial_shapes is not None and spatial_shapes.shape[0] == 1:
+                hw_py = getattr(spatial_shapes, "_py_hw", None)
+                if hw_py is None:
+                    hw_py = (int(spatial_shapes[0, 0]), int(spatial_shapes[0, 1]))
+                    spatial_shapes._py_hw = hw_py
+
+            vr_cat: torch.Tensor | None = None
+            vr_is_unit = memory_key_padding_mask is None and (
+                valid_ratios is None
+                or getattr(valid_ratios, "_all_ones", False)
+                or valid_ratios.is_cuda
+                or bool((valid_ratios == 1).all())
+            )
+
+            output = tgt
+            has_pres = self.presence_token is not None and is_instance_prompt is False
+            presence_out = self.presence_token.weight[None].expand(1, bs, -1) if has_pres else None
+            box_head = (
+                self.instance_bbox_embed
+                if (is_instance_prompt and self.instance_bbox_embed is not None)
+                else self.bbox_embed
+            )
+            out_norm = self.instance_norm if (is_instance_prompt and self.instance_norm is not None) else self.norm
+
+            intermediate: list[torch.Tensor] = []
+            intermediate_presence_logits: list[torch.Tensor] = []
+            presence_feats = None
+            extra_kw = decoder_extra_kwargs or {}
+            n_layers = len(self.layers)
+
+            for layer_idx, layer in enumerate(self.layers):
+                if layer_idx == 0 and starts_from_ref_weight and hw_py is not None:
+                    cache_dt = memory.dtype if memory.dtype in (torch.float16, torch.bfloat16) else torch.float32
+                    rpb_cache = getattr(self, "_layer0_rpb_cache", None)
+                    if rpb_cache is None:
+                        rpb_cache = {}
+                        self._layer0_rpb_cache = rpb_cache
+                    cache_key = (hw_py[0], hw_py[1], memory.device, cache_dt)
+                    if cache_key not in rpb_cache:
+                        ref_b1 = self.reference_points.weight.unsqueeze(1).sigmoid()
+                        q_pos_0 = self.ref_point_head(gen_sineembed_for_position(ref_b1, self.d_model))
+                        if cache_dt in (torch.float16, torch.bfloat16) and q_pos_0.dtype != cache_dt:
+                            q_pos_0 = q_pos_0.to(dtype=cache_dt)
+                        if self.boxRPB != "none":
+                            rpb_0_b1 = self._get_rpb_matrix(ref_b1, hw_py)
+                            if cache_dt in (torch.float16, torch.bfloat16) and rpb_0_b1.dtype != cache_dt:
+                                rpb_0_b1 = rpb_0_b1.to(dtype=cache_dt)
+                            rpb_0_b1 = rpb_0_b1.detach()
+                        else:
+                            rpb_0_b1 = None
+                        rpb_cache[cache_key] = (q_pos_0.detach(), rpb_0_b1)
+                    q_pos_0, rpb_0_b1 = rpb_cache[cache_key]
+                    if vr_is_unit:
+                        reference_points_input = query_sine_embed = None
+                        query_pos = q_pos_0.expand(-1, bs, -1)
+                    else:
+                        if vr_cat is None:
+                            vr_cat = torch.cat([valid_ratios, valid_ratios], -1)[None, :]
+                        reference_points_input = reference_boxes[:, :, None] * vr_cat
+                        query_sine_embed = gen_sineembed_for_position(reference_points_input[:, :, 0, :], self.d_model)
+                        query_pos = self.ref_point_head(query_sine_embed)
+                    if rpb_0_b1 is not None:
+                        memory_mask = (
+                            rpb_0_b1.squeeze(0)
+                            if bs == 1
+                            else rpb_0_b1.expand(bs, -1, -1, -1).reshape(
+                                bs * rpb_0_b1.shape[1], rpb_0_b1.shape[2], rpb_0_b1.shape[3]
+                            )
+                        )
+                else:
+                    if vr_cat is None:
+                        vr_cat = torch.cat([valid_ratios, valid_ratios], -1)[None, :]
+                    reference_points_input = reference_boxes[:, :, None] * vr_cat
+                    query_sine_embed = gen_sineembed_for_position(reference_points_input[:, :, 0, :], self.d_model)
+                    query_pos = self.ref_point_head(query_sine_embed)
+                    if self.boxRPB != "none" and reference_boxes is not None:
+                        assert spatial_shapes is not None and spatial_shapes.shape[0] == 1
+                        rpb_hw = hw_py if hw_py is not None else (spatial_shapes[0, 0], spatial_shapes[0, 1])
+                        memory_mask = self._get_rpb_matrix(reference_boxes, rpb_hw).flatten(0, 1)
+
+                output, presence_out = layer(
+                    tgt=output, tgt_query_pos=query_pos, tgt_query_sine_embed=query_sine_embed,
+                    tgt_key_padding_mask=tgt_key_padding_mask, tgt_reference_points=reference_points_input,
+                    memory_text=memory_text, text_attention_mask=text_attention_mask, memory=memory,
+                    memory_key_padding_mask=memory_key_padding_mask, memory_level_start_index=level_start_index,
+                    memory_spatial_shapes=spatial_shapes, memory_pos=pos, self_attn_mask=tgt_mask,
+                    cross_attn_mask=memory_mask, dac=False, dac_use_selfatt_ln=self.dac_use_selfatt_ln,
+                    presence_token=presence_out, **extra_kw, obj_roi_memory_feat=obj_roi_memory_feat,
+                    obj_roi_memory_mask=obj_roi_memory_mask,
+                )
+
+                reference_before_sigmoid = inverse_sigmoid(reference_boxes)
+                normed_out = out_norm(output)
+                delta_unsig = box_head(normed_out if self.use_normed_output_consistently else output)
+                new_reference_points = (delta_unsig + reference_before_sigmoid).sigmoid()
+                reference_boxes = new_reference_points.detach()
+                if layer_idx != n_layers - 1:
+                    intermediate_ref_boxes.append(new_reference_points)
+
+                intermediate.append(normed_out)
+                if has_pres:
+                    layer_pres = self.presence_token_head(self.presence_token_out_norm(presence_out)).squeeze(-1)
+                    if self.clamp_presence_logits:
+                        layer_pres.clamp(min=-self.clamp_presence_logit_max_val, max=self.clamp_presence_logit_max_val)
+                    intermediate_presence_logits.append(layer_pres)
+                    presence_feats = presence_out.clone()
+
+            return (
+                torch.stack(intermediate),
+                torch.stack(intermediate_ref_boxes),
+                torch.stack(intermediate_presence_logits) if has_pres else None,
+                presence_feats,
+            )
+
+        TransformerDecoder.forward = _fast_decoder_forward
+        TransformerDecoder._layer0_rpb_patched = True
+
 
 def _patch_decoder_layers_on_module(module: nn.Module) -> None:
-    """Ensure every `TransformerDecoderLayer` instance inside `module` uses the SDPA + AMP FFN methods."""
+    """Ensure every `TransformerDecoder`, `TransformerDecoderLayer`, and `MultiheadAttention` uses fast methods."""
     _patch_sam3_device_portability()
-    from sam3.model.decoder import TransformerDecoderLayer
+    from sam3.model.decoder import TransformerDecoder, TransformerDecoderLayer
+    from sam3.model.model_misc import MultiheadAttention
 
     for sub in module.modules():
         if isinstance(sub, TransformerDecoderLayer):
-            if "forward" in sub.__dict__:
-                del sub.__dict__["forward"]
-            if "forward_ffn" in sub.__dict__:
-                del sub.__dict__["forward_ffn"]
+            sub.__dict__.pop("forward", None)
+            sub.__dict__.pop("forward_ffn", None)
+        elif isinstance(sub, TransformerDecoder):
+            sub.__dict__.pop("forward", None)
+        elif isinstance(sub, MultiheadAttention):
+            sub.__dict__.pop("forward", None)
 
 
 def build_sam3_tokenizer(repos_dir: str | Path = AUTO_REPOS_DIR) -> Any:
@@ -284,8 +631,6 @@ def letterbox_rgb(
     img_size: int = 896,
 ) -> tuple[np.ndarray, tuple[int, int], tuple[int, int]]:
     """Resize aspect-preservingly so `max(h, w) == img_size` and zero-pad bottom/right to `(img_size, img_size)`."""
-    from PIL import Image
-
     h, w = rgb.shape[:2]
     scale = float(img_size) / float(max(h, w))
     nh, nw = max(1, int(round(h * scale))), max(1, int(round(w * scale)))
@@ -1067,12 +1412,10 @@ class SAM3StudentModel(nn.Module):
     def _clear_runtime_caches(self) -> None:
         self._visual_text_cache = None
         for m in self.modules():
-            cache = getattr(m, "cache", None)
-            if isinstance(cache, dict):
-                cache.clear()
-            coord_cache = getattr(m, "coord_cache", None)
-            if isinstance(coord_cache, dict):
-                coord_cache.clear()
+            for attr in ("cache", "coord_cache", "_layer0_rpb_cache"):
+                d = getattr(m, attr, None)
+                if isinstance(d, dict):
+                    d.clear()
             if hasattr(m, "compilable_cord_cache"):
                 m.compilable_cord_cache = None
             if hasattr(m, "compilable_stored_size"):
@@ -1087,11 +1430,11 @@ class SAM3StudentModel(nn.Module):
 
     def train(self, mode: bool = True):
         if mode:
-            self._visual_text_cache = None
+            self._clear_runtime_caches()
         return super().train(mode)
 
     def load_state_dict(self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False):
-        self._visual_text_cache = None
+        self._clear_runtime_caches()
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def encode_visual_prompt(self, tokenizer: Any = None) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1189,6 +1532,8 @@ class SAM3StudentModel(nn.Module):
             lbl = box_labels.long() if box_labels is not None else torch.ones(boxes_cxcywh.shape[:2], dtype=torch.long, device=dev)
             geo.append_boxes(boxes_cxcywh, lbl)
         prompt, prompt_mask, bb_in = gh._encode_prompt(bb_in, find_in, geo)
+        if fpn2.dtype in (torch.float16, torch.bfloat16) and prompt.dtype != fpn2.dtype:
+            prompt = prompt.to(dtype=fpn2.dtype)
 
         _, img_feats, img_pos_embeds, vis_feat_sizes = gh._get_img_feats(bb_in, img_ids)
         h56, w56 = vis_feat_sizes[-1]
@@ -1206,6 +1551,9 @@ class SAM3StudentModel(nn.Module):
             prompt_key_padding_mask=prompt_mask,
             feat_sizes=vis_feat_sizes,
         )
+        mem["spatial_shapes"]._py_hw = (int(h56), int(w56))
+        if src_kpm is None:
+            mem["valid_ratios"]._all_ones = True
         enc_out = {
             "encoder_hidden_states": mem["memory"],
             "pos_embed": mem["pos_embed"],

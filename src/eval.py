@@ -7,15 +7,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import io
 import json
 import os
 import pickle
 import random
-import sys
 import tempfile
 import time
-import types
 import zipfile
 from collections import defaultdict
 from pathlib import Path
@@ -34,54 +31,20 @@ from torch.utils.data import Dataset
 from model import (
     AUTO_DATA_DIR,
     AUTO_REPOS_DIR,
+    LazyZipReader,
     SAM3StudentModel,
     StandaloneCompactTextEncoder,
     apply_box_prior_and_nms,
     boxes_lb_to_orig_xyxy,
     build_sam3_tokenizer,
+    cuda_supports_hw_bf16,
+    ensure_repo_paths,
     load_student_model,
     preprocess_letterbox,
+    reset_leaked_cuda_autocast,
     unpack_grounding_outputs,
     unpad_mask_logits,
 )
-
-try:
-    from model import cuda_supports_hw_bf16
-except ImportError:
-    def cuda_supports_hw_bf16() -> bool:
-        """Return True only on Ampere (sm_80) or newer GPUs with native BF16 Tensor Cores."""
-        return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
-
-try:
-    from model import ensure_repo_paths
-except ImportError:
-    def ensure_repo_paths(repos_dir: str | Path) -> None:
-        try:
-            import triton  # noqa: F401
-        except ImportError:
-            if "triton" not in sys.modules:
-                tl_mod = types.ModuleType("triton.language")
-                tl_mod.constexpr = int  # type: ignore[attr-defined]
-                tr_mod = types.ModuleType("triton")
-                tr_mod.jit = lambda fn=None, **_kw: (fn if fn is not None else (lambda f: f))  # type: ignore[attr-defined]
-                tr_mod.autotune = lambda **_kw: (lambda f: f)  # type: ignore[attr-defined]
-                tr_mod.heuristics = lambda *_a, **_kw: (lambda f: f)  # type: ignore[attr-defined]
-                tr_mod.Config = lambda *_a, **_kw: None  # type: ignore[attr-defined]
-                tr_mod.cdiv = lambda x, y: (x + y - 1) // y  # type: ignore[attr-defined]
-                tr_mod.next_power_of_2 = lambda n: 1 << (max(1, n) - 1).bit_length()  # type: ignore[attr-defined]
-                tr_mod.language = tl_mod  # type: ignore[attr-defined]
-                sys.modules["triton"] = tr_mod
-                sys.modules["triton.language"] = tl_mod
-        try:
-            import onnx  # noqa: F401
-        except Exception:
-            if "onnx" not in sys.modules:
-                sys.modules["onnx"] = types.ModuleType("onnx")
-        repos_root = Path(repos_dir)
-        for sub in ("efficientvit", "sam3"):
-            p = str(repos_root / sub)
-            if p not in sys.path:
-                sys.path.insert(0, p)
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -235,41 +198,6 @@ class InteractiveClicker:
         x0, x1 = max(0, x - 2), min(self.w, x + 3)
         self._not_clicked[y0:y1, x0:x1] = False
         return np.array(self.coords, dtype=np.float32), np.array(self.labels, dtype=np.int32)
-
-
-class LazyZipReader:
-    """Process-safe lazy ZipFile reader (opens one handle per PID)."""
-
-    def __init__(self, zip_path: str | Path):
-        self.zip_path = str(zip_path)
-        self._zf: zipfile.ZipFile | None = None
-        self._pid: int | None = None
-
-    def _get_zf(self) -> zipfile.ZipFile:
-        pid = os.getpid()
-        if self._zf is None or self._pid != pid:
-            if self._zf is not None:
-                try:
-                    self._zf.close()
-                except Exception:
-                    pass
-            self._zf = zipfile.ZipFile(self.zip_path, "r")
-            self._pid = pid
-        return self._zf
-
-    def namelist(self) -> list[str]:
-        return self._get_zf().namelist()
-
-    def read_rgb(self, member: str) -> np.ndarray:
-        raw = self._get_zf().read(member)
-        with Image.open(io.BytesIO(raw)) as im:
-            return np.array(im.convert("RGB"), dtype=np.uint8)
-
-    def read_mask(self, member: str) -> np.ndarray:
-        raw = self._get_zf().read(member)
-        with Image.open(io.BytesIO(raw)) as im:
-            arr = np.array(im.convert("L"), dtype=np.uint8)
-        return arr > 127
 
 
 def index_hqseg_zip_splits(
@@ -1842,6 +1770,7 @@ def main() -> None:
     data_dir = Path(args.data_dir)
     os.environ["HF_HOME"] = str(data_dir / "checkpoints" / "openclip_cache")
     ensure_repo_paths(args.repos_dir)
+    reset_leaked_cuda_autocast()
 
     device, amp_dtype = resolve_device_and_amp()
     prompt_chunk = resolve_prompt_chunk(device, args.prompt_chunk)
