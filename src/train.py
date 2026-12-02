@@ -26,16 +26,21 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import io
 import json
+import math
 import os
 import random
 import re
+import sys
 import time
+import types
 import zipfile
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -44,13 +49,211 @@ from PIL import Image
 from scipy.optimize import linear_sum_assignment
 from torch.utils.data import DataLoader, Dataset
 
-from datasets_zip import LazyZipReader
-import model as model_mod
-from model import AUTO_DATA_DIR, AUTO_REPOS_DIR, SAM3StudentModel, build_sam3_tokenizer, letterbox_rgb, preprocess_letterbox
-from models_wrapper import ensure_repo_paths
-from train_text_encoder import COLORS, MATERIALS, build_lr_lambda, is_leaked
-from unified_student import reset_leaked_cuda_autocast
-from v2_train_mask_decoder import _sample_dt_peak, compute_actual_iou, sample_error_click, valid_dice_only, valid_mask_loss
+from model import (
+    AUTO_DATA_DIR,
+    AUTO_REPOS_DIR,
+    SAM3StudentModel,
+    build_sam3_tokenizer,
+    cuda_supports_hw_bf16,
+    letterbox_rgb,
+    load_student_model,
+    preprocess_letterbox,
+)
+
+Image.MAX_IMAGE_PIXELS = None
+POS_CONCEPTS_FILENAME = "pos_concepts.json"
+
+
+def ensure_repo_paths(repos_dir: str | Path) -> None:
+    """Register local `efficientvit` and `sam3` repos on `sys.path` with lightweight Triton/ONNX shims."""
+    try:
+        import triton  # noqa: F401
+    except ImportError:
+        if "triton" not in sys.modules:
+            tl_mod = types.ModuleType("triton.language")
+            tl_mod.constexpr = int  # type: ignore[attr-defined]
+            tr_mod = types.ModuleType("triton")
+            tr_mod.jit = lambda fn=None, **_kw: (fn if fn is not None else (lambda f: f))  # type: ignore[attr-defined]
+            tr_mod.autotune = lambda **_kw: (lambda f: f)  # type: ignore[attr-defined]
+            tr_mod.heuristics = lambda *_a, **_kw: (lambda f: f)  # type: ignore[attr-defined]
+            tr_mod.Config = lambda *_a, **_kw: None  # type: ignore[attr-defined]
+            tr_mod.cdiv = lambda x, y: (x + y - 1) // y  # type: ignore[attr-defined]
+            tr_mod.next_power_of_2 = lambda n: 1 << (max(1, n) - 1).bit_length()  # type: ignore[attr-defined]
+            tr_mod.language = tl_mod  # type: ignore[attr-defined]
+            sys.modules["triton"] = tr_mod
+            sys.modules["triton.language"] = tl_mod
+
+    try:
+        import onnx  # noqa: F401
+    except Exception:
+        if "onnx" not in sys.modules:
+            sys.modules["onnx"] = types.ModuleType("onnx")
+
+    base = Path(repos_dir)
+    for sub in ("efficientvit", "sam3"):
+        p = str(base / sub)
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+
+def reset_leaked_cuda_autocast() -> None:
+    """Unwind any leaked global `torch.autocast('cuda').__enter__()` from SAM 3 imports/builders."""
+    def _nesting() -> int:
+        n1 = torch.autocast_increment_nesting()
+        torch.autocast_decrement_nesting()
+        return n1 - 1
+
+    while _nesting() > 0:
+        torch.autocast_decrement_nesting()
+    if torch.cuda.is_available():
+        torch.set_autocast_enabled("cuda", False)
+    torch.set_autocast_enabled("cpu", False)
+    torch.set_autocast_cache_enabled(True)
+    torch.clear_autocast_cache()
+
+
+class LazyZipReader:
+    """Process-safe lazy ZipFile reader (opens one handle per PID for multi-worker DataLoaders)."""
+
+    def __init__(self, zip_path: str | Path):
+        self.zip_path = str(zip_path)
+        self._zf: zipfile.ZipFile | None = None
+        self._pid: int | None = None
+
+    def _get_zf(self) -> zipfile.ZipFile:
+        pid = os.getpid()
+        if self._zf is None or self._pid != pid:
+            if self._zf is not None:
+                with contextlib.suppress(Exception):
+                    self._zf.close()
+            self._zf = zipfile.ZipFile(self.zip_path, "r")
+            self._pid = pid
+        return self._zf
+
+    def namelist(self) -> list[str]:
+        return self._get_zf().namelist()
+
+    def read_rgb(self, member: str) -> np.ndarray:
+        raw = self._get_zf().read(member)
+        with Image.open(io.BytesIO(raw)) as im:
+            return np.array(im.convert("RGB"), dtype=np.uint8)
+
+
+def build_lr_lambda(warmup_steps: int, total_steps: int):
+    """Linear warmup followed by cosine decay down to `0.05 * lr`."""
+    def _fn(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(max(1, warmup_steps))
+        prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, prog))))
+    return _fn
+
+
+def valid_mask_loss(
+    logits: torch.Tensor, target_logits: torch.Tensor, target_bin: torch.Tensor, nh: int, nw: int
+) -> torch.Tensor:
+    """Compute `BCE + 0.5*soft_BCE + Dice + 0.4*boundary_BCE` inside valid letterbox region `[:nh, :nw]`."""
+    lg = logits[..., :nh, :nw].float()
+    tb = target_bin[..., :nh, :nw].float()
+    ts = torch.sigmoid(target_logits[..., :nh, :nw].float())
+    bce = F.binary_cross_entropy_with_logits(lg, tb) + 0.5 * F.binary_cross_entropy_with_logits(lg, ts)
+    pr = lg.sigmoid().reshape(-1, nh * nw)
+    tg = tb.reshape(-1, nh * nw)
+    inter = (pr * tg).sum(dim=1)
+    denom = pr.sum(dim=1) + tg.sum(dim=1)
+    dice = (1.0 - (2.0 * inter + 1e-5) / (denom + 1e-5)).mean()
+
+    lg_4d = lg.reshape(-1, 1, nh, nw)
+    tb_4d = tb.reshape(-1, 1, nh, nw)
+    dil = F.max_pool2d(tb_4d, kernel_size=3, stride=1, padding=1)
+    ero = -F.max_pool2d(-tb_4d, kernel_size=3, stride=1, padding=1)
+    bnd = (dil - ero) > 0.5
+    bnd_bce = F.binary_cross_entropy_with_logits(lg_4d[bnd], tb_4d[bnd]) if bnd.any() else 0.0
+    return bce + dice + 0.4 * bnd_bce
+
+
+def valid_dice_only(logits: torch.Tensor, target_bin: torch.Tensor, nh: int, nw: int) -> torch.Tensor:
+    pr = logits[..., :nh, :nw].float().sigmoid().reshape(-1, nh * nw)
+    tg = target_bin[..., :nh, :nw].float().reshape(-1, nh * nw)
+    inter = (pr * tg).sum(dim=1)
+    denom = pr.sum(dim=1) + tg.sum(dim=1)
+    return (1.0 - (2.0 * inter + 1e-5) / (denom + 1e-5)).mean()
+
+
+@torch.no_grad()
+def compute_actual_iou(logits: torch.Tensor, target_bin: torch.Tensor, nh: int, nw: int) -> torch.Tensor:
+    """Compute binary IoU `(B, K)` between student mask logits and target inside `[:nh, :nw]`."""
+    p = (logits[..., :nh, :nw] > 0.0).float()
+    t = (target_bin[..., :nh, :nw] > 0.5).float()
+    inter = (p * t).flatten(-2).sum(dim=-1)
+    union = ((p + t) > 0.0).float().flatten(-2).sum(dim=-1).clamp(min=1.0)
+    return inter / union
+
+
+def _sample_dt_peak(region_bool: np.ndarray, rng: random.Random, top_frac: float = 0.65) -> tuple[float, int, int]:
+    """Compute Euclidean distance transform on `region_bool` and sample near its interior center."""
+    if not region_bool.any():
+        return 0.0, 0, 0
+    h, w = region_bool.shape
+    padded = np.pad(region_bool.astype(np.uint8), ((1, 1), (1, 1)), mode="constant", constant_values=0)
+    dt = cv2.distanceTransform(padded, cv2.DIST_L2, 0)[1 : h + 1, 1 : w + 1]
+    max_dt = float(dt.max())
+    if max_dt <= 0.0:
+        ys, xs = np.nonzero(region_bool)
+        k = rng.randrange(len(ys))
+        return 0.5, int(xs[k]), int(ys[k])
+    ys, xs = np.nonzero(dt >= top_frac * max_dt)
+    k = rng.randrange(len(ys))
+    return max_dt, int(xs[k]), int(ys[k])
+
+
+def sample_error_click(
+    target_bin: torch.Tensor,
+    pred_logits: torch.Tensor,
+    nh224: int,
+    nw224: int,
+    rng: random.Random,
+    fallback_xy: tuple[float, float],
+    clicked_yx: set[tuple[int, int]] | None = None,
+) -> tuple[float, float, int]:
+    """Distance-transform corrective click (`fn_dt >= fp_dt` + interior jitter)."""
+    tgt = (target_bin[:nh224, :nw224] > 0.5).cpu().numpy()
+    prd = (pred_logits[:nh224, :nw224] > 0.0).cpu().numpy()
+    not_clicked = np.ones_like(tgt, dtype=bool)
+    if clicked_yx:
+        for cy, cx in clicked_yx:
+            not_clicked[max(0, cy - 1) : min(nh224, cy + 2), max(0, cx - 1) : min(nw224, cx + 2)] = False
+    fn = tgt & (~prd) & not_clicked
+    fp = (~tgt) & prd & not_clicked
+    fn_dt, fn_x, fn_y = _sample_dt_peak(fn, rng)
+    fp_dt, fp_x, fp_y = _sample_dt_peak(fp, rng)
+    if fn_dt == 0.0 and fp_dt == 0.0:
+        return fallback_xy[0], fallback_xy[1], 1
+    x, y, lbl = (fn_x, fn_y, 1) if (fn_dt >= fp_dt and fn_dt > 0.0) else (fp_x, fp_y, 0)
+    if clicked_yx is not None:
+        clicked_yx.add((y, x))
+    return float(x) * 4.0 + 2.0, float(y) * 4.0 + 2.0, lbl
+
+
+BANNED_SUBSTRINGS: frozenset[str] = frozenset({
+    "baseball helmet", "double decker", "wearing glasses", "wooden furniture",
+    "front wheel", "white shirt", "green grass", "traffic sign", "brick wall",
+    "animal head", "metallic pole", "blue sky", "building facade", "tree branch",
+    "car headlight", "footwear", "baseball cap", "wooden bench", "eyeglasses", "striped animal",
+})
+COLORS: tuple[str, ...] = (
+    "red", "blue", "green", "yellow", "white", "black", "brown", "gray",
+    "orange", "pink", "silver", "dark", "golden", "purple", "beige",
+)
+MATERIALS: tuple[str, ...] = (
+    "wooden", "metal", "metallic", "plastic", "glass", "ceramic", "leather",
+    "brick", "stone", "rubber", "fabric", "paper", "concrete", "steel",
+)
+
+
+def is_leaked(phrase: str) -> bool:
+    pl = phrase.lower().strip()
+    return any(b in pl for b in BANNED_SUBSTRINGS)
 
 
 ZERO_LABEL_ANCHOR_CONCEPTS: tuple[str, ...] = (
@@ -60,7 +263,6 @@ ZERO_LABEL_ANCHOR_CONCEPTS: tuple[str, ...] = (
     "tree", "plant", "grass", "sky", "cloud", "water", "light", "lamp", "sign", "pole",
     "fence", "bag", "backpack", "shirt", "jacket", "pants", "shoes", "hat", "hand", "face", "hair",
 )
-
 ZERO_LABEL_OBJECT_CONCEPTS: tuple[str, ...] = (
     "dog", "cat", "bird", "horse", "cow", "sheep", "elephant", "bear", "zebra", "giraffe",
     "duck", "goose", "fish", "butterfly", "insect", "train", "airplane", "boat", "ship", "helicopter",
@@ -80,7 +282,6 @@ ZERO_LABEL_OBJECT_CONCEPTS: tuple[str, ...] = (
     "tennis racket", "baseball bat", "baseball glove", "frisbee", "guitar", "piano", "drum", "scissors",
     "teddy bear", "toy", "candle", "lantern", "ladder", "rope", "chain", "pipe", "wire", "rock", "mountain", "sand", "snow",
 )
-
 ZERO_LABEL_PART_CONCEPTS: tuple[str, ...] = (
     "wheel", "car wheel", "bicycle wheel", "tire", "windshield", "car door", "car window", "car roof",
     "car bumper", "side mirror", "license plate", "steering wheel", "taillight", "bicycle frame",
@@ -90,7 +291,6 @@ ZERO_LABEL_PART_CONCEPTS: tuple[str, ...] = (
     "spout", "dog ear", "dog tail", "cat ear", "cat tail", "bird wing", "bird beak", "horse leg",
     "tree trunk", "leaf", "flower petal", "house roof", "house window", "stone bridge", "train track",
 )
-
 ZERO_LABEL_ATTR_CONCEPTS: tuple[str, ...] = (
     "red car", "white car", "black car", "silver car", "blue car", "wooden table", "wooden chair",
     "wooden door", "wooden fence", "metal fence", "metal gate", "glass window", "glass bottle",
@@ -99,11 +299,9 @@ ZERO_LABEL_ATTR_CONCEPTS: tuple[str, ...] = (
     "white plate", "black shoes", "blue jacket", "red shirt", "black shirt", "open door", "closed window",
     "parked car", "walking person", "red object", "white object", "black object", "wooden object", "metal object",
 )
-
 ZERO_LABEL_PARTS_SHORT: tuple[str, ...] = (
     "wheel", "handle", "door", "window", "leg", "head", "ear", "tail", "wing", "roof", "lid", "strap", "edge", "top",
 )
-
 DEFAULT_ZERO_LABEL_VOCAB: tuple[str, ...] = tuple(
     p
     for p in dict.fromkeys(
@@ -155,7 +353,12 @@ def sample_zero_label_candidates(
     k_pool: int,
     known_pos: list[str] | None = None,
 ) -> list[str]:
-    """Sample `k_pool` diverse open-vocab candidate phrases per unlabeled image (zero human labels)."""
+    """Sample `k_pool` diverse open-vocab candidate phrases per unlabeled image (zero human labels).
+
+    When `known_pos` has `>= 2` verified positives, seeds `min(2, k_pool)` known positives and fills the
+    remaining `k_pool - 2` slots with random negatives from `vocab` (excluding `known_pos`), allowing
+    `run_phase_grounding` to cut `k_pool` from `vocab_pool_size` (`8`) down to `m_per_img` (`4`).
+    """
     k_eff = max(1, int(k_pool))
     out: list[str] = []
     seen: set[str] = set()
@@ -167,52 +370,165 @@ def sample_zero_label_candidates(
             seen.add(s)
             out.append(s)
 
-    if known_pos:
-        pos_shuf = list(dict.fromkeys(known_pos))
+    pos_clean = [kp.strip().lower() for kp in dict.fromkeys(known_pos or []) if kp.strip() and not is_leaked(kp)]
+    known_set = set(pos_clean)
+
+    if pos_clean:
+        pos_shuf = list(pos_clean)
         rng.shuffle(pos_shuf)
-        for kp in pos_shuf[: min(2, max(1, k_eff // 3))]:
+        n_pos_keep = min(2, len(pos_shuf), k_eff) if len(pos_shuf) >= 2 else min(1, k_eff)
+        for kp in pos_shuf[:n_pos_keep]:
             _push(kp)
-        base_nouns = [kp for kp in pos_shuf if " " not in kp] or pos_shuf
-        base = rng.choice(base_nouns)
-        for _ in range(4):
-            cand_attr = f"{rng.choice(hard_mods)} {base}"
-            if not is_leaked(cand_attr):
-                _push(cand_attr)
-                break
-        if " " not in base and len(out) < k_eff:
+        if len(pos_shuf) < 2 and len(out) < k_eff and "custom" not in vocab:
+            base_nouns = [kp for kp in pos_shuf if " " not in kp] or pos_shuf
+            base = rng.choice(base_nouns)
             for _ in range(4):
-                cand_part = f"{base} {rng.choice(ZERO_LABEL_PARTS_SHORT)}"
-                if not is_leaked(cand_part):
-                    _push(cand_part)
+                cand_attr = f"{rng.choice(hard_mods)} {base}"
+                if not is_leaked(cand_attr):
+                    _push(cand_attr)
                     break
+            if " " not in base and len(out) < k_eff:
+                for _ in range(4):
+                    cand_part = f"{base} {rng.choice(ZERO_LABEL_PARTS_SHORT)}"
+                    if not is_leaked(cand_part):
+                        _push(cand_part)
+                        break
+
+    def _push_neg(ph: str) -> None:
+        s = ph.strip().lower()
+        if s and s not in known_set:
+            _push(s)
 
     if "custom" in vocab:
-        pool = vocab["custom"]
+        pool = [p for p in vocab["custom"] if p not in known_set]
         if len(pool) <= k_eff - len(out):
             for ph in pool:
-                _push(ph)
-        else:
+                _push_neg(ph)
+        elif k_eff > len(out):
             for ph in rng.sample(pool, k=min(len(pool), k_eff - len(out) + 2)):
                 if len(out) >= k_eff:
                     break
-                _push(ph)
-    else:
+                _push_neg(ph)
+    elif len(out) < k_eff:
+        rem = k_eff - len(out)
         anc, obj, prt, atr = vocab["anchor"], vocab["object"], vocab["part"], vocab["attr"]
-        n_anc = max(1, round(0.38 * k_eff))
-        n_obj = max(1, round(0.37 * k_eff))
-        n_prt = max(1, k_eff // 6) if k_eff >= 4 else 0
-        for pool, cnt in ((anc, n_anc), (obj, n_obj), (prt, n_prt), (atr, k_eff)):
+        n_anc = max(1, round(0.38 * rem))
+        n_obj = max(1, round(0.37 * rem))
+        n_prt = max(1, rem // 6) if rem >= 4 else 0
+        for pool, cnt in ((anc, n_anc), (obj, n_obj), (prt, n_prt), (atr, rem)):
             if len(out) >= k_eff or cnt <= 0 or not pool:
                 continue
-            for ph in rng.sample(pool, k=min(len(pool), cnt + 1)):
+            for ph in rng.sample(pool, k=min(len(pool), cnt + 2)):
                 if len(out) >= k_eff:
                     break
-                _push(ph)
+                _push_neg(ph)
 
+    neg_all = [p for p in vocab["all"] if p not in known_set]
+    for _ in range(64):
+        if len(out) >= k_eff or not neg_all:
+            break
+        _push_neg(rng.choice(neg_all))
     all_pool = vocab["all"]
-    while len(out) < min(k_eff, len(all_pool)):
+    for _ in range(64):
+        if len(out) >= min(k_eff, len(all_pool)) or not all_pool:
+            break
         _push(rng.choice(all_pool))
     return out[:k_eff]
+
+
+def resolve_step_candidates(
+    base_cand_ps: list[list[str]],
+    step_img_keys: list[str],
+    pos_memory: dict[str, list[str]],
+    vocab: dict[str, list[str]],
+    rng: random.Random,
+    m_per_img: int,
+    vocab_pool_size: int = 8,
+) -> list[list[str]]:
+    """Sample `k_pool = m_per_img` once `pos_memory` has `>= 2` verified positives for an image (`2x` faster DETR)."""
+    m_eff = max(1, int(m_per_img))
+    full_pool = max(m_eff, int(vocab_pool_size))
+    out: list[list[str]] = []
+    for bi, base_cp in enumerate(base_cand_ps):
+        known = pos_memory.get(step_img_keys[bi]) if bi < len(step_img_keys) else None
+        if known and len(known) >= 2:
+            out.append(sample_zero_label_candidates(vocab, rng, k_pool=m_eff, known_pos=known))
+        elif known:
+            out.append(sample_zero_label_candidates(vocab, rng, k_pool=max(len(base_cp), full_pool), known_pos=known))
+        else:
+            out.append(list(base_cp))
+    return out
+
+
+def load_pos_concepts_cache(cache_dir: str | Path = "") -> dict[str, list[str]]:
+    """Safely reload persisted `{img_key: [verified_pos_phrases...]}` from `<cache_dir>/pos_concepts.json`."""
+    if not str(cache_dir).strip():
+        return {}
+    p = Path(cache_dir) / POS_CONCEPTS_FILENAME
+    if not p.is_file():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    entries = raw.get("pos_concepts", raw) if isinstance(raw.get("pos_concepts"), dict) else raw
+    out: dict[str, list[str]] = {}
+    for k, vals in entries.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(vals, list):
+            continue
+        clean = [s.strip().lower() for s in vals if isinstance(s, str) and len(s.strip()) >= 2 and not is_leaked(s)]
+        dedup = list(dict.fromkeys(clean))[:12]
+        if dedup:
+            out[k.strip()] = dedup
+    return out
+
+
+def save_pos_concepts_cache(
+    cache_dir: str | Path,
+    pos_memory: dict[str, list[str]],
+    rank: int = 0,
+) -> Path | None:
+    """Atomically write `<cache_dir>/pos_concepts.json` on rank 0 (merging any previously persisted entries)."""
+    if rank != 0 or not str(cache_dir).strip():
+        return None
+    cdir = Path(cache_dir)
+    cdir.mkdir(parents=True, exist_ok=True)
+    out_p = cdir / POS_CONCEPTS_FILENAME
+    merged = load_pos_concepts_cache(cdir)
+    for k, vals in pos_memory.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(vals, list):
+            continue
+        clean = [s.strip().lower() for s in vals if isinstance(s, str) and len(s.strip()) >= 2 and not is_leaked(s)]
+        if clean:
+            prev = merged.get(k.strip(), [])
+            merged[k.strip()] = list(dict.fromkeys([*clean, *prev]))[:12]
+    tmp_p = cdir / f".{POS_CONCEPTS_FILENAME}.tmp.{os.getpid()}"
+    tmp_p.write_text(json.dumps(merged, sort_keys=True), encoding="utf-8")
+    os.replace(tmp_p, out_p)
+    return out_p
+
+
+def _sync_and_save_pos_concepts(
+    cache_dir: str | Path,
+    pos_memory: dict[str, list[str]],
+    rank: int = 0,
+    world_size: int = 1,
+) -> Path | None:
+    """Merge `pos_memory` across distributed ranks (when active) and atomically persist on rank 0."""
+    if not str(cache_dir).strip():
+        return None
+    if world_size > 1 and dist.is_available() and dist.is_initialized():
+        gathered: list[dict[str, list[str]]] = [{} for _ in range(world_size)]
+        dist.all_gather_object(gathered, pos_memory)
+        for d in gathered:
+            if isinstance(d, dict):
+                for k, vals in d.items():
+                    if vals:
+                        prev = pos_memory.get(k, [])
+                        pos_memory[k] = list(dict.fromkeys([*prev, *vals]))[:12]
+    return save_pos_concepts_cache(cache_dir, pos_memory, rank=rank)
 
 
 def select_prompts_from_teacher_scores(
@@ -814,19 +1130,13 @@ def build_teacher_cache(
 
 
 class _PIDSafeZipDataset(Dataset):
-    """Base Dataset that lazily opens a distinct `LazyZipReader` per worker PID (never shared across `fork`)."""
+    """Base Dataset wrapping `LazyZipReader` (which maintains an isolated handle per worker PID)."""
 
     def __init__(self, zip_path: str | Path):
-        self.zip_path = str(zip_path)
-        self._readers: dict[int, LazyZipReader] = {}
+        self._reader = LazyZipReader(zip_path)
 
     def _get_reader(self) -> LazyZipReader:
-        pid = os.getpid()
-        reader = self._readers.get(pid)
-        if reader is None:
-            reader = LazyZipReader(self.zip_path)
-            self._readers[pid] = reader
-        return reader
+        return self._reader
 
 
 class PyramidZipDataset(_PIDSafeZipDataset):
@@ -928,12 +1238,6 @@ class GroundingZipDataset(_PIDSafeZipDataset):
 
 def _collate_grounding(batch: list[tuple[Any, ...]]) -> dict[str, Any]:
     x_s, x_teach, xs_cached, hw56, hw112, hw224, cand_ps = zip(*batch)
-    flat_phrases: list[str] = []
-    flat_img_ids: list[int] = []
-    for bi, cp_list in enumerate(cand_ps):
-        for cp in cp_list:
-            flat_phrases.append(cp)
-            flat_img_ids.append(bi)
     out: dict[str, Any] = {
         "x_s": torch.stack(x_s, dim=0),
         "xs_cached": list(xs_cached),
@@ -942,8 +1246,6 @@ def _collate_grounding(batch: list[tuple[Any, ...]]) -> dict[str, Any]:
         "hw112": list(hw112),
         "hw224": list(hw224),
         "cand_ps": [list(cp) for cp in cand_ps],
-        "flat_phrases": flat_phrases,
-        "flat_img_ids": flat_img_ids,
     }
     if all(t is not None for t in x_teach):
         out["x_teach"] = torch.stack(x_teach, dim=0)
@@ -1075,15 +1377,30 @@ def forward_seg_with_embeds(
     }
 
 
+def _infer_text_ckpt_arch(text_ckpt: str | Path) -> tuple[int, int, int]:
+    """Infer `(text_rank, text_layers, text_loops)` from a standalone SVD text checkpoint."""
+    p = Path(text_ckpt)
+    if not p.is_file():
+        return 192, 12, 1
+    raw = torch.load(str(p), map_location="cpu", weights_only=True)
+    sd = raw.get("state_dict", raw) if isinstance(raw, dict) else {}
+    rank = int(sd["emb_u.weight"].shape[1]) if "emb_u.weight" in sd else 192
+    layer_ids = [int(k.split(".")[2]) for k in sd if k.startswith("transformer.resblocks.") and k.split(".")[2].isdigit()]
+    layers = (max(layer_ids) + 1) if layer_ids else 12
+    loops = int(sd["loop_embed"].shape[0]) if ("loop_embed" in sd and sd["loop_embed"].ndim >= 1) else 1
+    return rank, layers, loops
+
+
 def copy_sam3_pretrained_heads(
     model: SAM3StudentModel,
     sam3: torch.nn.Module,
     text_ckpt: str | Path,
     args: argparse.Namespace | None = None,
 ) -> None:
-    """Populate `grounding_head` (including `UniversalSegmentationHead`), interactive heads, and `12L` text tower."""
+    """Populate `grounding_head` (including `UniversalSegmentationHead`), interactive heads, and compact text tower."""
     gh = model.grounding_head
-    gh.transformer.load_state_dict(sam3.transformer.state_dict(), strict=True)
+    gh_tr_sd = gh.transformer.state_dict()
+    gh.transformer.load_state_dict({k: v for k, v in sam3.transformer.state_dict().items() if k in gh_tr_sd}, strict=True)
     gh.dot_prod_scoring.load_state_dict(sam3.dot_prod_scoring.state_dict(), strict=True)
     geo_sd = {k: v for k, v in sam3.geometry_encoder.state_dict().items() if not k.startswith("mask_encoder.")}
     gh.geometry_encoder.load_state_dict(geo_sd, strict=True)
@@ -1098,7 +1415,9 @@ def copy_sam3_pretrained_heads(
     model.dynamic_multimask_stability = dms
     model.mask_decoder.dynamic_multimask_via_stability = dms
 
-    model.text_encoder.load_state_dict(torch.load(str(text_ckpt), map_location="cpu", weights_only=True), strict=True)
+    raw_txt = torch.load(str(text_ckpt), map_location="cpu", weights_only=True)
+    txt_sd = raw_txt.get("state_dict", raw_txt) if isinstance(raw_txt, dict) and "state_dict" in raw_txt else raw_txt
+    model.text_encoder.load_state_dict(txt_sd, strict=True)
 
 
 def enable_frozen_detr_act_ckpt(gh: torch.nn.Module) -> None:
@@ -1275,16 +1594,43 @@ def save_student_ckpt(model: SAM3StudentModel, out_path: str | Path, extra_meta:
         k: (v.detach().to(torch.bfloat16).cpu() if (v.is_floating_point() and v.ndim >= 2) else v.detach().cpu())
         for k, v in model.state_dict().items()
     }
+    tr = getattr(getattr(model, "grounding_head", None), "transformer", None)
+    enc_l = getattr(getattr(tr, "encoder", None), "layers", None)
+    dec_l = getattr(getattr(tr, "decoder", None), "layers", None)
+    te = getattr(model, "text_encoder", None)
+    te_res = getattr(getattr(te, "transformer", None), "resblocks", None)
+
+    num_enc_layers = (
+        len(enc_l)
+        if isinstance(enc_l, (list, tuple, torch.nn.ModuleList))
+        else int(getattr(model, "num_enc_layers", 6))
+    )
+    num_dec_layers = (
+        len(dec_l)
+        if isinstance(dec_l, (list, tuple, torch.nn.ModuleList))
+        else int(getattr(model, "num_dec_layers", 6))
+    )
+    text_rank = int(getattr(te, "rank", getattr(model, "text_rank", 192)))
+    text_layers = (
+        len(te_res)
+        if isinstance(te_res, (list, tuple, torch.nn.ModuleList))
+        else int(getattr(te, "num_layers", getattr(model, "text_layers", 12)))
+    )
+    text_loops = int(getattr(te, "num_loops", getattr(model, "text_loops", 1)))
+
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "arch": "SAM3StudentModel",
         "backbone_name": model.backbone_name,
         "neck_variant": getattr(model, "neck_variant", "dual"),
-        "img_size": model.img_size,
-        "num_enc_layers": 6,
-        "num_dec_layers": 6,
-        "use_padding_mask": model.use_padding_mask,
+        "img_size": int(model.img_size),
+        "num_enc_layers": num_enc_layers,
+        "num_dec_layers": num_dec_layers,
+        "text_rank": text_rank,
+        "text_layers": text_layers,
+        "text_loops": text_loops,
+        "use_padding_mask": bool(model.use_padding_mask),
         "dynamic_multimask_stability": bool(getattr(model, "dynamic_multimask_stability", False)),
         "state_dict": bf16_sd,
     }
@@ -1294,65 +1640,20 @@ def save_student_ckpt(model: SAM3StudentModel, out_path: str | Path, extra_meta:
     print(f"Saved BF16 student checkpoint to {p}", flush=True)
 
 
-def _cuda_supports_hw_bf16() -> bool:
-    """Use `model.cuda_supports_hw_bf16()` when available (sm_80+ native BF16; Volta sm_70 -> FP16)."""
-    fn = getattr(model_mod, "cuda_supports_hw_bf16", None)
-    if fn is not None:
-        return bool(fn())
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
-
-
-def _get_concept_highres_modules(neck: torch.nn.Module) -> list[torch.nn.Module]:
-    """Return high-resolution concept FPN modules for either `DualPyramidNeck` or `SharedLitePyramidNeck`."""
-    if hasattr(neck, "concept_highres_modules"):
-        return list(neck.concept_highres_modules())
-    if hasattr(neck, "cfpn1_out"):
-        return [
-            neck.cfpn1_lat, neck.cfpn1_top, neck.cfpn1_norm, neck.cfpn1_out,
-            neck.cfpn0_lat, neck.cfpn0_top, neck.cfpn0_norm, neck.cfpn0_out,
-        ]
-    mods: list[torch.nn.Module] = [
-        neck.lat_s1, neck.top_p1, neck.norm_p1,
-        neck.lat_s0, neck.top_p0, neck.norm_p0,
-        neck.cfpn1_proj, neck.cfpn0_proj,
-    ]
-    if getattr(neck, "has_s0", False) and hasattr(neck, "s0_edge"):
-        mods.append(neck.s0_edge)
-    return mods
-
-
 def _get_seg_cal_neck_modules(model: SAM3StudentModel, args: argparse.Namespace) -> list[torch.nn.Module]:
     """Select trainable high-res neck modules for `--only_seg_head` / `--only_concept_highres`.
 
     When `neck_variant == "shared_lite"` and `--warmstart_v2_ckpt` is set, use `concept_proj_modules()`
-    (`[cfpn1_proj, cfpn0_proj]`, 98K params) so the `v2`-trained shared interactive stem stays 100% locked.
+    (`[cfpn1_proj, cfpn0_proj]`, 99.3K params) so the `v2`-trained shared interactive stem stays 100% locked.
     """
-    neck = model.neck
     if getattr(model, "neck_variant", "dual") == "shared_lite" and bool(getattr(args, "warmstart_v2_ckpt", "")):
-        if hasattr(neck, "concept_proj_modules"):
-            return list(getattr(neck, "concept_proj_modules", neck.concept_highres_modules)())
-        if hasattr(neck, "cfpn1_proj") and hasattr(neck, "cfpn0_proj"):
-            return [neck.cfpn1_proj, neck.cfpn0_proj]
-        return list(getattr(neck, "concept_proj_modules", neck.concept_highres_modules)())
-    return _get_concept_highres_modules(neck)
+        return list(model.neck.concept_proj_modules())
+    return list(model.neck.concept_highres_modules())
 
 
 def _get_interactive_modules(model: SAM3StudentModel) -> list[torch.nn.Module]:
-    """Return interactive-only trainable modules (0.00% grounding drift) for both `dual` and `shared_lite` necks."""
-    neck = model.neck
-    if hasattr(neck, "interactive_modules"):
-        return [*neck.interactive_modules(), model.prompt_encoder, model.mask_decoder]
-    if hasattr(neck, "cfpn1_out"):
-        mods: list[torch.nn.Module] = [
-            neck.int_proj,
-            neck.lat_s1, neck.top_p1, neck.norm_p1, neck.hr1,
-            neck.lat_s0, neck.top_p0, neck.norm_p0, neck.hr0,
-            model.prompt_encoder, model.mask_decoder,
-        ]
-        if getattr(neck, "has_s0", False) and hasattr(neck, "s0_edge"):
-            mods.append(neck.s0_edge)
-        return mods
-    return [neck.int_proj, neck.hr1, neck.hr0, model.prompt_encoder, model.mask_decoder]
+    """Return interactive-only trainable modules (`0.00%` grounding drift) for both `dual` and `shared_lite` necks."""
+    return [*model.neck.interactive_modules(), model.prompt_encoder, model.mask_decoder]
 
 
 def get_readout_modules(model: SAM3StudentModel) -> list[torch.nn.Module]:
@@ -2062,8 +2363,8 @@ def score_and_select_teacher_grounding(
                 m_select=m_per_img,
             )
             if pos_memory is not None and img_keys is not None and strong_pos:
-                if len(pos_memory) > 16384 and img_keys[bi] not in pos_memory:
-                    pos_memory.clear()
+                if len(pos_memory) >= 65536 and img_keys[bi] not in pos_memory:
+                    pos_memory.pop(next(iter(pos_memory)), None)
                 prev_pos = pos_memory.get(img_keys[bi], [])
                 pos_memory[img_keys[bi]] = list(dict.fromkeys([*strong_pos, *prev_pos]))[:12]
 
@@ -2194,7 +2495,7 @@ def run_phase_grounding(
 
     t_txt_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     s_txt_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-    pos_memory: dict[str, list[str]] = {}
+    pos_memory: dict[str, list[str]] = load_pos_concepts_cache(tcache_dir)
     online_rng = random.Random(4049 + rank * 10007)
     with torch.no_grad(), _amp_ctx(device, amp_dtype):
         tv_d = sam3.backbone.forward_text(["visual"], device=device)
@@ -2224,7 +2525,7 @@ def run_phase_grounding(
 
     if rank == 0:
         print(
-            f"[Phase: grounding] zero-label vocab={len(vocab['all'])} pool={k_pool}->{m_per_img} "
+            f"[Phase: grounding] zero-label vocab={len(vocab['all'])} pool={k_pool}->{m_per_img} pos_mem={len(pos_memory)} "
             f"backbone={model.backbone_name} neck={getattr(model, 'neck_variant', 'dual')} "
             f"tune_readout={bool(readout_params)} student_amp={use_student_amp} cache={bool(ds.teacher_cache.enabled)} "
             f"bs={bs}x{world_size}x{m_per_img} prompts workers={args.num_workers} | steps {args.start_step + 1}..{args.end_step}...",
@@ -2241,14 +2542,10 @@ def run_phase_grounding(
         hw56, hw112, hw224 = batch["hw56"], batch["hw112"], batch["hw224"]
         step_off = (step - args.start_step - 1) * bs
         step_img_keys = [teacher_cache_key(rank_items[step_off + bi][0]) for bi in range(len(hw56))]
-
-        cand_ps: list[list[str]] = []
-        for bi, base_cp in enumerate(batch["cand_ps"]):
-            known = pos_memory.get(step_img_keys[bi])
-            if known:
-                cand_ps.append(sample_zero_label_candidates(vocab, online_rng, k_pool=max(len(base_cp), m_per_img), known_pos=known))
-            else:
-                cand_ps.append(list(base_cp))
+        cand_ps = resolve_step_candidates(
+            batch["cand_ps"], step_img_keys, pos_memory, vocab, online_rng,
+            m_per_img=m_per_img, vocab_pool_size=k_pool,
+        )
 
         # Vectorized teacher forward + zero-label candidate scoring & selection!
         with torch.no_grad(), _amp_ctx(device, amp_dtype):
@@ -2334,6 +2631,9 @@ def run_phase_grounding(
                         hse_t[-2:, 0].float(),
                     )
 
+        if tcache_dir and step % 100 == 0:
+            _sync_and_save_pos_concepts(tcache_dir, pos_memory, rank=rank, world_size=world_size)
+
         skip_local_backward = False
         if args.only_seg_head and not readout_params:
             local_has_pos = 1 if pos_q_idx.numel() > 0 else 0
@@ -2354,36 +2654,17 @@ def run_phase_grounding(
             x_in = x_t if use_student_amp else x_t.float()
             slf_in = slf_b if use_student_amp else slf_b.float()
             sv_in = sv_f if use_student_amp else sv_f.float()
+            grd_ctx = (contextlib.nullcontext() if readout_params else torch.no_grad()) if args.only_seg_head else contextlib.nullcontext()
 
             if args.only_seg_head:
                 with torch.no_grad(), _student_ctx(device, amp_dtype, use_student_amp):
                     bb_s = model.trunk(x_in)
                     p2_mid_s, fpn2_s = model.neck.encode_p2(bb_s)
-                grd_ctx = contextlib.nullcontext() if readout_params else torch.no_grad()
                 with grd_ctx, _student_ctx(device, amp_dtype, use_student_amp):
                     out_s, _ = model.forward_grounding([fpn2_s], slf_in, slm_b, valid_hw56=hw56, img_ids=img_ids_t)
-                with grd_ctx, _fp32_ctx(device):
-                    z_pres_s = out_s["presence_logit_dec"].float()[:, 0]
-                    z_cond_s = out_s["pred_logits"].float().squeeze(-1)
-                    bx_s = (out_s["pred_boxes_xyxy"].float() if "pred_boxes_xyxy" in out_s else box_cxcywh_to_xyxy(out_s["pred_boxes"].float())).clamp(0.0, 1.0)
-                    hs_s_top2 = out_s["_hs_all"][-2:].float()
-                    l_grd_raw, match_by_q, p_sc, n_sc = batch_smooth_grounding_loss(
-                        z_pres_s, z_cond_s, bx_s, hs_s_top2,
-                        z_pres_t, z_cond_t, bx_t, hs_t_top2,
-                    )
-                    pos_ps_t.extend(p_sc)
-                    neg_ps_t.extend(n_sc)
-                l_grd = l_grd_raw if readout_params else torch.tensor(0.0, device=device)
-
                 with _student_ctx(device, amp_dtype, use_student_amp):
                     cfpn_s = model.neck.encode_concept(bb_s, p2_mid_s, fpn2_s)
-                with _fp32_ctx(device):
-                    l_feat = 0.5 * (
-                        valid_feature_kd_loss(cfpn_s[1], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
-                        + valid_feature_kd_loss(cfpn_s[0], t_cfpn[0], hw224, raw_weight=1.0, pad_weight=0.10)
-                    )
-                    l_fus = torch.tensor(0.0, device=device)
-                    l_ex = torch.tensor(0.0, device=device)
+                emb2_s, hr0_s, hr1_s, oe_s = None, None, None, None
             else:
                 with _student_ctx(device, amp_dtype, use_student_amp):
                     cfpn_s, emb2_s, (hr0_s, hr1_s) = model.encode_vision(x_in)
@@ -2397,7 +2678,29 @@ def run_phase_grounding(
                             box_labels=torch.ones((1, 1), dtype=torch.long, device=device),
                         )
 
-                with _fp32_ctx(device):
+            with grd_ctx, _fp32_ctx(device):
+                z_pres_s = out_s["presence_logit_dec"].float()[:, 0]
+                z_cond_s = out_s["pred_logits"].float().squeeze(-1)
+                bx_s = (out_s["pred_boxes_xyxy"].float() if "pred_boxes_xyxy" in out_s else box_cxcywh_to_xyxy(out_s["pred_boxes"].float())).clamp(0.0, 1.0)
+                hs_s_top2 = out_s["_hs_all"][-2:].float()
+                l_grd_raw, match_by_q, p_sc, n_sc = batch_smooth_grounding_loss(
+                    z_pres_s, z_cond_s, bx_s, hs_s_top2,
+                    z_pres_t, z_cond_t, bx_t, hs_t_top2,
+                )
+                pos_ps_t.extend(p_sc)
+                neg_ps_t.extend(n_sc)
+            l_grd = l_grd_raw if (not args.only_seg_head or readout_params) else torch.tensor(0.0, device=device)
+
+            with _fp32_ctx(device):
+                if args.only_seg_head:
+                    l_feat = 0.5 * (
+                        valid_feature_kd_loss(cfpn_s[1], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
+                        + valid_feature_kd_loss(cfpn_s[0], t_cfpn[0], hw224, raw_weight=1.0, pad_weight=0.10)
+                    )
+                    l_fus = torch.tensor(0.0, device=device)
+                    l_ex = torch.tensor(0.0, device=device)
+                else:
+                    assert emb2_s is not None and hr0_s is not None and hr1_s is not None
                     l_feat = (
                         valid_feature_kd_loss(cfpn_s[2], t_cfpn[2], hw56, pad_weight=0.25)
                         + 0.4 * valid_feature_kd_loss(cfpn_s[1], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
@@ -2406,22 +2709,8 @@ def run_phase_grounding(
                         + 0.15 * valid_feature_kd_loss(hr1_s, t_sam2[1], hw112, pad_weight=0.10)
                         + 0.15 * valid_feature_kd_loss(hr0_s, t_sam2[0], hw224, pad_weight=0.10)
                     )
-
-                    z_pres_s = out_s["presence_logit_dec"].float()[:, 0]
-                    z_cond_s = out_s["pred_logits"].float().squeeze(-1)
-                    bx_s = (out_s["pred_boxes_xyxy"].float() if "pred_boxes_xyxy" in out_s else box_cxcywh_to_xyxy(out_s["pred_boxes"].float())).clamp(0.0, 1.0)
-                    hs_s_top2 = out_s["_hs_all"][-2:].float()
-
-                    l_grd, match_by_q, p_sc, n_sc = batch_smooth_grounding_loss(
-                        z_pres_s, z_cond_s, bx_s, hs_s_top2,
-                        z_pres_t, z_cond_t, bx_t, hs_t_top2,
-                    )
-                    pos_ps_t.extend(p_sc)
-                    neg_ps_t.extend(n_sc)
-
                     s_fused = out_s["encoder_hidden_states"][: g_sz * g_sz].permute(1, 2, 0).reshape(n_tot, 256, g_sz, g_sz)
                     l_fus = valid_feature_kd_loss(s_fused, t_fused, [hw56[i] for i in flat_img_ids], pad_weight=0.25)
-
                     l_ex = torch.tensor(0.0, device=device)
                     if oe_s is not None and ex_target is not None:
                         eb_s = (oe_s["pred_boxes_xyxy"][0].float() if "pred_boxes_xyxy" in oe_s else box_cxcywh_to_xyxy(oe_s["pred_boxes"][0].float())).clamp(0.0, 1.0)
@@ -2504,6 +2793,9 @@ def run_phase_grounding(
                 recalibrate_bn_stats(model, bn_cal_loader, device, max_batches=32)
             if rank == 0:
                 save_student_ckpt(model, _step_ckpt_path(args.out_ckpt, step), {"phase": "grounding", "step": step})
+
+    if tcache_dir:
+        _sync_and_save_pos_concepts(tcache_dir, pos_memory, rank=rank, world_size=world_size)
 
     if trunk_bn_trained and bn_cal_loader is not None:
         n_bn = recalibrate_bn_stats(model, bn_cal_loader, device, max_batches=32)
@@ -2766,103 +3058,114 @@ def run_phase_interactive(
                     min_area_224=17,
                 )
 
-            if not rollouts:
+            local_has_prop = 1 if rollouts else 0
+            skip_local_backward = False
+            if world_size > 1 and dist.is_available() and dist.is_initialized():
+                any_prop = torch.tensor([local_has_prop], dtype=torch.int32, device=device)
+                dist.all_reduce(any_prop, op=dist.ReduceOp.SUM)
+                if int(any_prop.item()) == 0:
+                    continue
+                skip_local_backward = local_has_prop == 0
+            elif local_has_prop == 0:
                 continue
 
+            if not skip_local_backward:
+                with _student_ctx(device, amp_dtype, use_student_amp):
+                    bb = model.trunk(x_s if use_student_amp else x_s.float())
+                    p2_mid, fpn2 = model.neck.encode_p2(bb)
+
+        loss = torch.tensor(0.0, device=device)
+        if not skip_local_backward:
             with _student_ctx(device, amp_dtype, use_student_amp):
-                bb = model.trunk(x_s if use_student_amp else x_s.float())
-                p2_mid, fpn2 = model.neck.encode_p2(bb)
-
-        with _student_ctx(device, amp_dtype, use_student_amp):
-            emb2, hr_feats = model.neck.encode_interactive(bb, p2_mid, fpn2)
-        hr0, hr1 = hr_feats
-        with _fp32_ctx(device):
-            loss = 0.25 * (
-                valid_feature_kd_loss(emb2, t_emb2_ref, [(nh56, nw56)], pad_weight=0.25)
-                + 0.5 * valid_feature_kd_loss(hr1, t_sam2[1], [(nh112, nw112)], pad_weight=0.10)
-                + 0.5 * valid_feature_kd_loss(hr0, t_sam2[0], [(nh224, nw224)], pad_weight=0.10)
-            )
-
-        loss_int = torch.tensor(0.0, device=device)
-        n_r = 0
-        for tgt_bin, tgt_box_896 in rollouts:
-            tgt_np = (tgt_bin[:nh224, :nw224] > 0.5).cpu().numpy()
-            if int(tgt_np.sum()) < 4:
-                continue
-            _, ix1, iy1 = _sample_dt_peak(tgt_np, rng, top_frac=0.65)
-            px1, py1 = float(ix1) * 4.0 + 2.0, float(iy1) * 4.0 + 2.0
-            clicked_yx = {(iy1, ix1)}
-            pts_list, lbl_list = [[px1, py1]], [1]
-
-            with torch.no_grad(), _amp_ctx(device, amp_dtype):
-                tm1_np, ti1_np, tl1_np = sam3.predict_inst(stt, point_coords=np.array(pts_list, dtype=np.float32), point_labels=np.array(lbl_list, dtype=np.int32), multimask_output=True, return_logits=True)
-                tm1_224 = F.interpolate(torch.from_numpy(tm1_np).float().to(device).unsqueeze(0), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
-                ti1_t = torch.from_numpy(ti1_np).float().to(device).unsqueeze(0)
-                slot_ious = compute_actual_iou(tm1_224, tgt_bin.view(1, 1, m_sz, m_sz).expand_as(tm1_224), nh224, nw224)[0]
-                t_best1 = int(slot_ious.argmax().item())
-                t_lowres = tl1_np[t_best1 : t_best1 + 1]
-                tgt_err = tgt_bin if float(slot_ious[t_best1].item()) >= 0.45 else (tm1_224[0, t_best1] > 0.0).float()
-
-            with _student_ctx(device, amp_dtype, use_student_amp):
-                sm1, si1 = model.decode_interactive(emb2, hr_feats, points=(torch.tensor([pts_list], device=device), torch.tensor([lbl_list], device=device, dtype=torch.int64)), multimask_output=True)
+                emb2, hr_feats = model.neck.encode_interactive(bb, p2_mid, fpn2)
+            hr0, hr1 = hr_feats
             with _fp32_ctx(device):
-                t1_bin = (tm1_224 > 0.0).float()
-                s1_iou = compute_actual_iou(sm1, t1_bin, nh224, nw224)
-                loss_int = loss_int + valid_mask_loss(sm1, tm1_224, t1_bin, nh224, nw224) + 0.5 * F.mse_loss(si1.float(), 0.5 * s1_iou + 0.5 * ti1_t)
+                loss = 0.25 * (
+                    valid_feature_kd_loss(emb2, t_emb2_ref, [(nh56, nw56)], pad_weight=0.25)
+                    + 0.5 * valid_feature_kd_loss(hr1, t_sam2[1], [(nh112, nw112)], pad_weight=0.10)
+                    + 0.5 * valid_feature_kd_loss(hr0, t_sam2[0], [(nh224, nw224)], pad_weight=0.10)
+                )
 
-            s_best1 = int(si1[0].argmax().item())
-            cur_s_logits = sm1[:, s_best1 : s_best1 + 1].detach()
+            loss_int = torch.tensor(0.0, device=device)
+            n_r = 0
+            for tgt_bin, tgt_box_896 in rollouts:
+                tgt_np = (tgt_bin[:nh224, :nw224] > 0.5).cpu().numpy()
+                if int(tgt_np.sum()) < 4:
+                    continue
+                _, ix1, iy1 = _sample_dt_peak(tgt_np, rng, top_frac=0.65)
+                px1, py1 = float(ix1) * 4.0 + 2.0, float(iy1) * 4.0 + 2.0
+                clicked_yx = {(iy1, ix1)}
+                pts_list, lbl_list = [[px1, py1]], [1]
 
-            for _ in (2, 3):
-                px_c, py_c, lbl_c = sample_error_click(tgt_err, cur_s_logits[0, 0].float(), nh224, nw224, rng, (px1, py1), clicked_yx=clicked_yx)
-                pts_list.append([px_c, py_c])
-                lbl_list.append(lbl_c)
                 with torch.no_grad(), _amp_ctx(device, amp_dtype):
-                    tmc_np, tic_np, tlc_np = sam3.predict_inst(stt, point_coords=np.array(pts_list, dtype=np.float32), point_labels=np.array(lbl_list, dtype=np.int32), mask_input=t_lowres, multimask_output=False, return_logits=True)
-                    tmc_224 = F.interpolate(torch.from_numpy(tmc_np).float().to(device).unsqueeze(0), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
-                    tic_t = torch.from_numpy(tic_np).float().to(device).unsqueeze(0)
-                    t_lowres = tlc_np
+                    tm1_np, ti1_np, tl1_np = sam3.predict_inst(stt, point_coords=np.array(pts_list, dtype=np.float32), point_labels=np.array(lbl_list, dtype=np.int32), multimask_output=True, return_logits=True)
+                    tm1_224 = F.interpolate(torch.from_numpy(tm1_np).float().to(device).unsqueeze(0), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
+                    ti1_t = torch.from_numpy(ti1_np).float().to(device).unsqueeze(0)
+                    slot_ious = compute_actual_iou(tm1_224, tgt_bin.view(1, 1, m_sz, m_sz).expand_as(tm1_224), nh224, nw224)[0]
+                    t_best1 = int(slot_ious.argmax().item())
+                    t_lowres = tl1_np[t_best1 : t_best1 + 1]
+                    tgt_err = tgt_bin if float(slot_ious[t_best1].item()) >= 0.45 else (tm1_224[0, t_best1] > 0.0).float()
 
                 with _student_ctx(device, amp_dtype, use_student_amp):
-                    smc, sic = model.decode_interactive(emb2, hr_feats, points=(torch.tensor([pts_list], device=device), torch.tensor([lbl_list], device=device, dtype=torch.int64)), mask_input=cur_s_logits, multimask_output=False)
+                    sm1, si1 = model.decode_interactive(emb2, hr_feats, points=(torch.tensor([pts_list], device=device), torch.tensor([lbl_list], device=device, dtype=torch.int64)), multimask_output=True)
                 with _fp32_ctx(device):
-                    tc_bin = (tmc_224 > 0.0).float()
-                    sc_iou = compute_actual_iou(smc, tc_bin, nh224, nw224)
-                    prev_v = (cur_s_logits[0, 0, :nh224, :nw224] > 0.0).float()
-                    tc_v = tc_bin[0, 0, :nh224, :nw224]
-                    err_m = prev_v != tc_v
-                    err_bce = F.binary_cross_entropy_with_logits(smc[0, 0, :nh224, :nw224].float()[err_m], tc_v[err_m]) if err_m.any() else 0.0
-                    loss_int = loss_int + 0.90 * (
-                        valid_mask_loss(smc, tmc_224, tc_bin, nh224, nw224)
-                        + 0.50 * err_bce
-                        + 0.35 * valid_dice_only(smc, tc_bin, nh224, nw224)
-                        + 0.25 * F.mse_loss(sic.float(), 0.5 * sc_iou + 0.5 * tic_t)
-                    )
-                cur_s_logits = smc.detach()
+                    t1_bin = (tm1_224 > 0.0).float()
+                    s1_iou = compute_actual_iou(sm1, t1_bin, nh224, nw224)
+                    loss_int = loss_int + valid_mask_loss(sm1, tm1_224, t1_bin, nh224, nw224) + 0.5 * F.mse_loss(si1.float(), 0.5 * s1_iou + 0.5 * ti1_t)
 
-            # Supervise ALL 4 box mask slots (`slot 0` AND `slots 1..3`) so both `multimask_output=False` and `True` excel!
-            with torch.no_grad(), _amp_ctx(device, amp_dtype):
-                tb0_np, ti0_np, _ = sam3.predict_inst(stt, box=tgt_box_896.cpu().numpy()[None, :], multimask_output=False, return_logits=True)
-                tb3_np, ti3_np, _ = sam3.predict_inst(stt, box=tgt_box_896.cpu().numpy()[None, :], multimask_output=True, return_logits=True)
-                tbm_all = F.interpolate(torch.from_numpy(np.concatenate([tb0_np, tb3_np], axis=0)).float().to(device).unsqueeze(0), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
-                tbi_all = torch.from_numpy(np.concatenate([ti0_np, ti3_np], axis=0)).float().to(device).unsqueeze(0)
+                s_best1 = int(si1[0].argmax().item())
+                cur_s_logits = sm1[:, s_best1 : s_best1 + 1].detach()
 
-            with _student_ctx(device, amp_dtype, use_student_amp):
-                sb0, si0 = model.decode_interactive(emb2, hr_feats, boxes=tgt_box_896.unsqueeze(0), multimask_output=False)
-                sb3, si3 = model.decode_interactive(emb2, hr_feats, boxes=tgt_box_896.unsqueeze(0), multimask_output=True)
-            with _fp32_ctx(device):
-                sbm_all = torch.cat([sb0, sb3], dim=1)
-                sbi_all = torch.cat([si0, si3], dim=1)
-                tb_bin = (tbm_all > 0.0).float()
-                sb_iou = compute_actual_iou(sbm_all, tb_bin, nh224, nw224)
-                loss_int = loss_int + 0.85 * (valid_mask_loss(sbm_all, tbm_all, tb_bin, nh224, nw224) + 0.25 * F.mse_loss(sbi_all.float(), 0.5 * sb_iou + 0.5 * tbi_all))
-            n_r += 1
+                for _ in (2, 3):
+                    px_c, py_c, lbl_c = sample_error_click(tgt_err, cur_s_logits[0, 0].float(), nh224, nw224, rng, (px1, py1), clicked_yx=clicked_yx)
+                    pts_list.append([px_c, py_c])
+                    lbl_list.append(lbl_c)
+                    with torch.no_grad(), _amp_ctx(device, amp_dtype):
+                        tmc_np, tic_np, tlc_np = sam3.predict_inst(stt, point_coords=np.array(pts_list, dtype=np.float32), point_labels=np.array(lbl_list, dtype=np.int32), mask_input=t_lowres, multimask_output=False, return_logits=True)
+                        tmc_224 = F.interpolate(torch.from_numpy(tmc_np).float().to(device).unsqueeze(0), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
+                        tic_t = torch.from_numpy(tic_np).float().to(device).unsqueeze(0)
+                        t_lowres = tlc_np
 
-        if n_r > 0:
-            with _fp32_ctx(device):
-                loss = loss + loss_int / float(n_r)
+                    with _student_ctx(device, amp_dtype, use_student_amp):
+                        smc, sic = model.decode_interactive(emb2, hr_feats, points=(torch.tensor([pts_list], device=device), torch.tensor([lbl_list], device=device, dtype=torch.int64)), mask_input=cur_s_logits, multimask_output=False)
+                    with _fp32_ctx(device):
+                        tc_bin = (tmc_224 > 0.0).float()
+                        sc_iou = compute_actual_iou(smc, tc_bin, nh224, nw224)
+                        prev_v = (cur_s_logits[0, 0, :nh224, :nw224] > 0.0).float()
+                        tc_v = tc_bin[0, 0, :nh224, :nw224]
+                        err_m = prev_v != tc_v
+                        err_bce = F.binary_cross_entropy_with_logits(smc[0, 0, :nh224, :nw224].float()[err_m], tc_v[err_m]) if err_m.any() else 0.0
+                        loss_int = loss_int + 0.90 * (
+                            valid_mask_loss(smc, tmc_224, tc_bin, nh224, nw224)
+                            + 0.50 * err_bce
+                            + 0.35 * valid_dice_only(smc, tc_bin, nh224, nw224)
+                            + 0.25 * F.mse_loss(sic.float(), 0.5 * sc_iou + 0.5 * tic_t)
+                        )
+                    cur_s_logits = smc.detach()
 
-        _backward_and_step(loss, opt, scaler, trainable, device, world_size)
+                # Supervise ALL 4 box mask slots (`slot 0` AND `slots 1..3`) so both `multimask_output=False` and `True` excel!
+                with torch.no_grad(), _amp_ctx(device, amp_dtype):
+                    tb0_np, ti0_np, _ = sam3.predict_inst(stt, box=tgt_box_896.cpu().numpy()[None, :], multimask_output=False, return_logits=True)
+                    tb3_np, ti3_np, _ = sam3.predict_inst(stt, box=tgt_box_896.cpu().numpy()[None, :], multimask_output=True, return_logits=True)
+                    tbm_all = F.interpolate(torch.from_numpy(np.concatenate([tb0_np, tb3_np], axis=0)).float().to(device).unsqueeze(0), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
+                    tbi_all = torch.from_numpy(np.concatenate([ti0_np, ti3_np], axis=0)).float().to(device).unsqueeze(0)
+
+                with _student_ctx(device, amp_dtype, use_student_amp):
+                    sb0, si0 = model.decode_interactive(emb2, hr_feats, boxes=tgt_box_896.unsqueeze(0), multimask_output=False)
+                    sb3, si3 = model.decode_interactive(emb2, hr_feats, boxes=tgt_box_896.unsqueeze(0), multimask_output=True)
+                with _fp32_ctx(device):
+                    sbm_all = torch.cat([sb0, sb3], dim=1)
+                    sbi_all = torch.cat([si0, si3], dim=1)
+                    tb_bin = (tbm_all > 0.0).float()
+                    sb_iou = compute_actual_iou(sbm_all, tb_bin, nh224, nw224)
+                    loss_int = loss_int + 0.85 * (valid_mask_loss(sbm_all, tbm_all, tb_bin, nh224, nw224) + 0.25 * F.mse_loss(sbi_all.float(), 0.5 * sb_iou + 0.5 * tbi_all))
+                n_r += 1
+
+            if n_r > 0:
+                with _fp32_ctx(device):
+                    loss = loss + loss_int / float(n_r)
+
+        _backward_and_step(loss, opt, scaler, trainable, device, world_size, skip_backward=skip_local_backward)
         sched.step()
         run_loss += float(loss.item())
         updates += 1
@@ -2887,6 +3190,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--backbone", type=str, default="efficientvit_l1", choices=("efficientvit_l1", "convnext_base_w"))
     parser.add_argument("--neck_variant", type=str, default="dual", choices=("dual", "shared_lite"))
     parser.add_argument("--img_size", type=int, default=896)
+    parser.add_argument("--num_dec_layers", type=int, default=6, help="DETR decoder layer count when building from scratch (default 6; 4 for 6E/4D)")
     parser.add_argument("--data_dir", type=str, default=AUTO_DATA_DIR)
     parser.add_argument("--repos_dir", type=str, default=AUTO_REPOS_DIR)
     parser.add_argument("--init_ckpt", type=str, default="", help="Student checkpoint from previous phase")
@@ -2944,7 +3248,7 @@ def main() -> None:
     ensure_repo_paths(args.repos_dir)
 
     rank, _local_rank, world_size, device = init_distributed()
-    amp_dtype = torch.bfloat16 if (str(device).startswith("cuda") and _cuda_supports_hw_bf16()) else torch.float16
+    amp_dtype = torch.bfloat16 if (str(device).startswith("cuda") and cuda_supports_hw_bf16()) else torch.float16
 
     try:
         from sam3.model.sam3_image_processor import Sam3Processor
@@ -2965,21 +3269,28 @@ def main() -> None:
             return
 
         if args.init_ckpt and Path(args.init_ckpt).exists():
-            from model import load_student_model
-
             model, ck_init = load_student_model(args.init_ckpt, repos_dir=args.repos_dir, device=device, eval_mode=False)
             model.use_padding_mask = bool(args.enable_padding_mask)
             dms = bool(ck_init.get("dynamic_multimask_stability", getattr(model, "dynamic_multimask_stability", False)))
             model.dynamic_multimask_stability = dms
             model.mask_decoder.dynamic_multimask_via_stability = dms
         else:
-            model = SAM3StudentModel(
-                backbone_name=args.backbone,
-                img_size=args.img_size,
-                neck_variant=args.neck_variant,
-                use_padding_mask=bool(args.enable_padding_mask),
-                repos_dir=args.repos_dir,
-            )
+            t_rank, t_layers, t_loops = _infer_text_ckpt_arch(args.text_ckpt)
+            init_kw: dict[str, Any] = {
+                "backbone_name": args.backbone,
+                "img_size": args.img_size,
+                "neck_variant": args.neck_variant,
+                "num_dec_layers": int(args.num_dec_layers),
+                "text_rank": t_rank,
+                "text_layers": t_layers,
+                "use_padding_mask": bool(args.enable_padding_mask),
+                "repos_dir": args.repos_dir,
+            }
+            if "text_loops" in inspect.signature(SAM3StudentModel.__init__).parameters:
+                init_kw["text_loops"] = t_loops
+            model = SAM3StudentModel(**init_kw)
+            if t_loops != 1 and getattr(model.text_encoder, "num_loops", 1) != t_loops:
+                model.text_encoder = type(model.text_encoder)(rank=t_rank, num_layers=t_layers, num_loops=t_loops)
             copy_sam3_pretrained_heads(model, sam3, args.text_ckpt, args=args)
             init_vision_trunk(model, data_dir, warmstart_v2_ckpt=args.warmstart_v2_ckpt)
             model = model.to(device)
