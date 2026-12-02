@@ -1,100 +1,127 @@
-# EfficientViT-SAM3
+# Distilling SAM 3 into EfficientViT-SAM3
 
-Distilling [SAM 3](https://arxiv.org/abs/2511.16719)'s unified image-level capabilities (`860.1M` parameters, `3.29 GB`) into a compact research model (`138.05M` parameters, `264 MB` `BF16`, `6.23×` parameter compression) that supports all five prompt modes—clicks, boxes, open-vocabulary text, 1-box visual exemplars, and `1-Click Find-All`—on CUDA, Apple Silicon (`MPS`), or CPU.
+This project distills [SAM 3](https://arxiv.org/abs/2511.16719) (860.1M parameters, 3.29 GB, CUDA-only) into a single 136.0M-parameter student (260 MB in BF16) using only unlabeled images and SAM 3's own predictions, with zero human masks, captions, or class labels. The student supports all five image-level SAM 3 prompt modes: clicks, boxes, open-vocabulary text, 1-box visual exemplars, and 1-Click Find-All. On a single Tesla V100 in FP16, it is 6.3x smaller in parameters, 12.6x smaller on disk, 9.9x faster for interactive prompts (29.3 ms vs. 290.1 ms), and 4.6x faster for open-vocabulary text prompts (75.7 ms vs. 348.8 ms), using 4.8x less peak GPU memory (1,123 MB vs. 5,405 MB) while running cleanly on CUDA, Apple Silicon (MPS), and CPU.
+
+---
+
+## Key Design Choices
+
+- **Label-free functional distillation instead of supervised SA-Co/SA-1B fine-tuning:** Existing SAM 3 distillations such as `EfficientSAM3` rely on supervised Stage-3 fine-tuning over labeled SA-Co or SA-1B masks because feature MSE alone leaves DETR uncalibrated. Similarly, `EfficientViT-SAM` trains on SA-1B masks. Here, we keep SAM 3's 6E/6D DETR frozen and backpropagate box, presence, and mask distillation losses through it into the student's vision backbone and mask head using unlabeled RGB images and embedding-space hard negatives.
+- **Multi-scale high-resolution skips and a parallel O(1) concept mask head:** SAM-1 `EfficientViT-SAM-L1` uses a skip-free 64x64 neck and supports only clicks and boxes, trailing our multi-scale FPN student on fine-boundary `HQSeg-44K` 3-click masks (79.5 vs. 81.2 mIoU). On the other hand, routing DETR queries one by one into SAM's interactive `MaskDecoder` (`Single-Dec SAM3`) scales linearly with the number of objects (65.7 ms at K=100 on V100 FP16), and a larger pure-CNN student (`ConvNeXt-SAM3`, 186M) trails by 12.4 COCO det AP and 9.1 non-seed exemplar mIoU. Combining `EfficientViT-L1`'s linear global attention with 256x256, 128x128, and 64x64 FPN skips and SAM 3's native O(1) dot-product mask head (6.6 ms for 1 to 100 objects on V100 FP16) avoids all three failure modes.
+- **Native SVD text compression instead of an external CLIP swap:** Rather than replacing SAM 3's 354M text encoder with an external `MobileCLIP` tower (42.5M to 123.8M in `SAM3-LiteText`), we compress SAM 3's own BPE text tower into a 37.8M 12-layer rank-192 SVD encoder. Freezing the orthogonal 49,408-token SVD vocabulary basis preserves unseen-word geometry, and distilling SAM 3's `"visual"` control token into the same tower enables text, 1-box exemplars, and 1-Click Find-All in one checkpoint.
+
+---
+
+## Architecture
+
+We compress the two heavy encoders in SAM 3: the 461.8M quadratic ViT-H vision backbone becomes a 51.1M `EfficientViT-L1` plus multi-scale FPN (9.0x smaller), and the 354.0M 24-layer OpenCLIP text encoder becomes a 37.8M 12-layer SVD-192 BPE encoder (9.4x smaller). SAM 3's downstream 6E/6D Vision-Language DETR, O(1) `UniversalSegmentationHead`, and 4-slot `MaskDecoder` remain intact. Vector PDF versions of all figures are stored alongside the PNGs in `docs/figs/` for poster use.
+
+![EfficientViT-SAM3 Architecture](docs/figs/fig_architecture.png)
+
+| Component | SAM 3 Teacher (860.1M) | **EfficientViT-SAM3 (136.0M)** | Size Ratio |
+| :--- | :---: | :---: | :---: |
+| Vision Backbone + Neck (1024x1024) | ViT-H + FPN (461.8M) | EfficientViT-L1 (38.0M) + Multi-Scale FPN (13.0M) | **9.0x smaller** |
+| Text Encoder (49,408 BPE) | 24L OpenCLIP (354.0M) | 12L Rank-192 SVD BPE (37.8M, native `"visual"`) | **9.4x smaller** |
+| Grounding & Mask Heads | 6E/6D DETR + O(1) SegHead + MaskDecoder (44.3M) | Exact SAM 3 Heads (47.1M) | Preserved |
+| **Total Parameters / Disk (BF16)** | **860.1M / 3,290 MB** | **136.0M / 260 MB** | **6.3x / 12.6x** |
+
+---
+
+## Three-Stage Label-Free Distillation
+
+All training targets come from unlabeled RGB images and a frozen SAM 3 teacher (using a 2.5 MB/image cached FP16 trunk feature `xs[-1]` to avoid re-running ViT-H).
+
+![Zero-Label Distillation Pipeline](docs/figs/fig_distillation.png)
+
+1. **Stage 1 (Separate Encoder Compression):** We first compress the text and vision encoders independently. The 12-layer SVD text encoder is distilled image-free on open-vocabulary phrases plus `"visual"`. In parallel, `EfficientViT-L1 + FPN` is aligned to SAM 3's 256x256, 128x128, and 64x64 pyramid features using LayerNorm MSE and spatial-gradient losses so thin edges survive compression.
+2. **Stage 2 (Functional Concept & Exemplar Distillation):** Feature MSE alone leaves DETR miscalibrated. We freeze both the 6E/6D DETR and the 12-layer SVD text tower, then pass unlabeled images with sampled concepts, cosine hard negatives, and 1-box exemplars through the student. Gradients flow backward through frozen DETR into `EfficientViT + FPN` and the trainable O(1) `Mask Head` to match SAM 3's presence scores, 200 O2O boxes, and instance masks.
+3. **Stage 3 (Stateful Interactive Distillation):** We freeze the entire vision and concept branch so open-vocabulary and exemplar accuracy cannot drift (0.0% drift). Only `PromptEncoder` and `MaskDecoder` train on 1-to-3 corrective click rollouts and box prompts over unlabeled COCO and HQSeg images, placing each next click on the student's largest error region against SAM 3's mask, followed by exact BatchNorm recalibration.
+
+---
+
+## Evaluation
+
+All models are evaluated raw (zero post-processing heuristics) on identical held-out splits using the same RNG seeds, `InteractiveClicker`, `COCOeval`, and official `CGF1Evaluator` protocols (`src/eval.py`). We cover representative benchmarks across both `EfficientViT-SAM`'s geometric suite (`COCO` 7,117 instances and `HQSeg-44K` fine boundaries) and `SAM 3`'s concept suite (official `SA-Co/Gold` 11,677 pairs, `COCO` open-vocab, `LVIS` long-tail, `RefCOCO`, 1-box exemplars, and 1-Click Find-All).
+
+### A. Representative Multi-Modal & Interactive Benchmarks
+
+| Held-Out Benchmark | SAM 1 (641M) | SAM 3 Teacher (860M) | EfficientViT-SAM-L1 (SAM 1, 48M) | ConvNeXt-SAM3 (186M) | Single-Dec SAM3 (138M) | **EfficientViT-SAM3 (Ours, 136M)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Supported Prompt Modes | Clicks/Box | All 5 | Clicks/Box | All 5 | All 5 | **All 5** |
+| Human Training Labels | SA-1B | SA-Co+COCO | SA-1B | 0 | 0 | **0 (Label-Free)** |
+| COCO Interactive (1c / 3c / Box mIoU) | 59.1 / 78.2 / 78.3 | 67.1 / 80.8 / 79.6 | 56.8 / 74.1 / 78.9 | 52.6 / 71.0 / 71.5 | 58.3 / 73.2 / 72.9 | **58.8 / 72.7 / 72.3** |
+| HQSeg-44K Fine-Boundary (1c / 3c / 3c BIoU) | 53.4 / 83.2 / 75.2 | 56.4 / 84.7 / 77.2 | 58.2 / 79.5 / 70.8 | 51.8 / 74.0 / 61.2 | 60.1 / 81.1 / 70.7 | **56.0 / 81.2 / 71.4** |
+| COCO Open-Vocab Concept (det AP / seg AP) | — | 59.0 / 50.5 | — | 20.0 / 18.2 | 26.1 / 22.8 | **32.4 / 27.9** |
+| SA-Co/Gold Open-Vocab (11,677 Pairs, Macro cgF1) | — | 52.7 | — | 15.6 | 16.6 | **18.0** |
+| LVIS Long-Tail Open-Vocab (Overall / Freq mIoU) | — | 63.2 / 66.0 | — | 32.1 / 34.6 | 30.6 / 32.9 | **33.6 / 36.7** |
+| RefCOCO Referring Mask (mIoU / Pr@50) | — | 59.8 / 65.6 | — | 52.0 / 56.6 | 51.7 / 56.6 | **55.7 / 61.6** |
+| 1-Box Visual Exemplar (Union / Non-Seed mIoU) | — | 74.8 / 54.0 | — | 65.2 / 32.1 | 66.2 / 41.4 | **61.8 / 41.2** |
+| 1-Click Find-All (Union / Non-Seed mIoU) | — | 69.5 / 47.5 | — | 54.1 / 29.3 | 57.3 / 39.1 | **56.2 / 37.6** |
+
+*For broader context, `EfficientSAM3` (~89-95M) uses supervised Stage-3 fine-tuning on labeled SA-Co and SA-1B datasets, while `SAM3-LiteText` compresses only the text encoder (42.5M to 123.8M MobileCLIP) and keeps SAM 3's 462M vision encoder.*
+
+### B. Single-Hardware Speed & Memory Comparison (Tesla V100-PCIE-32GB, FP16, Batch=1)
+
+Every model below is timed on the exact same `Tesla V100-PCIE-32GB` GPU (`FP16`, `B=1`, 10 warmup + 30 synchronized runs) with isolated peak VRAM measurement (`torch.cuda.reset_peak_memory_stats()` per model, `results/bench_equal_v100_all6.json`).
+
+| Model | Params | Weights | Peak VRAM (V100) | Vision Enc | Interactive (1-Click) | Concept (Text) | Multi-Object Mask (K=1 / 10 / 50 / 100) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| SAM 1 (ViT-H, 1024x1024) | 641.1M | 2,446 MB | 5,374 MB | 186.4 ms | 190.9 ms | — | — |
+| SAM 3 Teacher (1008x1008) | 860.1M | 3,290 MB | 5,405 MB | 286.3 ms | 290.1 ms | 348.8 ms | 11.8 / 11.8 / 11.8 / 11.8 ms (O(1)) |
+| EfficientViT-SAM-L1 (512x512) | 47.7M | 182 MB | 346 MB | 9.7 ms | 14.3 ms | — | — |
+| ConvNeXt-SAM3 (896x896) | 186.0M | 356 MB | 1,339 MB | 25.8 / 29.2 ms | 29.7 ms | 66.8 ms | 5.3 / 5.2 / 5.3 / 5.2 ms (O(1)) |
+| Single-Dec SAM3 (896x896) | 138.1M | 264 MB | 1,548 MB | 19.5 ms | 23.4 ms | 63.9 ms (125.1 @ K=100) | 4.4 / 8.1 / 32.6 / 65.7 ms (O(K)) |
+| **EfficientViT-SAM3 (Ours, 1024x1024)** | **136.0M** | **260 MB** | **1,123 MB** | **25.3 / 31.0 ms** | **29.3 ms (9.9x)** | **75.7 ms (4.6x)** | **6.6 / 6.6 / 6.6 / 6.6 ms (O(1))** |
+
+---
+
+## Error Analysis: Where Our Student Still Trails SAM 3
+
+To understand where the remaining accuracy gap to the 860M SAM 3 teacher comes from, we ran oracle query-selection and per-scale diagnostics. Four clear bottlenecks stand out:
+
+![Error and Failure-Mode Analysis](docs/figs/fig_error_analysis.png)
+
+1. **Long-tail recognition rather than spatial localization:** When we take the best-matching box among the student's 200 DETR queries (oracle box selection), mIoU reaches 85.8% on COCO and 80.6% (92.6% R@50) on LVIS Rare. Replacing only the student's image-level presence score with the teacher's lifts LVIS Rare mIoU from 20.5% to 41.1%. In other words, the student usually locates rare objects cleanly, but its classification and presence confidence drop on long-tail nouns that rarely appear in unlabeled COCO images.
+2. **Small-object resolution on a stride-16 grid:** On large objects, `EfficientViT-SAM3` reaches 43.0 det AP and 41.2 seg AP, but accuracy falls to 19.8 det AP and 14.3 seg AP on small (<32x32) objects. Because DETR operates on a single 64x64 map, tiny objects span only 1 to 4 tokens, where `EfficientViT`'s linear ReLU attention smooths localized spikes more than ViT-H's quadratic softmax attention.
+3. **Interactive refinement and fine boundaries:** Under matched stateful 3-click evaluation, `EfficientViT-SAM3` retains 95.9% of SAM 3's `HQSeg-44K` accuracy (81.2% vs. 84.7% mIoU; 71.4 vs. 77.2 BIoU) and outperforms SAM-1 `EfficientViT-SAM-L1` (79.5% mIoU, 70.8 BIoU). Remaining interactive errors concentrate on tiny crowded instances (below 32x32 pixels) where coarse stride-16 features lose fine separation.
+4. **Fine attribute contrasts and occluded secondary instances:** On positive `SA-Co` phrases, mask quality when triggered is reasonably strong (57% to 69% `pos_macro_F1`), but subtle state or attribute contrasts (such as distinguishing open vs. closed objects) reduce image-level `IL_MCC` (40 to 53). Similarly, on 1-box exemplars, seed-inclusive union mIoU is 61.8%, while non-seed discovery is 41.2% (vs. 54.0% for SAM 3), mostly due to missed heavily occluded secondary instances.
 
 ![Part-vs.-whole single-click resolution](docs/figs/fig_s_mot_partwhole.png)
+*Single-click ambiguity: SAM-1 `EfficientViT-SAM` segments a local patch, while `EfficientViT-SAM3` resolves the whole object.*
 
 ![1-Box Exemplar and 1-Click Find-All](docs/figs/fig_s_exemplar_find_all.png)
+*Multi-instance 1-Box Exemplar and 1-Click Find-All decoded in parallel from a single vision pass.*
 
-## Architecture (`EfficientViTSAM3Model`)
+---
 
-Implemented in [`src/v2_model.py`](src/v2_model.py):
+## Quickstart
 
-```text
-Input RGB ──► Aspect-Preserving 896×896 Letterbox (shared by teacher & student)
-                │
-                ▼
-      EfficientViT-L1 Backbone + NativeSharedFPNNeck (`[224², 112², 56²]`, stride-2 s0_edge skip)
-        ├── fpn2 (56×56, 256-d) ──► Frozen SAM 3 6E/6D DETR + SequenceGeometryEncoder
-        │                              ▲                         │
-        │   ┌──────────────────────────┤                         │ boxes + hs[-1] + F_fused
-        │   │                          │                         ▼
-        │   ├── Text ──► 12L SVD-192 Text Tower       project_queries(hs) + query_spatial_gate
-        │   └── Exemplar box ──► geometry_encoder                │
-        │                        + "visual" text tokens          ▼
-        └── emb2 (56×56) + hr1 (112×112) + hr0 (224×224) ──► Single 4-Slot MaskDecoder (224×224)
-                                                               (clicks, boxes, text, exemplar,
-                                                                and 1-Click Find-All)
-```
-
-- **Aspect-preserving `896²` letterbox & native `[224², 112², 56²]` pyramid:** Avoids stretching aspect ratios or upsampling features to `72×72`, cutting DETR encoder self-attention pairwise interactions by `2.73×` (`3,136²` vs. `5,184²`) while injecting a stride-2 `448² → 224²` `s0_edge` boundary skip for fine-structure masks.
-- **Standalone BPE tokenizer & baked-in `"visual"` control tokens:** Builds SAM 3's BPE tokenizer directly from vocab assets (zero `sam3.pt` runtime dependency) and distills SAM 3's `"visual"` and `""` control prompts directly into the `12L` SVD-192 text tower (`cos = 0.99999`).
-- **Query + instance-spatial fusion conditioning:** Concept masks condition SAM's single `MaskDecoder` via SAM 3 `concat_points` box encoding, nonlinear `project_queries(hs)`, and per-channel `fusion_gate` + instance-specific `query_spatial_gate` (`q_k · F_fused`), while interactive mode uses `emb2` + `[hr0, hr1]` directly.
-
-## Multi-Stage Distillation Pipeline
-
-1. **Stage 1 — Balanced image-free text KD ([`src/v2_train_text.py`](src/v2_train_text.py)):** Distills SAM 3 `VETextEncoder` across `498,741` leak-free phrases (`9,127` LVIS tail nouns/synonyms/attributes oversampled `3×`, caption/referring phrases, plus `"visual"` and `""`) into the `12L` SVD-192 tower.
-2. **Stage 2A — Batched vision-pyramid KD ([`src/v2_train_vision_detr.py`](src/v2_train_vision_detr.py)):** Aligns `EfficientViT-L1 + NativeSharedFPNNeck` (`fpn2`, `emb2`, `hr1`, `hr0`) at `bs=4` across `12,000` letterboxed `train2017` images using LayerNorm MSE + `0.25×` raw MSE + `0.5×` spatial gradient loss.
-3. **Stage 2B — Factorized functional grounding + intermediate fusion KD ([`src/v2_train_stage2b_functional.py`](src/v2_train_stage2b_functional.py)):** Backpropagates through the frozen SAM 3 `6E/6D` DETR and `SequenceGeometryEncoder` for `10,000` steps (`train2017` categories, caption-matched LVIS tail positives, compositional attribute/material/part phrases, sibling hard negatives, and 1-box `"visual"` exemplars), combining SAM 3's decoupled `L_pres + w_T L_obj` loss with dense `F_fused` encoder KD (`0.35×`).
-4. **Stage 3 — Locked-trunk unified `MaskDecoder` distillation ([`src/v2_train_mask_decoder.py`](src/v2_train_mask_decoder.py)):** Freezes `image_encoder`, `encode_fpn2`, DETR, and `text_encoder` (`0.00%` grounding drift) and trains `encode_interactive`, `PromptEncoder`, `MaskDecoder`, and query/fusion adapters for `8,000` updates using boundary-aware valid-region mask KD, text + exemplar query/spatial conditioning, and 3-click distance-transform corrective rollouts on `train2017` + leak-free `HQSeg-Train` (`DIS-TR` / `HRSOD` / `ThinObject5K-train`).
-
-## Protocol-Matched Results
-
-All comparisons below use the exact same held-out splits, RNG seeds, `InteractiveClicker` (`cv2.distanceTransform`), two-step unpadding, and mask-level evaluators ([`src/v2_eval_and_export.py`](src/v2_eval_and_export.py); JSONs in [`eval_efficientvit_sam3.json`](results/eval_efficientvit_sam3.json), [`eval_v2_0_matched.json`](results/eval_v2_0_matched.json), [`eval_saco_gold.json`](results/eval_saco_gold.json), and [`scaling_grounding.json`](results/scaling_grounding.json)):
-
-### 1. Interactive, Open-Vocabulary, Exemplar & Referring Benchmarks
-
-| Held-Out Benchmark | `SAM 3` Teacher (`860.1M`) | `v1` (`768²`, `127M`) | `v2.0` Matched (`896²`, `137.8M`) | **`EfficientViT-SAM3` (`896²`, `138.0M`)** |
-| :--- | :---: | :---: | :---: | :---: |
-| **COCO `1-Click / 2-Click / 3-Click` mIoU** (`7,117` inst.) | `64.08` / — / `81.14` | `54.02` / — / `72.62` | `55.51` / `60.66` / `64.47` | **`58.26` / `68.52` / `73.15`** |
-| **HQSeg `COIFT` (`1-Click / 3-Click / Box`)** | `82.65` / `88.90` / `90.29` | `82.12` / `87.31` / `89.38` | `80.23` / `87.15` / `90.59` | **`84.61` / `90.55` / `91.70`** |
-| **HQSeg `ThinObject5K-TE` (`1-Click / 3-Click / Box`)** | `69.29` / `84.85` / `86.44` | `59.46` / `78.51` / `85.11` | `54.48` / `69.21` / `70.08` | **`61.33` / `87.63` / `78.14`** |
-| **HQSeg `DIS-VD` (`1-Click / 3-Click / Box`)** | `46.72` / `64.45` / `65.87` | `36.46` / `56.67` / `66.18` | `31.76` / `43.05` / `58.71` | **`34.21` / `65.05` / `60.91`** |
-| **`HQSeg MacroAvg` (`1-Click / 3-Click / 3-Click BIoU`)** | `66.22` / `79.40` / `70.11` | `59.35` / `74.16` / `62.66` | `55.49` / `66.47` / `56.48` | **`60.05` / `81.08` / `70.72`** |
-| **COCO-500 Concept `det AP` (`>0.25` / `ranked top-100`)** | `58.95` / — | `12.64` / — | `18.05` / `18.19` | **`25.01` / `26.08`** (`AP50 35.80`) |
-| **COCO-500 Concept `seg AP` (`>0.25` / `ranked top-100`)** | `50.45` / — | `11.12` / — | `16.43` / `16.57` | **`21.92` / `22.81`** (`AP50 34.20`) |
-| **COCO-500 `1-Box Exemplar` Union mIoU (`t=0.50 / 0.35`)** | `74.47` / — | `66.15` / — | `65.45` / `59.48` | **`66.16` / `60.70`** |
-| **COCO-500 `1-Click Find-All` Union mIoU (`t=0.50 / 0.35`)** | `69.47` / — | `51.74` / — | `56.32` / `52.45` | **`57.28` / `53.27`** |
-| **LVIS v1 `300`-Img Mask Union (`Rare / Common / Freq`, `t=0.35`)** | `45.3` / — / `66.3` | `17.50` / `13.80` / `49.20` | `13.11` / `13.82` / `34.52` | **`18.05` / `15.05` / `32.88`** |
-| **RefCOCO `val` `500`-Ref Mask (`mIoU / cIoU / Pr@50`)** | `59.8` / — / — | `58.5` / `55.7` / — | `50.54` / `45.34` / `55.40` | **`51.73` / `45.94` / `56.60`** |
-
-### 2. Official SA-Co/Gold Evaluation (`CGF1Evaluator`, `tau* = 0.30` Selected on Disjoint `sa1b_dev`)
-
-| SA-Co/Gold Split | `v2.0` (`t=0.50` / `tau*=0.30`) | **`EfficientViT-SAM3` (`t=0.50` / `tau*=0.30`)** | Gain at `tau*=0.30` |
-| :--- | :---: | :---: | :---: |
-| **`sa1b_test`** (`200` imgs, `2,442` pairs) `cgF1` / `IL_MCC` | `10.13` (`39.22`) / `12.99` (`47.56`) | **`11.40` (`44.49`) / `15.83` (`51.58`)** | **`+2.84 cgF1` (`+21.9%` rel), `+4.02 MCC`** |
-| **`attributes_test`** (`200` imgs, `769` pairs) `cgF1` / `IL_MCC` | `11.46` (`32.23`) / `11.76` (`31.47`) | **`16.04` (`36.93`) / `21.92` (`41.97`)** | **`+10.16 cgF1` (`+86.4%` rel), `+10.50 MCC`** |
-| **`metaclip_test`** (`150` imgs, `8,466` pairs) `cgF1` / `IL_MCC` | `9.89` (`34.17`) / `11.76` (`38.27`) | **`9.11` (`32.73`) / `12.02` (`37.59`)** | **`+0.26 cgF1` (`pos_macro_F1: 44.49 → 48.83`)** |
-
-### 3. Hardware Footprint & On-Device Edge Latency
-
-| Model | Params / Checkpoint (`BF16`) | `Tesla V100` (`Vision / Int. / Text`) | `Apple M3` (`MPS` / `547.9 MB` Metal) |
-| :--- | :---: | :---: | :---: |
-| `SAM 3` Teacher (`1008²`) | `860.1M` / `3,290 MB` | `792.9 ms` / `802.5 ms` / `977.9 ms` | *CUDA-only* |
-| **`EfficientViT-SAM3` (`896²`)** | **`138.05M` / `264 MB`** (`6.23×` / `12.5×` smaller) | **`48.17 ms` / `53.60 ms` / `129.24 ms`** (`16.5×` / `15.0×` / `7.6×` faster) | **`201.3 ms` vis / `12.6 ms` 1-click / `163.1 ms` text** |
-
-## Usage
-
-```bash
-pip install -r requirements.txt
-```
+The codebase is self-contained in three files with no legacy imports: [`src/model.py`](src/model.py), [`src/train.py`](src/train.py), and [`src/eval.py`](src/eval.py).
 
 ```python
-from src.v2_model import EfficientViTSAM3Predictor
+import sys
+sys.path.insert(0, "src")
+from model import SAM3StudentPredictor
 
-pred = EfficientViTSAM3Predictor.from_pretrained("checkpoints/efficientvit_sam3.pt")
+pred = SAM3StudentPredictor.from_pretrained("checkpoints/r7_int_1024.pt")
 pred.set_image(rgb_image)
 
-mask_pt, iou, low_res = pred.predict_points(pts, lbls)
-mask_bx, iou = pred.predict_box(box_xyxy)
-text_out = pred.predict_text(["brown leather handbag"], threshold=0.35)
-ex_out = pred.predict_exemplar(seed_box_xyxy, threshold=0.35)
-all_out = pred.predict_click_find_all(single_click_xy, threshold=0.35)
+mask_pt, iou, low_res = pred.predict_points(pts, lbls)                   # 1/2/3-Click
+mask_bx, iou = pred.predict_box(box_xyxy)                                # Box
+text_out = pred.predict_text(["brown leather handbag"], threshold=0.35)  # Open-Vocab Text
+ex_out = pred.predict_exemplar(seed_box_xyxy, threshold=0.35)            # 1-Box Exemplar
+all_out = pred.predict_click_find_all(single_click_xy, threshold=0.35)   # 1-Click Find-All
 ```
 
-## Repository Structure
+```bash
+# Cache SAM 3 FP16 trunk features once (2.5 MB/img, zero human labels)
+python src/train.py --build_teacher_cache --teacher_cache_dir data/sam3_tcache
 
-- [`src/v2_model.py`](src/v2_model.py) — Canonical `EfficientViTSAM3Model`, `NativeSharedFPNNeck`, `load_efficientvit_sam3`, and `EfficientViTSAM3Predictor`.
-- [`src/v2_train_text.py`](src/v2_train_text.py), [`src/v2_train_vision_detr.py`](src/v2_train_vision_detr.py), [`src/v2_train_stage2b_functional.py`](src/v2_train_stage2b_functional.py), [`src/v2_train_mask_decoder.py`](src/v2_train_mask_decoder.py) — Multi-stage distillation scripts (Stages 1, 2A, 2B, 3).
-- [`src/v2_eval_and_export.py`](src/v2_eval_and_export.py), [`src/v2_eval_scaling_ckpt.py`](src/v2_eval_scaling_ckpt.py), [`src/v2_diag_rec_vs_loc.py`](src/v2_diag_rec_vs_loc.py), [`src/bench_apple_m3_edge.py`](src/bench_apple_m3_edge.py) — Protocol-matched evaluation suite, disjoint `val_dev` scaling evaluator, recognition-vs-localization diagnostics, and Apple Silicon edge profiler.
-- [`results/`](results/) — Benchmark JSONs (`eval_efficientvit_sam3.json`, `eval_saco_gold.json`, `eval_v2_0_matched.json`, `scaling_grounding.json`, `eval_edge_apple_silicon.json`, plus preserved `v1` and `v2.0` artifacts).
+# Stage 1 -> Stage 2 -> Stage 3 zero-label distillation
+python src/train.py --phase pyramid     --img_size 1024 --teacher_cache_dir data/sam3_tcache --out_ckpt checkpoints/p1.pt
+python src/train.py --phase grounding   --init_ckpt checkpoints/p1.pt --tune_readout --teacher_cache_dir data/sam3_tcache --out_ckpt checkpoints/p2.pt
+python src/train.py --phase interactive --init_ckpt checkpoints/p2.pt --max_proposals 3 --teacher_cache_dir data/sam3_tcache --out_ckpt checkpoints/final.pt
+
+# Protocol-matched raw evaluation (zero post-processing heuristics)
+python src/eval.py --mode full --ckpt checkpoints/final.pt --out_json results/eval_full_final.json
+```
