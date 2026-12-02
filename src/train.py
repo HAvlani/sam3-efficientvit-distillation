@@ -419,8 +419,7 @@ def run_phase_pyramid(args: argparse.Namespace, model: SAM3StudentModel, sam3: t
                 p.requires_grad_(True)
     else:
         model.trunk.train()
-        if args.batch_size < 16:
-            model.trunk.set_freeze_bn(True)
+        model.trunk.set_freeze_bn(bool(args.freeze_bn))
         model.neck.train()
         for p in (*model.trunk.parameters(), *model.neck.parameters()):
             p.requires_grad_(True)
@@ -553,7 +552,7 @@ def run_phase_grounding(args: argparse.Namespace, model: SAM3StudentModel, sam3:
     else:
         enable_frozen_detr_act_ckpt(model.grounding_head)
         model.trunk.train()
-        model.trunk.set_freeze_bn(True)
+        model.trunk.set_freeze_bn(bool(args.freeze_bn))
         model.neck.train()
         trunk_params = []
         for p in model.trunk.parameters():
@@ -579,7 +578,7 @@ def run_phase_grounding(args: argparse.Namespace, model: SAM3StudentModel, sam3:
     if args.resume_state and Path(args.resume_state).exists():
         st = torch.load(args.resume_state, map_location="cpu", weights_only=False)
         model.load_state_dict(st["model_raw"], strict=True)
-        model.trunk.set_freeze_bn(True)
+        model.trunk.set_freeze_bn(bool(args.freeze_bn))
         opt.load_state_dict(st["optimizer"])
         sched.load_state_dict(st["scheduler"])
         if "rng_state" in st:
@@ -1213,6 +1212,7 @@ def main() -> None:
     parser.add_argument("--only_concept_highres", action="store_true")
     parser.add_argument("--only_seg_head", action="store_true")
     parser.add_argument("--enable_padding_mask", action="store_true")
+    parser.add_argument("--freeze_bn", action="store_true", help="Freeze BatchNorm2d running stats in vision trunk during training")
     args = parser.parse_args()
 
     os.environ["HF_HUB_OFFLINE"] = "1"

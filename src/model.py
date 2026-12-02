@@ -88,11 +88,10 @@ class VisionTrunk(nn.Module):
             self.register_buffer("_in_shift", shift, persistent=False)
 
     def set_freeze_bn(self, freeze: bool = True) -> None:
-        self._freeze_bn = freeze
-        if freeze:
-            for m in self.body.modules():
-                if isinstance(m, nn.modules.batchnorm._BatchNorm):
-                    m.eval()
+        self._freeze_bn = bool(freeze)
+        for m in self.body.modules():
+            if isinstance(m, nn.modules.batchnorm._BatchNorm):
+                m.eval() if self._freeze_bn else m.train(self.training)
 
     def train(self, mode: bool = True):
         super().train(mode)
