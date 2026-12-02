@@ -60,6 +60,30 @@ def resolve_device_and_amp() -> tuple[str, torch.dtype]:
     return "cpu", torch.float32
 
 
+def resolve_prompt_chunk(device: str, prompt_chunk: int | None = None) -> int:
+    """Resolve prompt batch chunk size (`40` on CUDA, `16` on MPS/CPU when unset or `<= 0`)."""
+    if prompt_chunk is not None and int(prompt_chunk) > 0:
+        return int(prompt_chunk)
+    return 40 if device == "cuda" else 16
+
+
+def apply_stability_override(
+    model: SAM3StudentModel,
+    ckpt_meta: dict[str, Any] | None,
+    override_stability: str = "auto",
+) -> bool:
+    """Configure `mask_decoder.dynamic_multimask_via_stability` (`auto` respects checkpoint flag, default False)."""
+    if override_stability == "on":
+        enabled = True
+    elif override_stability == "off":
+        enabled = False
+    else:
+        enabled = bool((ckpt_meta or {}).get("dynamic_multimask_stability", False))
+    model.mask_decoder.dynamic_multimask_via_stability = enabled
+    model.dynamic_multimask_stability = enabled
+    return enabled
+
+
 def _autocast(device: str, amp_dtype: torch.dtype):
     if device == "cuda":
         return torch.autocast("cuda", dtype=amp_dtype, enabled=True, cache_enabled=False)
@@ -181,6 +205,8 @@ def eval_interactive_coco(
             emb2, hr_feats = model.encode_vision_interactive(x_s)
 
         sx, sy = float(nw) / max(1, w), float(nh) / max(1, h)
+        valid_gts: list[np.ndarray] = []
+        valid_boxes: list[list[float]] = []
         for ann in (anns[:3] if max_instances is not None else anns):
             if max_instances is not None and count >= max_instances:
                 break
@@ -195,14 +221,18 @@ def eval_interactive_coco(
             bious_3.append(compute_boundary_iou(m3, gt))
 
             bx, by, bw, bh = ann["bbox"]
-            box_t = torch.tensor([[bx * sx, by * sy, (bx + bw) * sx, (by + bh) * sy]], device=device, dtype=torch.float32)
-            with torch.inference_mode(), _autocast(device, amp_dtype):
-                mb, ioub = model.decode_interactive(emb2, hr_feats, boxes=box_t, multimask_output=True)
-            best_b = int(ioub[0].argmax().item())
-            predb = unpad_mask_logits(mb[0, best_b : best_b + 1], nh, nw, h, w, img_size=model.img_size)[0]
-            ious_box.append(compute_iou(predb, gt))
-            bious_box.append(compute_boundary_iou(predb, gt))
+            valid_gts.append(gt)
+            valid_boxes.append([bx * sx, by * sy, (bx + bw) * sx, (by + bh) * sy])
             count += 1
+
+        if valid_boxes:
+            boxes_t = torch.tensor(valid_boxes, device=device, dtype=torch.float32)
+            with torch.inference_mode(), _autocast(device, amp_dtype):
+                mb, _ = model.decode_interactive(emb2, hr_feats, boxes=boxes_t, multimask_output=False)
+            preds_b = unpad_mask_logits(mb[:, 0], nh, nw, h, w, img_size=model.img_size)
+            for j, gt in enumerate(valid_gts):
+                ious_box.append(compute_iou(preds_b[j], gt))
+                bious_box.append(compute_boundary_iou(preds_b[j], gt))
 
     return {
         "instances": count,
@@ -257,9 +287,8 @@ def eval_hqseg(
             sx, sy = float(nw) / max(1, w), float(nh) / max(1, h)
             b_t = torch.tensor([[bbox[0] * sx, bbox[1] * sy, bbox[2] * sx, bbox[3] * sy]], device=device, dtype=torch.float32)
             with torch.inference_mode(), _autocast(device, amp_dtype):
-                mb, ioub = model.decode_interactive(emb2, hr_feats, boxes=b_t, multimask_output=True)
-            best_b = int(ioub[0].argmax().item())
-            pb = unpad_mask_logits(mb[0, best_b : best_b + 1], nh, nw, h, w, img_size=model.img_size)[0]
+                mb, _ = model.decode_interactive(emb2, hr_feats, boxes=b_t, multimask_output=False)
+            pb = unpad_mask_logits(mb[0, 0:1], nh, nw, h, w, img_size=model.img_size)[0]
             bx_i.append(compute_iou(pb, gt))
             bx_b.append(compute_boundary_iou(pb, gt))
 
@@ -290,8 +319,10 @@ def eval_coco_concept(
     device: str,
     amp_dtype: torch.dtype,
     score_thresh: float = 0.25,
+    prompt_chunk: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate COCO-80 `det`/`seg` AP (`>0.25` & ranked `top-100/img`) + exact `500`-img Exemplar & 1-Click Find-All."""
+    chunk_sz = resolve_prompt_chunk(device, prompt_chunk)
     cats = coco_gt.loadCats(coco_gt.getCatIds())
     cat_names = [c["name"] for c in cats]
 
@@ -321,9 +352,9 @@ def eval_coco_concept(
         img_cands: list[tuple[float, int, int, int, list[float]]] = []
         t25_by_p: dict[int, set[int]] = {}
         with torch.inference_mode(), _autocast(device, amp_dtype):
-            for s in range(0, len(cats), 16):
-                e = min(len(cats), s + 16)
-                out, _ = model.forward_grounding(cfpn, cf[:, s:e], cm[s:e], valid_hw56=hw56)
+            for s in range(0, len(cats), chunk_sz):
+                e = min(len(cats), s + chunk_sz)
+                out, _ = model.forward_grounding([cfpn[-1]], cf[:, s:e], cm[s:e], valid_hw56=hw56)
                 _, _, probs, boxes_norm = unpack_grounding_outputs(out)
                 chunk_outs.append((s, out, probs, boxes_norm))
                 for bi in range(e - s):
@@ -345,9 +376,9 @@ def eval_coco_concept(
             need_by_chunk: dict[int, dict[int, set[int]]] = defaultdict(lambda: defaultdict(set))
             for sc, p_idx, q_idx, cid, bbox_xywh in top100:
                 det_ranked.append({"image_id": img_id, "category_id": cid, "bbox": bbox_xywh, "score": sc})
-                need_by_chunk[p_idx // 16][p_idx % 16].add(q_idx)
+                need_by_chunk[p_idx // chunk_sz][p_idx % chunk_sz].add(q_idx)
             for p_idx, q_set in t25_by_p.items():
-                need_by_chunk[p_idx // 16][p_idx % 16].update(q_set)
+                need_by_chunk[p_idx // chunk_sz][p_idx % chunk_sz].update(q_set)
 
             rle_lookup: dict[tuple[int, int], dict] = {}
             rescored_lookup: dict[tuple[int, int], float] = {}
@@ -429,12 +460,12 @@ def eval_coco_concept(
 
             ex_unions: list[tuple[np.ndarray, np.ndarray]] = []
             with torch.inference_mode(), _autocast(device, amp_dtype):
-                for s_ex in range(0, len(box_batch_list), 16):
-                    b_chunk = box_batch_list[s_ex : s_ex + 16]
+                for s_ex in range(0, len(box_batch_list), chunk_sz):
+                    b_chunk = box_batch_list[s_ex : s_ex + chunk_sz]
                     n_ex = len(b_chunk)
                     ex_c = torch.tensor([b_chunk], device=device, dtype=torch.float32)
                     oe_chunk, _ = model.forward_grounding(
-                        cfpn,
+                        [cfpn[-1]],
                         vf.expand(-1, n_ex, -1),
                         vm.expand(n_ex, -1),
                         valid_hw56=hw56,
@@ -509,8 +540,10 @@ def eval_lvis_subset(
     tokenizer,
     device: str,
     amp_dtype: torch.dtype,
+    prompt_chunk: int | None = None,
 ) -> dict[str, Any]:
     """Exact `lvis_v1_val2017_300img` (`Random(42)` stratified 300 imgs, `1,253` queries) segmentation mask union mIoU."""
+    chunk_sz = resolve_prompt_chunk(device, prompt_chunk)
     lvis_path = data_dir / "datasets" / "annotations" / "lvis_v1_val.json"
     val_zip_path = data_dir / "datasets" / "val2017.zip"
     if not lvis_path.exists() or not val_zip_path.exists():
@@ -564,11 +597,11 @@ def eval_lvis_subset(
         hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
         with torch.inference_mode(), _autocast(device, amp_dtype):
             cfpn, _, _ = model.encode_vision(x_s)
-            for s in range(0, len(cids_im), 16):
-                c_chunk = cids_im[s : s + 16]
+            for s in range(0, len(cids_im), chunk_sz):
+                c_chunk = cids_im[s : s + chunk_sz]
                 lf_im = torch.cat([txt_map[c][0] for c in c_chunk], dim=1)
                 lm_im = torch.cat([txt_map[c][1] for c in c_chunk], dim=0)
-                out, _ = model.forward_grounding(cfpn, lf_im, lm_im, valid_hw56=hw56)
+                out, _ = model.forward_grounding([cfpn[-1]], lf_im, lm_im, valid_hw56=hw56)
                 _, _, probs, _ = unpack_grounding_outputs(out)
                 pos_bi = [bi for bi in range(len(c_chunk)) if bool((probs[bi] > 0.35).any().item())]
                 seg_by_bi: dict[int, torch.Tensor] = {}
@@ -617,8 +650,10 @@ def eval_refcoco(
     device: str,
     amp_dtype: torch.dtype,
     max_refs: int = 500,
+    prompt_chunk: int | None = None,
 ) -> dict[str, Any]:
     """Exact `refcoco_val_500refs` (`Random(42)` shuffled 500 val refs) segmentation mask `top1_mIoU`, `cIoU`, `Pr50`."""
+    chunk_sz = resolve_prompt_chunk(device, prompt_chunk)
     rp = data_dir / "datasets" / "refcoco" / "refcoco" / "refs(unc).p"
     inst_p = data_dir / "datasets" / "refcoco" / "refcoco" / "instances.json"
     tr_zip = data_dir / "datasets" / "train2017.zip"
@@ -647,13 +682,13 @@ def eval_refcoco(
         hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
         with torch.inference_mode(), _autocast(device, amp_dtype):
             cfpn, _, _ = model.encode_vision(x_s)
-            for s in range(0, len(q_list), 16):
-                q_chunk = q_list[s : s + 16]
+            for s in range(0, len(q_list), chunk_sz):
+                q_chunk = q_list[s : s + chunk_sz]
                 sents = [q[0] for q in q_chunk]
                 gts = [decode_any_coco_seg(q[1].get("segmentation"), h, w) for q in q_chunk]
                 tok = tokenizer(sents, context_length=32).to(device)
                 lf, lm = model.text_encoder.forward_tokens(tok)
-                out, _ = model.forward_grounding(cfpn, lf, lm, valid_hw56=hw56)
+                out, _ = model.forward_grounding([cfpn[-1]], lf, lm, valid_hw56=hw56)
                 _, _, probs, _ = unpack_grounding_outputs(out)
                 valid_bi = [bi for bi, gm in enumerate(gts) if gm is not None and gm.any()]
                 if not valid_bi:
@@ -696,9 +731,11 @@ def eval_saco_split(
     amp_dtype: torch.dtype,
     score_cutoff: float = 0.25,
     eval_thresholds: tuple[float, ...] = (0.50,),
+    prompt_chunk: int | None = None,
 ) -> dict[str, Any]:
     from sam3.eval.cgf1_eval import CGF1Evaluator
 
+    chunk_sz = resolve_prompt_chunk(device, prompt_chunk)
     gt_paths = [str(saco_dir / "annotations" / f"{split_name}_{t}.json") for t in ("a", "b", "c")]
     gt_a = json.loads(Path(gt_paths[0]).read_text())
     by_file: dict[str, list[dict]] = defaultdict(list)
@@ -728,10 +765,10 @@ def eval_saco_split(
         hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
         with torch.inference_mode(), _autocast(device, amp_dtype):
             cfpn, _, _ = model.encode_vision(x_s)
-            for s in range(0, len(entries), 16):
-                chunk = entries[s : s + 16]
+            for s in range(0, len(entries), chunk_sz):
+                chunk = entries[s : s + chunk_sz]
                 lf, lm = _get_txt([e["text_input"] for e in chunk])
-                out, _ = model.forward_grounding(cfpn, lf, lm, valid_hw56=hw56)
+                out, _ = model.forward_grounding([cfpn[-1]], lf, lm, valid_hw56=hw56)
                 _, _, probs, _ = unpack_grounding_outputs(out)
                 pos_bi = [bi for bi in range(len(chunk)) if bool((probs[bi] >= score_cutoff).any().item())]
                 if not pos_bi:
@@ -801,7 +838,7 @@ def bench_latency(model: SAM3StudentModel, tokenizer, device: str, amp_dtype: to
         for _ in range(5):
             cfpn, emb2, hrs = model.encode_vision(x)
             lf, lm = model.text_encoder.forward_tokens(tok)
-            out, _ = model.forward_grounding(cfpn, lf, lm, valid_hw56=hw56)
+            out, _ = model.forward_grounding([cfpn[-1]], lf, lm, valid_hw56=hw56)
             model.decode_concept_masks(cfpn, out, prompt_indices=[0])
             model.decode_interactive(emb2, hrs, points=pt, multimask_output=True)
         _sync()
@@ -838,7 +875,16 @@ def bench_latency(model: SAM3StudentModel, tokenizer, device: str, amp_dtype: to
     }
 
 
-def run_dev_eval(model: SAM3StudentModel, tokenizer, data_dir: Path, saco_dir: Path, device: str, amp_dtype: torch.dtype) -> dict[str, Any]:
+def run_dev_eval(
+    model: SAM3StudentModel,
+    tokenizer,
+    data_dir: Path,
+    saco_dir: Path,
+    device: str,
+    amp_dtype: torch.dtype,
+    prompt_chunk: int | None = None,
+) -> dict[str, Any]:
+    chunk_sz = resolve_prompt_chunk(device, prompt_chunk)
     coco_gt = COCO(str(data_dir / "datasets" / "annotations" / "instances_val2017.json"))
     cats = coco_gt.loadCats(coco_gt.getCatIds())
     cat_names = [c["name"] for c in cats]
@@ -878,9 +924,9 @@ def run_dev_eval(model: SAM3StudentModel, tokenizer, data_dir: Path, saco_dir: P
         chunk_outs = []
         with torch.inference_mode(), _autocast(device, amp_dtype):
             cfpn, _, _ = model.encode_vision(x_s)
-            for s in range(0, len(cats), 16):
-                e = min(len(cats), s + 16)
-                out, _ = model.forward_grounding(cfpn, sf_all[:, s:e], sm_all[s:e], valid_hw56=hw56)
+            for s in range(0, len(cats), chunk_sz):
+                e = min(len(cats), s + chunk_sz)
+                out, _ = model.forward_grounding([cfpn[-1]], sf_all[:, s:e], sm_all[s:e], valid_hw56=hw56)
                 pres, _, probs, bx = unpack_grounding_outputs(out)
                 chunk_outs.append((s, out, probs))
                 for bi in range(e - s):
@@ -907,7 +953,7 @@ def run_dev_eval(model: SAM3StudentModel, tokenizer, data_dir: Path, saco_dir: P
             need_by_chunk: dict[int, dict[int, set[int]]] = defaultdict(lambda: defaultdict(set))
             for sc, p_idx, q_idx, cid, bbox in top100:
                 det_ranked.append({"image_id": img_id, "category_id": cid, "bbox": bbox, "score": sc})
-                need_by_chunk[p_idx // 16][p_idx % 16].add(q_idx)
+                need_by_chunk[p_idx // chunk_sz][p_idx % chunk_sz].add(q_idx)
 
             rle_map: dict[tuple[int, int], dict] = {}
             rescored_map: dict[tuple[int, int], float] = {}
@@ -990,7 +1036,10 @@ def run_dev_eval(model: SAM3StudentModel, tokenizer, data_dir: Path, saco_dir: P
 
     saco_dev = {}
     if (saco_dir / "annotations" / "sa1b_dev_a.json").exists():
-        saco_dev = eval_saco_split(model, tokenizer, saco_dir, "sa1b_dev", "sa1b", device, amp_dtype, eval_thresholds=(0.30, 0.35, 0.40, 0.45, 0.50))
+        saco_dev = eval_saco_split(
+            model, tokenizer, saco_dir, "sa1b_dev", "sa1b", device, amp_dtype,
+            eval_thresholds=(0.30, 0.35, 0.40, 0.45, 0.50), prompt_chunk=chunk_sz,
+        )
 
     int_probe = eval_interactive_coco(model, coco_gt, reader, dev_ids, device, amp_dtype, max_instances=100)
     lat = bench_latency(model, tokenizer, device, amp_dtype, runs=15)
@@ -1030,9 +1079,11 @@ def run_full_eval(
     num_coco_imgs: int = 500,
     num_interactive_imgs: int = 1000,
     saco_out_json: str | None = None,
+    prompt_chunk: int | None = None,
 ) -> dict[str, Any]:
     """Protocol-matched full benchmark suite mirroring `v2_eval_and_export.py` across all 5 prompt modes + SA-Co/Gold."""
     t0 = time.perf_counter()
+    chunk_sz = resolve_prompt_chunk(device, prompt_chunk)
     ck = ckpt_meta or {}
     num_enc = int(ck.get("num_enc_layers", 6))
     num_dec = int(ck.get("num_dec_layers", 6))
@@ -1051,6 +1102,8 @@ def run_full_eval(
         "img_size": model.img_size,
         "detr_layers": f"{num_enc}E/{num_dec}D",
         "text_encoder": "12L_SVD192",
+        "dynamic_multimask_via_stability": bool(getattr(model.mask_decoder, "dynamic_multimask_via_stability", False)),
+        "prompt_chunk": chunk_sz,
         "num_coco_imgs": len(img_ids_500),
         "num_interactive_imgs": len(img_ids_int),
         "params_M": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
@@ -1062,13 +1115,13 @@ def run_full_eval(
     results["hqseg"] = eval_hqseg(model, data_dir, device, amp_dtype)
     print("HQSeg:", results["hqseg"], flush=True)
 
-    results["coco_concept"] = eval_coco_concept(model, coco_gt, reader, img_ids_500, tokenizer, device, amp_dtype)
+    results["coco_concept"] = eval_coco_concept(model, coco_gt, reader, img_ids_500, tokenizer, device, amp_dtype, prompt_chunk=chunk_sz)
     print("COCO Concept & Exemplar:", results["coco_concept"], flush=True)
 
-    results["lvis_v1_val2017_300img"] = eval_lvis_subset(model, data_dir, reader, tokenizer, device, amp_dtype)
+    results["lvis_v1_val2017_300img"] = eval_lvis_subset(model, data_dir, reader, tokenizer, device, amp_dtype, prompt_chunk=chunk_sz)
     print("LVIS 300-img:", results["lvis_v1_val2017_300img"], flush=True)
 
-    results["refcoco_val_500refs"] = eval_refcoco(model, data_dir, tokenizer, device, amp_dtype)
+    results["refcoco_val_500refs"] = eval_refcoco(model, data_dir, tokenizer, device, amp_dtype, prompt_chunk=chunk_sz)
     print("RefCOCO 500-ref:", results["refcoco_val_500refs"], flush=True)
 
     results["latency"] = bench_latency(model, tokenizer, device, amp_dtype, runs=30)
@@ -1081,7 +1134,7 @@ def run_full_eval(
         if (saco_dir / "annotations" / "sa1b_dev_a.json").exists():
             dev_saco = eval_saco_split(
                 model, tokenizer, saco_dir, "sa1b_dev", "sa1b", device, amp_dtype,
-                score_cutoff=0.25, eval_thresholds=dev_thrs,
+                score_cutoff=0.25, eval_thresholds=dev_thrs, prompt_chunk=chunk_sz,
             )
             best_k = max(dev_saco["by_threshold"].items(), key=lambda kv: kv[1]["cgF1"])[0]
             tau_star = float(best_k[1:])
@@ -1094,7 +1147,7 @@ def run_full_eval(
             if (saco_dir / "annotations" / f"{split_name}_a.json").exists():
                 saco_out[split_name] = eval_saco_split(
                     model, tokenizer, saco_dir, split_name, img_sub, device, amp_dtype,
-                    score_cutoff=score_cut, eval_thresholds=eval_thrs,
+                    score_cutoff=score_cut, eval_thresholds=eval_thrs, prompt_chunk=chunk_sz,
                 )
                 print(f"SA-Co {split_name}:", saco_out[split_name], flush=True)
         if saco_out:
@@ -1117,6 +1170,8 @@ def main() -> None:
     parser.add_argument("--repos_dir", type=str, default=AUTO_REPOS_DIR)
     parser.add_argument("--saco_dir", type=str, default=os.path.join(AUTO_DATA_DIR, "datasets/saco_gold"))
     parser.add_argument("--override_padding_mask", type=str, choices=("auto", "on", "off"), default="auto")
+    parser.add_argument("--override_stability", type=str, choices=("auto", "on", "off"), default="auto")
+    parser.add_argument("--prompt_chunk", type=int, default=None, help="Prompts per DETR forward (default: 40 on CUDA, 16 on MPS/CPU)")
     parser.add_argument("--out_json", type=str, required=True)
     parser.add_argument("--saco_out_json", type=str, default="")
     parser.add_argument("--num_coco_imgs", type=int, default=500)
@@ -1129,13 +1184,15 @@ def main() -> None:
     ensure_repo_paths(args.repos_dir)
 
     device, amp_dtype = resolve_device_and_amp()
+    prompt_chunk = resolve_prompt_chunk(device, args.prompt_chunk)
     tokenizer = build_sam3_tokenizer(args.repos_dir)
     model, ck = load_student_model(args.ckpt, repos_dir=args.repos_dir, device=device, eval_mode=True)
     if args.override_padding_mask != "auto":
         model.use_padding_mask = (args.override_padding_mask == "on")
+    apply_stability_override(model, ck, args.override_stability)
 
     if args.mode == "dev":
-        entry = run_dev_eval(model, tokenizer, data_dir, Path(args.saco_dir), device, amp_dtype)
+        entry = run_dev_eval(model, tokenizer, data_dir, Path(args.saco_dir), device, amp_dtype, prompt_chunk=prompt_chunk)
     else:
         entry = run_full_eval(
             model,
@@ -1149,6 +1206,7 @@ def main() -> None:
             num_coco_imgs=args.num_coco_imgs,
             num_interactive_imgs=args.num_interactive_imgs,
             saco_out_json=args.saco_out_json or None,
+            prompt_chunk=prompt_chunk,
         )
     entry["ckpt"] = args.ckpt
 
