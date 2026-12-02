@@ -1,36 +1,42 @@
-"""Unified Protocol-Matched Evaluator for `SAM3StudentModel` (`--mode dev | full`).
+"""Standalone Protocol-Matched Evaluator for `SAM3StudentModel` (`--mode dev | full`).
 
-Uses the EXACT same datasets, RNG seeds, `InteractiveClicker` (`cv2.distanceTransform`), two-step unpadding,
-and `CGF1Evaluator` / `COCOeval` protocols as `v2_eval_scaling_ckpt.py` (`dev`) and `v2_eval_and_export.py` (`full`).
+Uses the exact datasets, RNG seeds, `InteractiveClicker` (`cv2.distanceTransform`), two-step unpadding,
+and `CGF1Evaluator` / `COCOeval` protocols across `dev` and `full` benchmark suites with zero legacy `src/` imports.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import json
 import os
 import pickle
 import random
+import sys
 import tempfile
 import time
+import types
 import zipfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 import torch
+import torch.nn as nn
 from PIL import Image
 from pycocotools import mask as mask_utils
 from pycocotools.coco import COCO
 from pycocotools.cocoeval import COCOeval
+from torch.utils.data import Dataset
 
-from datasets_zip import HQSegZipDataset, LazyZipReader, decode_coco_ann_mask, index_hqseg_zip_splits
-from metrics import InteractiveClicker, compute_boundary_iou, compute_iou, mask_to_bbox_xyxy
 from model import (
     AUTO_DATA_DIR,
     AUTO_REPOS_DIR,
     SAM3StudentModel,
+    StandaloneCompactTextEncoder,
+    apply_box_prior_and_nms,
     boxes_lb_to_orig_xyxy,
     build_sam3_tokenizer,
     load_student_model,
@@ -38,9 +44,6 @@ from model import (
     unpack_grounding_outputs,
     unpad_mask_logits,
 )
-from models_wrapper import ensure_repo_paths
-from v2_diag_rec_vs_loc import boxes_xyxy_to_gt_ious
-from v2_eval_and_export import decode_any_coco_seg
 
 try:
     from model import cuda_supports_hw_bf16
@@ -48,6 +51,307 @@ except ImportError:
     def cuda_supports_hw_bf16() -> bool:
         """Return True only on Ampere (sm_80) or newer GPUs with native BF16 Tensor Cores."""
         return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+
+try:
+    from model import ensure_repo_paths
+except ImportError:
+    def ensure_repo_paths(repos_dir: str | Path) -> None:
+        try:
+            import triton  # noqa: F401
+        except ImportError:
+            if "triton" not in sys.modules:
+                tl_mod = types.ModuleType("triton.language")
+                tl_mod.constexpr = int  # type: ignore[attr-defined]
+                tr_mod = types.ModuleType("triton")
+                tr_mod.jit = lambda fn=None, **_kw: (fn if fn is not None else (lambda f: f))  # type: ignore[attr-defined]
+                tr_mod.autotune = lambda **_kw: (lambda f: f)  # type: ignore[attr-defined]
+                tr_mod.heuristics = lambda *_a, **_kw: (lambda f: f)  # type: ignore[attr-defined]
+                tr_mod.Config = lambda *_a, **_kw: None  # type: ignore[attr-defined]
+                tr_mod.cdiv = lambda x, y: (x + y - 1) // y  # type: ignore[attr-defined]
+                tr_mod.next_power_of_2 = lambda n: 1 << (max(1, n) - 1).bit_length()  # type: ignore[attr-defined]
+                tr_mod.language = tl_mod  # type: ignore[attr-defined]
+                sys.modules["triton"] = tr_mod
+                sys.modules["triton.language"] = tl_mod
+        try:
+            import onnx  # noqa: F401
+        except Exception:
+            if "onnx" not in sys.modules:
+                sys.modules["onnx"] = types.ModuleType("onnx")
+        repos_root = Path(repos_dir)
+        for sub in ("efficientvit", "sam3"):
+            p = str(repos_root / sub)
+            if p not in sys.path:
+                sys.path.insert(0, p)
+
+Image.MAX_IMAGE_PIXELS = None
+
+
+def compute_iou(pred_mask: np.ndarray, gt_mask: np.ndarray) -> float:
+    """Compute foreground IoU in [0, 100]."""
+    pred_b = np.asarray(pred_mask, dtype=bool)
+    gt_b = np.asarray(gt_mask, dtype=bool)
+    inter = int(np.count_nonzero(pred_b & gt_b))
+    union = int(np.count_nonzero(pred_b | gt_b))
+    if union == 0:
+        return 100.0 if inter == 0 else 0.0
+    return 100.0 * float(inter) / float(union)
+
+
+def _mask_to_boundary(mask: np.ndarray, dilation_ratio: float = 0.02) -> np.ndarray:
+    """Convert binary mask (H, W) into a thin boundary band following Cheng et al. (CVPR 2021) / HQ-SAM."""
+    mask_u8 = np.asarray(mask, dtype=bool).astype(np.uint8)
+    h, w = mask_u8.shape
+    img_diag = float(np.sqrt(h * h + w * w))
+    dilation = max(1, int(round(dilation_ratio * img_diag)))
+    padded = cv2.copyMakeBorder(mask_u8, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    eroded = cv2.erode(padded, kernel, iterations=dilation)[1 : h + 1, 1 : w + 1]
+    return (mask_u8 - eroded) > 0
+
+
+def compute_boundary_iou(pred_mask: np.ndarray, gt_mask: np.ndarray, dilation_ratio: float = 0.02) -> float:
+    """Compute Boundary IoU (BIoU) in [0, 100] following HQ-SAM."""
+    pred_bd = _mask_to_boundary(pred_mask, dilation_ratio=dilation_ratio)
+    gt_bd = _mask_to_boundary(gt_mask, dilation_ratio=dilation_ratio)
+    inter = int(np.count_nonzero(pred_bd & gt_bd))
+    union = int(np.count_nonzero(pred_bd | gt_bd))
+    if union == 0:
+        return 100.0 if inter == 0 else 0.0
+    return 100.0 * float(inter) / float(union)
+
+
+def mask_to_bbox_xyxy(mask: np.ndarray) -> np.ndarray | None:
+    """Return tight [x0, y0, x1, y1] float32 bounding box of a binary mask, or None if empty."""
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return None
+    return np.array([float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())], dtype=np.float32)
+
+
+def boxes_xyxy_to_gt_ious(pred_xyxy: np.ndarray, gt_xywh: list[list[float]]) -> np.ndarray:
+    """Return per-prediction max IoU against any GT box `(N,)`."""
+    if len(pred_xyxy) == 0 or not gt_xywh:
+        return np.zeros((len(pred_xyxy),), dtype=np.float32)
+    gt = np.array([[x, y, x + bw, y + bh] for x, y, bw, bh in gt_xywh], dtype=np.float32)
+    px1, py1, px2, py2 = pred_xyxy[:, 0:1], pred_xyxy[:, 1:2], pred_xyxy[:, 2:3], pred_xyxy[:, 3:4]
+    ix1 = np.maximum(px1, gt[:, 0][None, :])
+    iy1 = np.maximum(py1, gt[:, 1][None, :])
+    ix2 = np.minimum(px2, gt[:, 2][None, :])
+    iy2 = np.minimum(py2, gt[:, 3][None, :])
+    inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+    p_area = np.maximum(0.0, px2 - px1) * np.maximum(0.0, py2 - py1)
+    g_area = np.maximum(0.0, gt[:, 2] - gt[:, 0]) * np.maximum(0.0, gt[:, 3] - gt[:, 1])
+    union = p_area + g_area[None, :] - inter
+    iou = np.where(union > 0, inter / np.maximum(union, 1e-6), 0.0)
+    return iou.max(axis=1)
+
+
+def decode_coco_ann_mask(ann: dict[str, Any], h: int, w: int) -> np.ndarray | None:
+    """Decode COCO polygon or RLE segmentation annotation into a boolean (H, W) mask."""
+    seg = ann.get("segmentation", None)
+    if not seg:
+        return None
+    try:
+        if isinstance(seg, list):
+            if len(seg) == 0:
+                return None
+            rle = mask_utils.merge(mask_utils.frPyObjects(seg, h, w))
+        elif isinstance(seg, dict) and isinstance(seg.get("counts"), list):
+            rle = mask_utils.frPyObjects(seg, h, w)
+        elif isinstance(seg, dict):
+            rle = seg
+        else:
+            return None
+        m = mask_utils.decode(rle) > 0
+        return np.any(m, axis=2) if m.ndim == 3 else m
+    except Exception:
+        return None
+
+
+def decode_any_coco_seg(seg: Any, h: int, w: int) -> np.ndarray | None:
+    """Decode polygon list or compressed/uncompressed RLE segmentation into a boolean (H, W) mask."""
+    if seg is None:
+        return None
+    if isinstance(seg, list):
+        if not seg:
+            return None
+        rle = mask_utils.merge(mask_utils.frPyObjects(seg, h, w))
+    elif isinstance(seg, dict) and "counts" in seg:
+        rle = seg if isinstance(seg["counts"], bytes) else mask_utils.frPyObjects(seg, h, w)
+    else:
+        return None
+    m = mask_utils.decode(rle)
+    return m.astype(bool) if m is not None else None
+
+
+class InteractiveClicker:
+    """Distance-transform interactive clicker matching SAM / EfficientViT-SAM evaluation protocol."""
+
+    def __init__(self, gt_mask: np.ndarray):
+        self.gt_mask = np.asarray(gt_mask, dtype=bool)
+        self.h, self.w = self.gt_mask.shape
+        self.coords: list[tuple[float, float]] = []
+        self.labels: list[int] = []
+        self._not_clicked = np.ones((self.h, self.w), dtype=bool)
+
+    def reset(self) -> None:
+        self.coords.clear()
+        self.labels.clear()
+        self._not_clicked.fill(True)
+
+    def _max_dt_point(self, region: np.ndarray) -> tuple[float, int, int]:
+        if not np.any(region):
+            return 0.0, 0, 0
+        padded = np.pad(region.astype(np.uint8), ((1, 1), (1, 1)), mode="constant", constant_values=0)
+        dt = cv2.distanceTransform(padded, cv2.DIST_L2, 0)[1 : self.h + 1, 1 : self.w + 1]
+        dt = dt * self._not_clicked.astype(np.float32)
+        flat_idx = int(np.argmax(dt))
+        max_val = float(dt.flat[flat_idx])
+        y, x = divmod(flat_idx, self.w)
+        return max_val, x, y
+
+    def make_next_click(self, pred_mask: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Add 1 click (initial foreground center if pred_mask is None, else corrective click on largest error)."""
+        if pred_mask is None or len(self.coords) == 0:
+            _, x, y = self._max_dt_point(self.gt_mask)
+            label = 1
+        else:
+            pred_b = np.asarray(pred_mask, dtype=bool)
+            fn_mask = self.gt_mask & (~pred_b) & self._not_clicked
+            fp_mask = (~self.gt_mask) & pred_b & self._not_clicked
+            fn_dt, fn_x, fn_y = self._max_dt_point(fn_mask)
+            fp_dt, fp_x, fp_y = self._max_dt_point(fp_mask)
+            if fn_dt >= fp_dt and fn_dt > 0:
+                x, y, label = fn_x, fn_y, 1
+            elif fp_dt > 0:
+                x, y, label = fp_x, fp_y, 0
+            else:
+                _, x, y = self._max_dt_point(self.gt_mask)
+                label = 1
+
+        self.coords.append((float(x), float(y)))
+        self.labels.append(int(label))
+        y0, y1 = max(0, y - 2), min(self.h, y + 3)
+        x0, x1 = max(0, x - 2), min(self.w, x + 3)
+        self._not_clicked[y0:y1, x0:x1] = False
+        return np.array(self.coords, dtype=np.float32), np.array(self.labels, dtype=np.int32)
+
+
+class LazyZipReader:
+    """Process-safe lazy ZipFile reader (opens one handle per PID)."""
+
+    def __init__(self, zip_path: str | Path):
+        self.zip_path = str(zip_path)
+        self._zf: zipfile.ZipFile | None = None
+        self._pid: int | None = None
+
+    def _get_zf(self) -> zipfile.ZipFile:
+        pid = os.getpid()
+        if self._zf is None or self._pid != pid:
+            if self._zf is not None:
+                try:
+                    self._zf.close()
+                except Exception:
+                    pass
+            self._zf = zipfile.ZipFile(self.zip_path, "r")
+            self._pid = pid
+        return self._zf
+
+    def namelist(self) -> list[str]:
+        return self._get_zf().namelist()
+
+    def read_rgb(self, member: str) -> np.ndarray:
+        raw = self._get_zf().read(member)
+        with Image.open(io.BytesIO(raw)) as im:
+            return np.array(im.convert("RGB"), dtype=np.uint8)
+
+    def read_mask(self, member: str) -> np.ndarray:
+        raw = self._get_zf().read(member)
+        with Image.open(io.BytesIO(raw)) as im:
+            arr = np.array(im.convert("L"), dtype=np.uint8)
+        return arr > 127
+
+
+def index_hqseg_zip_splits(
+    dis_zip_path: str | Path,
+    thin_zip_path: str | Path,
+) -> dict[str, list[tuple[str, str, str]]]:
+    """Auto-index evaluation image/mask pairs (`DIS-VD`, `COIFT`, `ThinObject5K-TE`) inside HQSeg-44K zip archives."""
+    splits: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+
+    def _pair_by_stem(zip_path: str, names: list[str], img_filter, mask_filter) -> list[tuple[str, str, str]]:
+        imgs, masks = {}, {}
+        for n in names:
+            if n.endswith("/") or "__MACOSX" in n:
+                continue
+            low = n.lower()
+            stem = Path(n).stem
+            if img_filter(n, low):
+                imgs[stem] = n
+            elif mask_filter(n, low):
+                masks[stem] = n
+        common = sorted(set(imgs.keys()) & set(masks.keys()))
+        return [(zip_path, imgs[s], masks[s]) for s in common]
+
+    if os.path.exists(dis_zip_path):
+        zp = str(dis_zip_path)
+        with zipfile.ZipFile(zp, "r") as zf:
+            names = zf.namelist()
+        splits["DIS-VD"] = _pair_by_stem(
+            zp,
+            [n for n in names if "DIS-VD/" in n],
+            lambda _n, low: "/im/" in low and low.endswith((".jpg", ".jpeg", ".png")),
+            lambda _n, low: "/gt/" in low and low.endswith(".png"),
+        )
+
+    if os.path.exists(thin_zip_path):
+        zp = str(thin_zip_path)
+        with zipfile.ZipFile(zp, "r") as zf:
+            names = zf.namelist()
+        splits["COIFT"] = _pair_by_stem(
+            zp,
+            [n for n in names if "COIFT/" in n],
+            lambda _n, low: ("/imgs/" in low or "/images/" in low or "/im/" in low)
+            and low.endswith((".jpg", ".jpeg", ".png")),
+            lambda _n, low: ("/masks/" in low or "/gt/" in low) and low.endswith(".png"),
+        )
+        thin_names = [n for n in names if "ThinObject5K/" in n]
+        if thin_names:
+            splits["ThinObject5K-TE"] = _pair_by_stem(
+                zp,
+                [n for n in thin_names if "_test/" in n],
+                lambda _n, low: "/images_test/" in low and low.endswith((".jpg", ".jpeg", ".png")),
+                lambda _n, low: "/masks_test/" in low and low.endswith(".png"),
+            )
+    return dict(splits)
+
+
+class HQSegZipDataset(Dataset):
+    """Dataset over `(zip_path, img_member, mask_member)` pairs with lazy per-worker ZipFile handles."""
+
+    def __init__(self, pairs: list[tuple[str, str, str]], max_items: int | None = None):
+        self.pairs = pairs[:max_items] if max_items is not None else pairs
+        self._readers: dict[str, LazyZipReader] = {zp: LazyZipReader(zp) for zp, _, _ in self.pairs}
+
+    def __len__(self) -> int:
+        return len(self.pairs)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        zp, img_m, msk_m = self.pairs[idx]
+        reader = self._readers[zp]
+        image = reader.read_rgb(img_m)
+        gt_mask = reader.read_mask(msk_m)
+        if gt_mask.shape != image.shape[:2]:
+            gt_pil = Image.fromarray((gt_mask.astype(np.uint8) * 255)).resize(
+                (image.shape[1], image.shape[0]), resample=Image.NEAREST
+            )
+            gt_mask = np.array(gt_pil) > 127
+        return {
+            "id": f"{Path(zp).stem}:{img_m}",
+            "image": image,
+            "gt_mask": gt_mask,
+            "bbox": mask_to_bbox_xyxy(gt_mask),
+        }
 
 
 def resolve_device_and_amp() -> tuple[str, torch.dtype]:
@@ -84,6 +388,85 @@ def apply_stability_override(
     return enabled
 
 
+def apply_decoder_layers_override(model: SAM3StudentModel, override_dec_layers: int = 0) -> int:
+    """Optionally slice `grounding_head.transformer.decoder.layers` to `N` layers (`0` keeps checkpoint depth)."""
+    n_req = int(override_dec_layers)
+    if n_req < 0:
+        raise ValueError(f"--override_dec_layers must be >= 0, got {n_req}")
+    dec = model.grounding_head.transformer.decoder
+    n_cur = len(dec.layers)
+    if n_req == 0:
+        n_eff = int(getattr(model, "num_dec_layers", n_cur))
+        model.num_dec_layers = n_eff
+        return n_eff
+    if n_req > n_cur:
+        raise ValueError(f"--override_dec_layers={n_req} exceeds checkpoint decoder depth ({n_cur})")
+    dec.layers = nn.ModuleList(list(dec.layers)[:n_req])
+    dec.num_layers = n_req
+    if hasattr(dec, "fine_layers") and isinstance(dec.fine_layers, (list, nn.ModuleList)):
+        dec.fine_layers = (
+            nn.ModuleList(list(dec.fine_layers)[:n_req])
+            if isinstance(dec.fine_layers, nn.ModuleList)
+            else list(dec.fine_layers)[:n_req]
+        )
+    model.num_dec_layers = n_req
+    return n_req
+
+
+def apply_text_ckpt_swap(
+    model: SAM3StudentModel,
+    swap_text_ckpt: str | Path,
+    device: str | torch.device | None = None,
+) -> StandaloneCompactTextEncoder:
+    """Load a standalone SVD text tower (`6L` / `12L` / looped `6Lx2`) into `model.text_encoder` cleanly."""
+    raw = torch.load(str(swap_text_ckpt), map_location="cpu", weights_only=False)
+    if isinstance(raw, dict) and isinstance(raw.get("state_dict"), dict):
+        sd_raw = raw["state_dict"]
+    elif isinstance(raw, dict) and isinstance(raw.get("model"), dict):
+        sd_raw = raw["model"]
+    elif isinstance(raw, dict):
+        sd_raw = raw
+    else:
+        raise ValueError(f"Unsupported text checkpoint payload type: {type(raw)!r}")
+
+    sd = {(k[7:] if k.startswith("module.") else k): v for k, v in sd_raw.items()}
+    if "emb_u.weight" not in sd and any(k.startswith("text_encoder.") for k in sd):
+        sd = {k[len("text_encoder.") :]: v for k, v in sd.items() if k.startswith("text_encoder.")}
+    sd.pop("attn_mask", None)
+    if "emb_u.weight" not in sd:
+        raise KeyError(f"Missing 'emb_u.weight' in --swap_text_ckpt={swap_text_ckpt}")
+
+    rank = int(sd["emb_u.weight"].shape[1])
+    blk_idxs = [
+        int(k.split(".")[2])
+        for k in sd
+        if k.startswith("transformer.resblocks.") and len(k.split(".")) > 2 and k.split(".")[2].isdigit()
+    ]
+    meta = raw if isinstance(raw, dict) else {}
+    num_layers = (max(blk_idxs) + 1) if blk_idxs else int(meta.get("text_layers", meta.get("num_layers", 6)))
+    if "loop_embed" in sd and sd["loop_embed"] is not None:
+        num_loops = int(sd["loop_embed"].shape[0])
+    else:
+        num_loops = int(meta.get("text_loops", meta.get("num_loops", 1)))
+
+    if device is not None:
+        dev = torch.device(device)
+    else:
+        first_p = next(model.text_encoder.parameters(), None)
+        dev = first_p.device if first_p is not None else torch.device("cpu")
+
+    new_te = StandaloneCompactTextEncoder(rank=rank, num_layers=num_layers, num_loops=num_loops)
+    new_te.load_state_dict(sd, strict=True)
+    new_te = new_te.to(dev)
+    new_te.train(model.training)
+    model.text_encoder = new_te
+    model.text_rank = rank
+    model.text_layers = num_layers
+    model.text_loops = num_loops
+    model._visual_text_cache = None
+    return new_te
+
+
 def _autocast(device: str, amp_dtype: torch.dtype):
     if device == "cuda":
         return torch.autocast("cuda", dtype=amp_dtype, enabled=True, cache_enabled=False)
@@ -116,102 +499,6 @@ def compute_mask_rescored_confidence(
     mean_fg = logits_f[fg].mean()
     mask_conf = float(torch.sigmoid(mean_fg).item())
     return float(score) * (mask_conf ** power)
-
-
-def apply_box_prior_and_nms(
-    mask_logits: torch.Tensor,
-    boxes_xyxy: torch.Tensor | np.ndarray,
-    scores: torch.Tensor | np.ndarray,
-    box_dilate: float = 0.10,
-    outside_penalty: float = 4.0,
-    nms_iou: float = 0.0,
-    *,
-    box_gate: bool = True,
-    valid_hw: tuple[int, int] | None = None,
-    boxes_scale: tuple[float, float] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Softly attenuate mask logits outside dilated `boxes_xyxy` and run greedy class-wise mask/box NMS.
-
-    - When `box_gate` is `False` (or `outside_penalty <= 0`) and `nms_iou <= 0`, returns `(mask_logits, arange(K))`
-      with zero floating-point modification (`max_diff == 0.0`).
-    - Accepts `boxes_xyxy` in `[0, 1]` normalized coordinates, explicit `boxes_scale=(w_ref, h_ref)`, or
-      mask-grid pixel coordinates `[0, W_m] x [0, H_m]`.
-    """
-    k = int(mask_logits.shape[0])
-    dev = mask_logits.device
-    if k == 0:
-        return mask_logits, torch.zeros((0,), dtype=torch.long, device=dev)
-
-    do_gate = bool(box_gate) and (float(outside_penalty) > 0.0)
-    do_nms = float(nms_iou) > 0.0
-    if not do_gate and not do_nms:
-        return mask_logits, torch.arange(k, dtype=torch.long, device=dev)
-
-    hm, wm = int(mask_logits.shape[-2]), int(mask_logits.shape[-1])
-    b_t = torch.as_tensor(boxes_xyxy, dtype=torch.float32, device=dev).reshape(k, 4)
-    if boxes_scale is not None:
-        sx = float(wm) / max(1e-6, float(boxes_scale[0]))
-        sy = float(hm) / max(1e-6, float(boxes_scale[1]))
-        b_m = b_t * b_t.new_tensor([sx, sy, sx, sy])
-    elif hm > 2 and wm > 2 and float(b_t.max().item()) <= 1.0 + 1e-4 and float(b_t.min().item()) >= -1e-4:
-        b_m = b_t * b_t.new_tensor([float(wm), float(hm), float(wm), float(hm)])
-    else:
-        b_m = b_t
-
-    logits = mask_logits
-    if do_gate:
-        xs = torch.arange(wm, device=dev, dtype=torch.float32).view(1, 1, wm) + 0.5
-        ys = torch.arange(hm, device=dev, dtype=torch.float32).view(1, hm, 1) + 0.5
-        x1 = b_m[:, 0].view(k, 1, 1)
-        y1 = b_m[:, 1].view(k, 1, 1)
-        x2 = b_m[:, 2].view(k, 1, 1)
-        y2 = b_m[:, 3].view(k, 1, 1)
-        bw = (x2 - x1).clamp(min=1.0)
-        bh = (y2 - y1).clamp(min=1.0)
-        dil = max(0.0, float(box_dilate))
-        in_box = (
-            (xs >= (x1 - dil * bw))
-            & (xs <= (x2 + dil * bw))
-            & (ys >= (y1 - dil * bh))
-            & (ys <= (y2 + dil * bh))
-        )
-        pen = logits.new_tensor(float(outside_penalty))
-        logits = torch.where(in_box, logits, logits - pen)
-
-    if not do_nms or k <= 1:
-        return logits, torch.arange(k, dtype=torch.long, device=dev)
-
-    sc_t = torch.as_tensor(scores, dtype=torch.float32, device=dev).reshape(k)
-    vh = hm if valid_hw is None else max(1, min(hm, int(valid_hw[0])))
-    vw = wm if valid_hw is None else max(1, min(wm, int(valid_hw[1])))
-    m_flat = (logits[:, :vh, :vw] > 0.0).reshape(k, -1).float()
-    inter = m_flat @ m_flat.t()
-    areas = m_flat.sum(dim=1)
-    union = areas.unsqueeze(1) + areas.unsqueeze(0) - inter
-
-    ix1 = torch.maximum(b_m[:, None, 0], b_m[None, :, 0])
-    iy1 = torch.maximum(b_m[:, None, 1], b_m[None, :, 1])
-    ix2 = torch.minimum(b_m[:, None, 2], b_m[None, :, 2])
-    iy2 = torch.minimum(b_m[:, None, 3], b_m[None, :, 3])
-    b_inter = (ix2 - ix1).clamp(min=0.0) * (iy2 - iy1).clamp(min=0.0)
-    b_area = (b_m[:, 2] - b_m[:, 0]).clamp(min=0.0) * (b_m[:, 3] - b_m[:, 1]).clamp(min=0.0)
-    b_union = b_area.unsqueeze(1) + b_area.unsqueeze(0) - b_inter
-    box_ious = torch.where(b_union > 0.0, b_inter / b_union.clamp(min=1e-6), torch.zeros_like(b_inter))
-
-    ious = torch.where(union > 0.0, inter / union.clamp(min=1e-6), box_ious)
-    ious_cpu = ious.detach().cpu().numpy()
-    order = torch.argsort(sc_t, descending=True, stable=True).detach().cpu().numpy()
-    thr = float(nms_iou)
-    kept: list[int] = []
-    while order.size > 0:
-        i = int(order[0])
-        kept.append(i)
-        if order.size == 1:
-            break
-        rem = order[1:]
-        order = rem[ious_cpu[i, rem] <= thr]
-    keep_t = torch.tensor(kept, dtype=torch.long, device=dev)
-    return logits[keep_t], keep_t
 
 
 def run_coco_eval(coco_gt: COCO, preds: list[dict], iou_type: str, img_ids: list[int]) -> dict[str, float]:
@@ -471,6 +758,20 @@ def eval_coco_concept(
                     for j in range(20):
                         x1, y1, x2, y2 = b_top_orig[j].tolist()
                         img_cands.append((float(top_v[j].item()), p_idx, int(top_i[j].item()), cid, [x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)]))
+                    raw_t25_idx = torch.nonzero(probs[bi] > score_thresh, as_tuple=False).squeeze(-1)
+                    if len(raw_t25_idx) > 25:
+                        raw_t25_idx = raw_t25_idx[torch.topk(probs[bi, raw_t25_idx], 25).indices]
+                    if len(raw_t25_idx) > 0:
+                        raw_t25_sorted = torch.sort(raw_t25_idx).values
+                        b_t25_orig = boxes_lb_to_orig_xyxy(boxes_norm[bi, raw_t25_sorted], nh, nw, h, w, img_size=model.img_size)
+                        for j_d, qi_d in enumerate(raw_t25_sorted.tolist()):
+                            x1, y1, x2, y2 = b_t25_orig[j_d].tolist()
+                            det_t25.append({
+                                "image_id": img_id,
+                                "category_id": cid,
+                                "bbox": [x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)],
+                                "score": float(probs[bi, qi_d].item()),
+                            })
                     t25_idx = torch.nonzero(probs[bi] > score_thresh, as_tuple=False).squeeze(-1)
                     if len(t25_idx) > t25_cap:
                         t25_idx = t25_idx[torch.topk(probs[bi, t25_idx], t25_cap).indices]
@@ -478,6 +779,9 @@ def eval_coco_concept(
                         t25_by_p[p_idx] = set(t25_idx.tolist())
 
             img_cands.sort(key=lambda z: z[0], reverse=True)
+            for sc, _, _, cid, bbox_xywh in img_cands[:100]:
+                det_ranked.append({"image_id": img_id, "category_id": cid, "bbox": bbox_xywh, "score": sc})
+
             cand_pool = img_cands[: (200 if float(mask_nms_iou) > 0.0 else 100)]
             need_by_chunk: dict[int, dict[int, set[int]]] = defaultdict(lambda: defaultdict(set))
             for _, p_idx, q_idx, _, _ in cand_pool:
@@ -488,6 +792,7 @@ def eval_coco_concept(
             rle_lookup: dict[tuple[int, int], dict] = {}
             rescored_lookup: dict[tuple[int, int], float] = {}
             kept_pairs: set[tuple[int, int]] = set()
+            eff_penalty = float(box_mask_penalty) if box_mask_gate else 0.0
             for ci_idx, (s_off, out_c, probs_c, boxes_c) in enumerate(chunk_outs):
                 if ci_idx not in need_by_chunk:
                     continue
@@ -508,18 +813,24 @@ def eval_coco_concept(
                             boxes_c[loc_bi, q_t],
                             probs_c[loc_bi, q_t],
                             box_dilate=box_mask_dilate,
-                            outside_penalty=box_mask_penalty,
+                            outside_penalty=eff_penalty,
                             nms_iou=mask_nms_iou,
-                            box_gate=box_mask_gate,
                             valid_hw=(vh_m, vw_m),
-                            boxes_scale=(1.0, 1.0),
+                            boxes_normalized=True,
                         )
                         q_t = q_t[keep_local]
                         qs = q_t.tolist()
                     masks_bin = unpad_mask_logits(logits_q, nh, nw, h, w, img_size=model.img_size)
                     t25_set = t25_by_p.get(p_idx, set())
-                    b_orig = boxes_lb_to_orig_xyxy(boxes_c[loc_bi, q_t], nh, nw, h, w, img_size=model.img_size) if t25_set else None
-                    t25_kept = 0
+                    t25_sel: set[int] = set()
+                    if t25_set:
+                        t25_surv = [qi for qi in qs if qi in t25_set]
+                        if len(t25_surv) > 25:
+                            surv_t = torch.tensor(t25_surv, dtype=torch.long, device=device)
+                            top25_i = torch.topk(probs_c[loc_bi, surv_t], 25).indices.tolist()
+                            t25_sel = {t25_surv[k] for k in top25_i}
+                        else:
+                            t25_sel = set(t25_surv)
                     for j, qi in enumerate(qs):
                         kept_pairs.add((p_idx, qi))
                         rle = _encode_mask_rle(masks_bin[j])
@@ -527,16 +838,12 @@ def eval_coco_concept(
                         sc_q = float(probs_c[loc_bi, qi].item())
                         resc_q = compute_mask_rescored_confidence(sc_q, logits_q[j, :vh_m, :vw_m], power=rescore_pow)
                         rescored_lookup[(p_idx, qi)] = resc_q
-                        if qi in t25_set and b_orig is not None and t25_kept < 25:
-                            t25_kept += 1
-                            x1, y1, x2, y2 = b_orig[j].tolist()
-                            det_t25.append({"image_id": img_id, "category_id": cid, "bbox": [x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)], "score": sc_q})
+                        if qi in t25_sel:
                             seg_t25.append({"image_id": img_id, "category_id": cid, "segmentation": rle, "score": sc_q})
                             seg_t25_rescored.append({"image_id": img_id, "category_id": cid, "segmentation": rle, "score": resc_q})
 
-        top100 = [z for z in cand_pool if (z[1], z[2]) in kept_pairs][:100] if use_postproc else cand_pool
-        for sc, p_idx, q_idx, cid, bbox_xywh in top100:
-            det_ranked.append({"image_id": img_id, "category_id": cid, "bbox": bbox_xywh, "score": sc})
+        seg_top100 = [z for z in cand_pool if (z[1], z[2]) in kept_pairs][:100] if float(mask_nms_iou) > 0.0 else img_cands[:100]
+        for sc, p_idx, q_idx, cid, _ in seg_top100:
             rle = rle_lookup[(p_idx, q_idx)]
             seg_ranked.append({"image_id": img_id, "category_id": cid, "segmentation": rle, "score": sc})
             seg_ranked_rescored.append({"image_id": img_id, "category_id": cid, "segmentation": rle, "score": rescored_lookup[(p_idx, q_idx)]})
@@ -625,14 +932,16 @@ def eval_coco_concept(
                                 bxe_chunk[bi, k_i],
                                 pr_p[k_i],
                                 box_dilate=box_mask_dilate,
-                                outside_penalty=box_mask_penalty,
+                                outside_penalty=eff_penalty,
                                 nms_iou=mask_nms_iou,
-                                box_gate=box_mask_gate,
                                 valid_hw=(vh_e, vw_e),
-                                boxes_scale=(1.0, 1.0),
+                                boxes_normalized=True,
                             )
-                            k_i = k_i[keep_e][:25]
-                            logits_ex = logits_ex[:25]
+                            k_i = k_i[keep_e]
+                            if len(k_i) > 25:
+                                top25_e = torch.topk(pr_p[k_i], 25).indices
+                                k_i = k_i[top25_e]
+                                logits_ex = logits_ex[top25_e]
                         mb = unpad_mask_logits(logits_ex, nh, nw, h, w, img_size=model.img_size)
                         sc_i = pr_p[k_i].cpu().numpy()
                         u35 = mb.any(axis=0)
@@ -689,9 +998,14 @@ def eval_lvis_subset(
     device: str,
     amp_dtype: torch.dtype,
     prompt_chunk: int | None = None,
+    box_mask_gate: bool = False,
+    box_mask_dilate: float = 0.10,
+    box_mask_penalty: float = 4.0,
 ) -> dict[str, Any]:
     """Exact `lvis_v1_val2017_300img` (`Random(42)` stratified 300 imgs, `1,253` queries) segmentation mask union mIoU."""
     chunk_sz = resolve_prompt_chunk(device, prompt_chunk)
+    s_f = float(model.img_size)
+    do_gate = bool(box_mask_gate) and (float(box_mask_penalty) > 0.0)
     lvis_path = data_dir / "datasets" / "annotations" / "lvis_v1_val.json"
     val_zip_path = data_dir / "datasets" / "val2017.zip"
     if not lvis_path.exists() or not val_zip_path.exists():
@@ -750,7 +1064,7 @@ def eval_lvis_subset(
                 lf_im = torch.cat([txt_map[c][0] for c in c_chunk], dim=1)
                 lm_im = torch.cat([txt_map[c][1] for c in c_chunk], dim=0)
                 out, _ = model.forward_grounding([cfpn[-1]], lf_im, lm_im, valid_hw56=hw56)
-                _, _, probs, _ = unpack_grounding_outputs(out)
+                _, _, probs, boxes_norm = unpack_grounding_outputs(out)
                 pos_bi = [bi for bi in range(len(c_chunk)) if bool((probs[bi] > 0.35).any().item())]
                 seg_by_bi: dict[int, torch.Tensor] = {}
                 if pos_bi:
@@ -765,7 +1079,22 @@ def eval_lvis_subset(
                         k_i = torch.nonzero(probs[bi] > 0.35, as_tuple=False).squeeze(-1)
                         if len(k_i) > 25:
                             k_i = k_i[torch.topk(probs[bi, k_i], 25).indices]
-                        mb = unpad_mask_logits(seg_by_bi[bi][k_i], nh, nw, h, w, img_size=model.img_size)
+                        logits_k = seg_by_bi[bi][k_i]
+                        if do_gate:
+                            hm_l, wm_l = int(logits_k.shape[-2]), int(logits_k.shape[-1])
+                            vh_l = max(1, min(hm_l, int(round(nh * hm_l / s_f))))
+                            vw_l = max(1, min(wm_l, int(round(nw * wm_l / s_f))))
+                            logits_k, _ = apply_box_prior_and_nms(
+                                logits_k,
+                                boxes_norm[bi, k_i],
+                                probs[bi, k_i],
+                                box_dilate=box_mask_dilate,
+                                outside_penalty=box_mask_penalty,
+                                nms_iou=0.0,
+                                valid_hw=(vh_l, vw_l),
+                                boxes_normalized=True,
+                            )
+                        mb = unpad_mask_logits(logits_k, nh, nw, h, w, img_size=model.img_size)
                         sc_i = probs[bi, k_i].cpu().numpy()
                         u35 = mb.any(axis=0)
                         u50 = mb[sc_i > 0.50].any(axis=0) if (sc_i > 0.50).any() else np.zeros((h, w), dtype=bool)
@@ -799,9 +1128,14 @@ def eval_refcoco(
     amp_dtype: torch.dtype,
     max_refs: int = 500,
     prompt_chunk: int | None = None,
+    box_mask_gate: bool = False,
+    box_mask_dilate: float = 0.10,
+    box_mask_penalty: float = 4.0,
 ) -> dict[str, Any]:
     """Exact `refcoco_val_500refs` (`Random(42)` shuffled 500 val refs) segmentation mask `top1_mIoU`, `cIoU`, `Pr50`."""
     chunk_sz = resolve_prompt_chunk(device, prompt_chunk)
+    s_f = float(model.img_size)
+    do_gate = bool(box_mask_gate) and (float(box_mask_penalty) > 0.0)
     rp = data_dir / "datasets" / "refcoco" / "refcoco" / "refs(unc).p"
     inst_p = data_dir / "datasets" / "refcoco" / "refcoco" / "instances.json"
     tr_zip = data_dir / "datasets" / "train2017.zip"
@@ -837,11 +1171,14 @@ def eval_refcoco(
                 tok = tokenizer(sents, context_length=32).to(device)
                 lf, lm = model.text_encoder.forward_tokens(tok)
                 out, _ = model.forward_grounding([cfpn[-1]], lf, lm, valid_hw56=hw56)
-                _, _, probs, _ = unpack_grounding_outputs(out)
+                _, _, probs, boxes_norm = unpack_grounding_outputs(out)
                 valid_bi = [bi for bi, gm in enumerate(gts) if gm is not None and gm.any()]
                 if not valid_bi:
                     continue
                 seg_out = model.decode_concept_masks(cfpn, out, prompt_indices=valid_bi)["pred_masks"]
+                hm_r, wm_r = int(seg_out.shape[-2]), int(seg_out.shape[-1])
+                vh_r = max(1, min(hm_r, int(round(nh * hm_r / s_f))))
+                vw_r = max(1, min(wm_r, int(round(nw * wm_r / s_f))))
                 for li, bi in enumerate(valid_bi):
                     gt_m = gts[bi]
                     top_i = int(probs[bi].argmax().item())
@@ -850,7 +1187,19 @@ def eval_refcoco(
                         k35_idx = k35_idx[torch.topk(probs[bi, k35_idx], 15).indices]
                     q_ids = sorted(set(k35_idx.tolist()) | {top_i})
                     q_t = torch.tensor(q_ids, device=device, dtype=torch.long)
-                    mb = unpad_mask_logits(seg_out[li, q_t], nh, nw, h, w, img_size=model.img_size)
+                    logits_q = seg_out[li, q_t]
+                    if do_gate:
+                        logits_q, _ = apply_box_prior_and_nms(
+                            logits_q,
+                            boxes_norm[bi, q_t],
+                            probs[bi, q_t],
+                            box_dilate=box_mask_dilate,
+                            outside_penalty=box_mask_penalty,
+                            nms_iou=0.0,
+                            valid_hw=(vh_r, vw_r),
+                            boxes_normalized=True,
+                        )
+                    mb = unpad_mask_logits(logits_q, nh, nw, h, w, img_size=model.img_size)
                     top_pos = q_ids.index(top_i)
                     m_top = mb[top_pos]
                     sc_sub = probs[bi, q_t].cpu().numpy()
@@ -890,6 +1239,7 @@ def eval_saco_split(
 
     chunk_sz = resolve_prompt_chunk(device, prompt_chunk)
     use_postproc = bool(box_mask_gate) or (float(mask_nms_iou) > 0.0)
+    eff_penalty = float(box_mask_penalty) if box_mask_gate else 0.0
     pre_cap = 50 if float(mask_nms_iou) > 0.0 else 25
     s_f = float(model.img_size)
     gt_paths = [str(saco_dir / "annotations" / f"{split_name}_{t}.json") for t in ("a", "b", "c")]
@@ -947,14 +1297,16 @@ def eval_saco_split(
                             boxes_norm[bi, k_idx],
                             probs[bi, k_idx],
                             box_dilate=box_mask_dilate,
-                            outside_penalty=box_mask_penalty,
+                            outside_penalty=eff_penalty,
                             nms_iou=mask_nms_iou,
-                            box_gate=box_mask_gate,
                             valid_hw=(vh_m, vw_m),
-                            boxes_scale=(1.0, 1.0),
+                            boxes_normalized=True,
                         )
-                        k_idx = k_idx[keep_k][:25]
-                        logits_k = logits_k[:25]
+                        k_idx = k_idx[keep_k]
+                        if len(k_idx) > 25:
+                            top25_k = torch.topk(probs[bi, k_idx], 25).indices
+                            k_idx = k_idx[top25_k]
+                            logits_k = logits_k[top25_k]
                     masks_bin = unpad_mask_logits(logits_k, nh, nw, eh, ew, img_size=model.img_size)
                     for j, qi in enumerate(k_idx.tolist()):
                         rle = _encode_mask_rle(masks_bin[j])
@@ -1159,6 +1511,9 @@ def run_dev_eval(
                         neg_pres.append(float(pres[bi].item()))
 
             img_cand.sort(key=lambda z: z[0], reverse=True)
+            for sc, _, _, cid, bbox in img_cand[:100]:
+                det_ranked.append({"image_id": img_id, "category_id": cid, "bbox": bbox, "score": sc})
+
             cand_pool = img_cand[: (200 if float(mask_nms_iou) > 0.0 else 100)]
             need_by_chunk: dict[int, dict[int, set[int]]] = defaultdict(lambda: defaultdict(set))
             for _, p_idx, q_idx, _, _ in cand_pool:
@@ -1167,6 +1522,7 @@ def run_dev_eval(
             rle_map: dict[tuple[int, int], dict] = {}
             rescored_map: dict[tuple[int, int], float] = {}
             kept_pairs: set[tuple[int, int]] = set()
+            eff_penalty = float(box_mask_penalty) if box_mask_gate else 0.0
             for ci_idx, (s_off, out_c, probs_c, boxes_c) in enumerate(chunk_outs):
                 if ci_idx not in need_by_chunk:
                     continue
@@ -1186,11 +1542,10 @@ def run_dev_eval(
                             boxes_c[loc_bi, q_t],
                             probs_c[loc_bi, q_t],
                             box_dilate=box_mask_dilate,
-                            outside_penalty=box_mask_penalty,
+                            outside_penalty=eff_penalty,
                             nms_iou=mask_nms_iou,
-                            box_gate=box_mask_gate,
                             valid_hw=(vh_m, vw_m),
-                            boxes_scale=(1.0, 1.0),
+                            boxes_normalized=True,
                         )
                         q_t = q_t[keep_local]
                         qs = q_t.tolist()
@@ -1201,9 +1556,8 @@ def run_dev_eval(
                         rescored_map[(p_idx, qi)] = compute_mask_rescored_confidence(
                             float(probs_c[loc_bi, qi].item()), logits_q[j, :vh_m, :vw_m], power=rescore_pow
                         )
-            top100 = [z for z in cand_pool if (z[1], z[2]) in kept_pairs][:100] if use_postproc else cand_pool
-            for sc, p_idx, q_idx, cid, bbox in top100:
-                det_ranked.append({"image_id": img_id, "category_id": cid, "bbox": bbox, "score": sc})
+            seg_top100 = [z for z in cand_pool if (z[1], z[2]) in kept_pairs][:100] if float(mask_nms_iou) > 0.0 else img_cand[:100]
+            for sc, p_idx, q_idx, cid, _ in seg_top100:
                 rle = rle_map[(p_idx, q_idx)]
                 seg_ranked.append({"image_id": img_id, "category_id": cid, "segmentation": rle, "score": sc})
                 seg_ranked_rescored.append({"image_id": img_id, "category_id": cid, "segmentation": rle, "score": rescored_map[(p_idx, q_idx)]})
@@ -1324,12 +1678,31 @@ def run_full_eval(
     mask_nms_iou: float = 0.0,
     rescore_pow: float = 0.25,
 ) -> dict[str, Any]:
-    """Protocol-matched full benchmark suite mirroring `v2_eval_and_export.py` across all 5 prompt modes + SA-Co/Gold."""
+    """Protocol-matched full benchmark suite across all 5 prompt modes + SA-Co/Gold."""
     t0 = time.perf_counter()
     chunk_sz = resolve_prompt_chunk(device, prompt_chunk)
     ck = ckpt_meta or {}
-    num_enc = int(ck.get("num_enc_layers", 6))
-    num_dec = int(ck.get("num_dec_layers", 6))
+    enc_layers_mod = getattr(getattr(getattr(model, "grounding_head", None), "transformer", None), "encoder", None)
+    dec_layers_mod = getattr(getattr(getattr(model, "grounding_head", None), "transformer", None), "decoder", None)
+    num_enc = int(
+        getattr(
+            model,
+            "num_enc_layers",
+            len(enc_layers_mod.layers) if getattr(enc_layers_mod, "layers", None) is not None else ck.get("num_enc_layers", 6),
+        )
+    )
+    num_dec = int(
+        getattr(
+            model,
+            "num_dec_layers",
+            len(dec_layers_mod.layers) if getattr(dec_layers_mod, "layers", None) is not None else ck.get("num_dec_layers", 6),
+        )
+    )
+    te = getattr(model, "text_encoder", None)
+    t_layers = int(getattr(te, "num_layers", getattr(model, "text_layers", ck.get("text_layers", 12))))
+    t_rank = int(getattr(te, "rank", getattr(model, "text_rank", ck.get("text_rank", 192))))
+    t_loops = int(getattr(te, "num_loops", getattr(model, "text_loops", ck.get("text_loops", 1))))
+    text_tag = f"{t_layers}L{'x' + str(t_loops) if t_loops > 1 else ''}_SVD{t_rank}"
 
     coco_gt = COCO(str(data_dir / "datasets" / "annotations" / "instances_val2017.json"))
     all_val_ids = sorted(coco_gt.getImgIds())
@@ -1344,7 +1717,7 @@ def run_full_eval(
         "ckpt": str(ckpt_path),
         "img_size": model.img_size,
         "detr_layers": f"{num_enc}E/{num_dec}D",
-        "text_encoder": "12L_SVD192",
+        "text_encoder": text_tag,
         "dynamic_multimask_via_stability": bool(getattr(model.mask_decoder, "dynamic_multimask_via_stability", False)),
         "prompt_chunk": chunk_sz,
         "num_coco_imgs": len(img_ids_500),
@@ -1373,10 +1746,31 @@ def run_full_eval(
     )
     print("COCO Concept & Exemplar:", results["coco_concept"], flush=True)
 
-    results["lvis_v1_val2017_300img"] = eval_lvis_subset(model, data_dir, reader, tokenizer, device, amp_dtype, prompt_chunk=chunk_sz)
+    results["lvis_v1_val2017_300img"] = eval_lvis_subset(
+        model,
+        data_dir,
+        reader,
+        tokenizer,
+        device,
+        amp_dtype,
+        prompt_chunk=chunk_sz,
+        box_mask_gate=box_mask_gate,
+        box_mask_dilate=box_mask_dilate,
+        box_mask_penalty=box_mask_penalty,
+    )
     print("LVIS 300-img:", results["lvis_v1_val2017_300img"], flush=True)
 
-    results["refcoco_val_500refs"] = eval_refcoco(model, data_dir, tokenizer, device, amp_dtype, prompt_chunk=chunk_sz)
+    results["refcoco_val_500refs"] = eval_refcoco(
+        model,
+        data_dir,
+        tokenizer,
+        device,
+        amp_dtype,
+        prompt_chunk=chunk_sz,
+        box_mask_gate=box_mask_gate,
+        box_mask_dilate=box_mask_dilate,
+        box_mask_penalty=box_mask_penalty,
+    )
     print("RefCOCO 500-ref:", results["refcoco_val_500refs"], flush=True)
 
     results["latency"] = bench_latency(model, tokenizer, device, amp_dtype, runs=30)
@@ -1430,6 +1824,8 @@ def main() -> None:
     parser.add_argument("--saco_dir", type=str, default=os.path.join(AUTO_DATA_DIR, "datasets/saco_gold"))
     parser.add_argument("--override_padding_mask", type=str, choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--override_stability", type=str, choices=("auto", "on", "off"), default="auto")
+    parser.add_argument("--override_dec_layers", type=int, default=0, help="Override DETR decoder layer count N (0 keeps checkpoint num_dec_layers)")
+    parser.add_argument("--swap_text_ckpt", type=str, default="", help="Standalone SVD text tower checkpoint to swap into model.text_encoder")
     parser.add_argument("--prompt_chunk", type=int, default=None, help="Prompts per DETR forward (default: 40 on CUDA, 16 on MPS/CPU)")
     parser.add_argument("--box_mask_gate", action="store_true", default=False, help="Softly attenuate mask logits outside dilated predicted boxes")
     parser.add_argument("--box_mask_dilate", type=float, default=0.10, help="Relative box dilation fraction per side for --box_mask_gate")
@@ -1454,6 +1850,9 @@ def main() -> None:
     if args.override_padding_mask != "auto":
         model.use_padding_mask = (args.override_padding_mask == "on")
     apply_stability_override(model, ck, args.override_stability)
+    apply_decoder_layers_override(model, args.override_dec_layers)
+    if args.swap_text_ckpt:
+        apply_text_ckpt_swap(model, args.swap_text_ckpt, device=device)
 
     if args.mode == "dev":
         entry = run_dev_eval(
@@ -1491,6 +1890,10 @@ def main() -> None:
             rescore_pow=args.rescore_pow,
         )
     entry["ckpt"] = args.ckpt
+    if args.override_dec_layers > 0:
+        entry["override_dec_layers"] = int(args.override_dec_layers)
+    if args.swap_text_ckpt:
+        entry["swap_text_ckpt"] = str(args.swap_text_ckpt)
 
     out_p = Path(args.out_json)
     out_p.parent.mkdir(parents=True, exist_ok=True)
