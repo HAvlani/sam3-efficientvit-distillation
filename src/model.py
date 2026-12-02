@@ -1,15 +1,15 @@
-"""Clean Standalone Dual-Head SAM 3 Student Architecture (`896²` / `1024²` Letterbox, Dual & SharedLite Pyramids).
+"""Clean Standalone Dual-Head SAM 3 Student Architecture (`896²` / `1024²` Letterbox, Unified `PyramidNeck`).
 
-Key design (100% standalone — zero intra-`src/` legacy module dependencies):
+Key design (100% standalone — zero intra-`src/` legacy module dependencies, zero post-processing heuristics):
   1. Decoupled Concept vs. Interactive Mask Decoding (zero custom `MaskDecoder` bridge glue):
      - Concept/Exemplar path uses SAM 3's pretrained `UniversalSegmentationHead` (`PixelDecoder` + `MaskPredictor`
-       + `cross_attend_prompt` + `semantic_seg_head`, `2.30M` params), decoding all 200 DETR queries in `O(1)` (`<1.5 ms`).
+       + `cross_attend_prompt` + `semantic_seg_head`), decoding all 200 DETR queries in `O(1)` (`<1.5 ms`).
      - Interactive path uses pure SAM 3 `PromptEncoder` + `MaskDecoder` (`dynamic_multimask_via_stability`
        configured per checkpoint metadata, default `False`; `concat_points` `[2, 3]` box encoding).
-  2. Exact Letterbox `src_key_padding_mask` inside `TransformerEncoderFusion` & `TransformerDecoder`, plus
-     runtime `TransformerDecoderLayer` fused C++ SDPA (`need_weights=False`) and native AMP FFN execution.
+  2. Exact Letterbox `src_key_padding_mask` inside `TransformerEncoderFusion` & `TransformerDecoder`, single-pass
+     dummy `GeometryEncoder` broadcast, and runtime C++ SDPA (`need_weights=False`) + native AMP FFN execution.
   3. Pluggable Hierarchical Vision Trunk (`"efficientvit_l1"` `38M` or `"convnext_base_w"` `87.5M` OpenCLIP LAION-2B),
-     compact `6E/4D` or `6E/6D` DETR decoder, and `6L` / `12L` rank-`192` SVD OpenCLIP text tower.
+     unified `PyramidNeck` (`"dual"`, `"shared_lite"`, `"shared_global"`), compact DETR, and SVD OpenCLIP text tower.
 """
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ BACKBONE_CHANNELS: dict[str, tuple[int, int, int, int, int]] = {
     "convnext_base_w": (0, 128, 256, 512, 1024),
 }
 
-NECK_VARIANTS: tuple[str, ...] = ("dual", "shared_lite")
+NECK_VARIANTS: tuple[str, ...] = ("dual", "shared_lite", "shared_global")
 VISUAL_PROMPT_TOKENS: tuple[int, int, int] = (49406, 7195, 49407)
 
 
@@ -153,6 +153,59 @@ def _patch_sam3_device_portability() -> None:
     from sam3.model.geometry_encoders import SequenceGeometryEncoder
     from sam3.model.model_misc import AttentionType, MultiheadAttention, gen_sineembed_for_position, inverse_sigmoid
 
+    _HALF = (torch.float16, torch.bfloat16)
+
+    def _to_dt(dt: torch.dtype | None, *xs: torch.Tensor | None) -> Any:
+        if dt is None:
+            return xs[0] if len(xs) == 1 else xs
+        res = tuple((x.to(dtype=dt) if (x is not None and x.is_floating_point() and x.dtype != dt) else x) for x in xs)
+        return res[0] if len(res) == 1 else res
+
+    def _merge_sdpa_masks(
+        attn_mask: torch.Tensor | None,
+        key_padding_mask: torch.Tensor | None,
+        attn_bias: torch.Tensor | None,
+        bsz: int,
+        num_heads: int,
+        tgt_len: int,
+        src_len: int,
+        q_dt: torch.dtype,
+        dev: torch.device,
+    ) -> torch.Tensor | None:
+        if attn_mask is None and key_padding_mask is None and attn_bias is None:
+            return None
+        if attn_mask is not None:
+            if attn_mask.dtype == torch.uint8:
+                attn_mask = attn_mask.to(torch.bool)
+            if attn_mask.dim() == 2:
+                attn_mask = attn_mask.view(1, 1, tgt_len, src_len)
+            elif attn_mask.dim() == 3:
+                attn_mask = attn_mask.unsqueeze(0) if attn_mask.size(0) == 1 else attn_mask.view(bsz, num_heads, tgt_len, src_len)
+            else:
+                raise RuntimeError(f"attn_mask's dimension {attn_mask.dim()} is not supported")
+        if key_padding_mask is not None:
+            if key_padding_mask.dtype == torch.bool:
+                kpm = key_padding_mask.view(bsz, 1, 1, src_len)
+                if attn_mask is None:
+                    attn_mask = torch.zeros((bsz, 1, 1, src_len), dtype=q_dt, device=dev).masked_fill_(kpm, float("-inf"))
+                elif attn_mask.dtype == torch.bool:
+                    attn_mask = attn_mask.logical_or(kpm)
+                else:
+                    attn_mask = attn_mask.to(dtype=q_dt).masked_fill(kpm, float("-inf"))
+            else:
+                kpm_f = key_padding_mask.to(dtype=q_dt).view(bsz, 1, 1, src_len)
+                attn_mask = kpm_f if attn_mask is None else (attn_mask.to(dtype=q_dt) + kpm_f)
+        if attn_mask is not None:
+            attn_mask = (
+                torch.zeros_like(attn_mask, dtype=q_dt).masked_fill_(attn_mask, float("-inf"))
+                if attn_mask.dtype == torch.bool
+                else _to_dt(q_dt, attn_mask)
+            )
+        if attn_bias is not None:
+            bias_q = attn_bias.to(dtype=q_dt)
+            attn_mask = bias_q if attn_mask is None else (attn_mask + bias_q)
+        return attn_mask
+
     if torch.cuda.is_available():
         torch.backends.cuda.enable_flash_sdp(True)
         torch.backends.cuda.enable_math_sdp(True)
@@ -170,28 +223,21 @@ def _patch_sam3_device_portability() -> None:
                 scale = torch.tensor([w_f, h_f, w_f, h_f], dtype=boxes_xyxy.dtype, device=boxes_xyxy.device).view(1, 1, 4)
                 boxes_xyxy = boxes_xyxy * scale
                 roi_dev = img_feats.device
+                rois = boxes_xyxy.float().transpose(0, 1).unbind(0)
                 if roi_dev.type == "mps":
-                    sampled = torchvision.ops.roi_align(
-                        img_feats.float().cpu(),
-                        [b.cpu() for b in boxes_xyxy.float().transpose(0, 1).unbind(0)],
-                        self.roi_size,
-                    ).to(device=roi_dev, dtype=img_feats.dtype)
+                    sampled = torchvision.ops.roi_align(img_feats.float().cpu(), [b.cpu() for b in rois], self.roi_size).to(
+                        device=roi_dev, dtype=img_feats.dtype
+                    )
                 else:
-                    sampled = torchvision.ops.roi_align(
-                        img_feats.float(),
-                        list(boxes_xyxy.float().transpose(0, 1).unbind(0)),
-                        self.roi_size,
-                    ).to(dtype=img_feats.dtype)
+                    sampled = torchvision.ops.roi_align(img_feats.float(), list(rois), self.roi_size).to(dtype=img_feats.dtype)
                 proj = self.boxes_pool_project(sampled).view(bs, n_boxes, self.d_model).transpose(0, 1)
                 boxes_embed = proj if boxes_embed is None else (boxes_embed + proj)
             if self.boxes_pos_enc_project is not None:
                 cx, cy, w, h = boxes.unbind(-1)
                 enc = self.pos_enc.encode_boxes(cx.flatten(), cy.flatten(), w.flatten(), h.flatten())
-                enc = enc.view(boxes.shape[0], boxes.shape[1], enc.shape[-1])
-                proj = self.boxes_pos_enc_project(enc)
+                proj = self.boxes_pos_enc_project(enc.view(boxes.shape[0], boxes.shape[1], enc.shape[-1]))
                 boxes_embed = proj if boxes_embed is None else (boxes_embed + proj)
-            type_embed = self.label_embed(boxes_labels.long())
-            return type_embed + boxes_embed, boxes_mask
+            return self.label_embed(boxes_labels.long()) + boxes_embed, boxes_mask
 
         SequenceGeometryEncoder._encode_boxes = _portable_encode_boxes
         SequenceGeometryEncoder._portable_patched = True
@@ -200,109 +246,45 @@ def _patch_sam3_device_portability() -> None:
         MultiheadAttention._orig_forward = MultiheadAttention.forward
 
         def _fast_mha_forward(
-            self,
-            query: torch.Tensor,
-            key: torch.Tensor,
-            value: torch.Tensor,
-            key_padding_mask: torch.Tensor | None = None,
-            need_weights: bool = False,
-            attn_mask: torch.Tensor | None = None,
-            average_attn_weights: bool = True,
+            self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+            key_padding_mask: torch.Tensor | None = None, need_weights: bool = False,
+            attn_mask: torch.Tensor | None = None, average_attn_weights: bool = True,
             attn_bias: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor | None]:
             if (
-                not self.training
-                and not need_weights
-                and query.dim() == 3
-                and self.attn_type == AttentionType.Vanilla
-                and self.bias_k is None
-                and self.bias_v is None
-                and not self.add_zero_attn
-                and not self.use_fa3
+                not self.training and not need_weights and query.dim() == 3
+                and self.attn_type == AttentionType.Vanilla and self.bias_k is None
+                and self.bias_v is None and not self.add_zero_attn and not self.use_fa3
             ):
-                num_heads = self.num_heads
-                head_dim = self.head_dim
-                embed_dim = self.embed_dim
+                nh, hd, ed = self.num_heads, self.head_dim, self.embed_dim
                 if self._qkv_same_embed_dim:
                     q, k, v = F._in_projection_packed(query, key, value, self.in_proj_weight, self.in_proj_bias)
                 else:
-                    if self.in_proj_bias is None:
-                        b_q = b_k = b_v = None
-                    else:
-                        b_q, b_k, b_v = self.in_proj_bias.chunk(3)
+                    b_q, b_k, b_v = (None, None, None) if self.in_proj_bias is None else self.in_proj_bias.chunk(3)
                     q, k, v = F._in_projection(
                         query, key, value, self.q_proj_weight, self.k_proj_weight, self.v_proj_weight, b_q, b_k, b_v
                     )
-
                 if self.batch_first:
-                    bsz, tgt_len, _ = q.shape
-                    src_len = k.shape[1]
-                    q = q.reshape(bsz, tgt_len, num_heads, head_dim).transpose(1, 2)
-                    k = k.reshape(bsz, src_len, num_heads, head_dim).transpose(1, 2)
-                    v = v.reshape(bsz, src_len, num_heads, head_dim).transpose(1, 2)
+                    bsz, tgt_len, src_len = q.shape[0], q.shape[1], k.shape[1]
+                    q = q.reshape(bsz, tgt_len, nh, hd).transpose(1, 2)
+                    k = k.reshape(bsz, src_len, nh, hd).transpose(1, 2)
+                    v = v.reshape(bsz, src_len, nh, hd).transpose(1, 2)
                 else:
-                    tgt_len, bsz, _ = q.shape
-                    src_len = k.shape[0]
-                    q = q.contiguous().view(tgt_len, bsz, num_heads, head_dim).permute(1, 2, 0, 3)
-                    k = k.contiguous().view(src_len, bsz, num_heads, head_dim).permute(1, 2, 0, 3)
-                    v = v.contiguous().view(src_len, bsz, num_heads, head_dim).permute(1, 2, 0, 3)
-
-                q_dt = q.dtype
-                if attn_mask is not None:
-                    if attn_mask.dtype == torch.uint8:
-                        attn_mask = attn_mask.to(torch.bool)
-                    if attn_mask.dim() == 2:
-                        attn_mask = attn_mask.view(1, 1, tgt_len, src_len)
-                    elif attn_mask.dim() == 3:
-                        if attn_mask.size(0) == 1:
-                            attn_mask = attn_mask.unsqueeze(0)
-                        else:
-                            attn_mask = attn_mask.view(bsz, num_heads, tgt_len, src_len)
-                    else:
-                        raise RuntimeError(f"attn_mask's dimension {attn_mask.dim()} is not supported")
-
-                if key_padding_mask is not None:
-                    if key_padding_mask.dtype == torch.bool:
-                        kpm = key_padding_mask.view(bsz, 1, 1, src_len)
-                        if attn_mask is None:
-                            attn_mask = torch.zeros((bsz, 1, 1, src_len), dtype=q_dt, device=q.device).masked_fill_(
-                                kpm, float("-inf")
-                            )
-                        elif attn_mask.dtype == torch.bool:
-                            attn_mask = attn_mask.logical_or(kpm)
-                        else:
-                            attn_mask = attn_mask.to(dtype=q_dt).masked_fill(kpm, float("-inf"))
-                    else:
-                        kpm_f = key_padding_mask.to(dtype=q_dt).view(bsz, 1, 1, src_len)
-                        attn_mask = kpm_f if attn_mask is None else (attn_mask.to(dtype=q_dt) + kpm_f)
-
-                if attn_mask is not None:
-                    if attn_mask.dtype == torch.bool:
-                        attn_mask = torch.zeros_like(attn_mask, dtype=q_dt).masked_fill_(attn_mask, float("-inf"))
-                    elif attn_mask.dtype != q_dt:
-                        attn_mask = attn_mask.to(dtype=q_dt)
-
-                if attn_bias is not None:
-                    bias_q = attn_bias.to(dtype=q_dt)
-                    attn_mask = bias_q if attn_mask is None else (attn_mask + bias_q)
-
-                attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask, 0.0, False)
-                if self.batch_first:
-                    attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, tgt_len, embed_dim)
-                else:
-                    attn_out = attn_out.permute(2, 0, 1, 3).contiguous().view(tgt_len, bsz, embed_dim)
-                return F.linear(attn_out, self.out_proj.weight, self.out_proj.bias), None
-
+                    tgt_len, bsz, src_len = q.shape[0], q.shape[1], k.shape[0]
+                    q = q.contiguous().view(tgt_len, bsz, nh, hd).permute(1, 2, 0, 3)
+                    k = k.contiguous().view(src_len, bsz, nh, hd).permute(1, 2, 0, 3)
+                    v = v.contiguous().view(src_len, bsz, nh, hd).permute(1, 2, 0, 3)
+                mask = _merge_sdpa_masks(attn_mask, key_padding_mask, attn_bias, bsz, nh, tgt_len, src_len, q.dtype, q.device)
+                out = F.scaled_dot_product_attention(q, k, v, mask, 0.0, False)
+                out = (
+                    out.transpose(1, 2).contiguous().view(bsz, tgt_len, ed)
+                    if self.batch_first
+                    else out.permute(2, 0, 1, 3).contiguous().view(tgt_len, bsz, ed)
+                )
+                return F.linear(out, self.out_proj.weight, self.out_proj.bias), None
             return MultiheadAttention._orig_forward(
-                self,
-                query,
-                key,
-                value,
-                key_padding_mask=key_padding_mask,
-                need_weights=need_weights,
-                attn_mask=attn_mask,
-                average_attn_weights=average_attn_weights,
-                attn_bias=attn_bias,
+                self, query, key, value, key_padding_mask=key_padding_mask, need_weights=need_weights,
+                attn_mask=attn_mask, average_attn_weights=average_attn_weights, attn_bias=attn_bias,
             )
 
         MultiheadAttention.forward = _fast_mha_forward
@@ -313,121 +295,66 @@ def _patch_sam3_device_portability() -> None:
         TransformerDecoderLayer._orig_forward = TransformerDecoderLayer.forward
 
         def _fast_decoder_layer_ffn(self, tgt: torch.Tensor) -> torch.Tensor:
-            in_dt = tgt.dtype
+            in_dt = tgt.dtype if tgt.dtype in _HALF else None
             tgt2 = self.linear2(self.dropout3(self.activation(self.linear1(tgt))))
-            tgt = tgt + self.dropout4(tgt2)
-            out = self.norm3(tgt)
-            return out.to(dtype=in_dt) if (in_dt in (torch.float16, torch.bfloat16) and out.dtype != in_dt) else out
+            return _to_dt(in_dt, self.norm3(tgt + self.dropout4(tgt2)))
 
         def _fast_decoder_layer_forward(
-            self,
-            tgt: torch.Tensor | None,
-            tgt_query_pos: torch.Tensor | None = None,
-            tgt_query_sine_embed: torch.Tensor | None = None,
-            tgt_key_padding_mask: torch.Tensor | None = None,
-            tgt_reference_points: torch.Tensor | None = None,
-            memory_text: torch.Tensor | None = None,
-            text_attention_mask: torch.Tensor | None = None,
-            memory: torch.Tensor | None = None,
-            memory_key_padding_mask: torch.Tensor | None = None,
-            memory_level_start_index: torch.Tensor | None = None,
-            memory_spatial_shapes: torch.Tensor | None = None,
-            memory_pos: torch.Tensor | None = None,
-            self_attn_mask: torch.Tensor | None = None,
-            cross_attn_mask: torch.Tensor | None = None,
-            dac: bool = False,
-            dac_use_selfatt_ln: bool = True,
-            presence_token: torch.Tensor | None = None,
-            identity: float = 0.0,
-            **kwargs: Any,
+            self, tgt: torch.Tensor | None, tgt_query_pos: torch.Tensor | None = None,
+            tgt_query_sine_embed: torch.Tensor | None = None, tgt_key_padding_mask: torch.Tensor | None = None,
+            tgt_reference_points: torch.Tensor | None = None, memory_text: torch.Tensor | None = None,
+            text_attention_mask: torch.Tensor | None = None, memory: torch.Tensor | None = None,
+            memory_key_padding_mask: torch.Tensor | None = None, memory_level_start_index: torch.Tensor | None = None,
+            memory_spatial_shapes: torch.Tensor | None = None, memory_pos: torch.Tensor | None = None,
+            self_attn_mask: torch.Tensor | None = None, cross_attn_mask: torch.Tensor | None = None,
+            dac: bool = False, dac_use_selfatt_ln: bool = True, presence_token: torch.Tensor | None = None,
+            identity: float = 0.0, **kwargs: Any,
         ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            if dac:
+                return TransformerDecoderLayer._orig_forward(
+                    self, tgt=tgt, tgt_query_pos=tgt_query_pos, tgt_query_sine_embed=tgt_query_sine_embed,
+                    tgt_key_padding_mask=tgt_key_padding_mask, tgt_reference_points=tgt_reference_points,
+                    memory_text=memory_text, text_attention_mask=text_attention_mask, memory=memory,
+                    memory_key_padding_mask=memory_key_padding_mask, memory_level_start_index=memory_level_start_index,
+                    memory_spatial_shapes=memory_spatial_shapes, memory_pos=memory_pos, self_attn_mask=self_attn_mask,
+                    cross_attn_mask=cross_attn_mask, dac=dac, dac_use_selfatt_ln=dac_use_selfatt_ln,
+                    presence_token=presence_token, identity=identity, **kwargs,
+                )
             assert tgt is not None
-            half_dt = memory.dtype if (memory is not None and memory.dtype in (torch.float16, torch.bfloat16)) else None
-            if half_dt is not None:
-                if tgt.dtype != half_dt:
-                    tgt = tgt.to(dtype=half_dt)
-                if presence_token is not None and presence_token.dtype != half_dt:
-                    presence_token = presence_token.to(dtype=half_dt)
-                if tgt_query_pos is not None and tgt_query_pos.dtype != half_dt:
-                    tgt_query_pos = tgt_query_pos.to(dtype=half_dt)
-                if cross_attn_mask is not None and cross_attn_mask.is_floating_point() and cross_attn_mask.dtype != half_dt:
-                    cross_attn_mask = cross_attn_mask.to(dtype=half_dt)
-                if memory_text is not None and memory_text.is_floating_point() and memory_text.dtype != half_dt:
-                    memory_text = memory_text.to(dtype=half_dt)
-                if memory_pos is not None and memory_pos.is_floating_point() and memory_pos.dtype != half_dt:
-                    memory_pos = memory_pos.to(dtype=half_dt)
-
+            half_dt = memory.dtype if (memory is not None and memory.dtype in _HALF) else None
+            tgt, presence_token, tgt_query_pos, cross_attn_mask, memory_text, memory_pos = _to_dt(
+                half_dt, tgt, presence_token, tgt_query_pos, cross_attn_mask, memory_text, memory_pos
+            )
             if self.self_attn is not None:
-                if dac:
-                    assert tgt.shape[0] % 2 == 0
-                    num_o2o_queries = tgt.shape[0] // 2
-                    tgt_o2o = tgt[:num_o2o_queries]
-                    tgt_query_pos_o2o = tgt_query_pos[:num_o2o_queries] if tgt_query_pos is not None else None
-                    tgt_o2m = tgt[num_o2o_queries:]
-                else:
-                    tgt_o2o = tgt
-                    tgt_query_pos_o2o = tgt_query_pos
-
                 if presence_token is not None:
-                    tgt_o2o = torch.cat([presence_token, tgt_o2o], dim=0)
-                    if tgt_query_pos_o2o is not None:
-                        tgt_query_pos_o2o = torch.cat([torch.zeros_like(presence_token), tgt_query_pos_o2o], dim=0)
+                    tgt = torch.cat([presence_token, tgt], dim=0)
                     if tgt_query_pos is not None:
                         tgt_query_pos = torch.cat([torch.zeros_like(presence_token), tgt_query_pos], dim=0)
-
-                q = k = self.with_pos_embed(tgt_o2o, tgt_query_pos_o2o)
-                tgt2 = self.self_attn(q, k, tgt_o2o, attn_mask=self_attn_mask, need_weights=False)[0]
-                tgt_o2o = tgt_o2o + self.dropout2(tgt2)
-                if dac:
-                    if not dac_use_selfatt_ln:
-                        tgt_o2o = self.norm2(tgt_o2o)
-                    tgt = torch.cat((tgt_o2o, tgt_o2m), dim=0)
-                    if dac_use_selfatt_ln:
-                        tgt = self.norm2(tgt)
-                else:
-                    tgt = self.norm2(tgt_o2o)
-                if half_dt is not None and tgt.dtype != half_dt:
-                    tgt = tgt.to(dtype=half_dt)
+                q = k = self.with_pos_embed(tgt, tgt_query_pos)
+                tgt2 = self.self_attn(q, k, tgt, attn_mask=self_attn_mask, need_weights=False)[0]
+                tgt = _to_dt(half_dt, self.norm2(tgt + self.dropout2(tgt2)))
 
             if self.use_text_cross_attention:
                 tgt2 = self.ca_text(
-                    self.with_pos_embed(tgt, tgt_query_pos),
-                    memory_text,
-                    memory_text,
-                    key_padding_mask=text_attention_mask,
-                    need_weights=False,
+                    self.with_pos_embed(tgt, tgt_query_pos), memory_text, memory_text,
+                    key_padding_mask=text_attention_mask, need_weights=False,
                 )[0]
-                tgt = tgt + self.catext_dropout(tgt2)
-                tgt = self.catext_norm(tgt)
-                if half_dt is not None and tgt.dtype != half_dt:
-                    tgt = tgt.to(dtype=half_dt)
+                tgt = _to_dt(half_dt, self.catext_norm(tgt + self.catext_dropout(tgt2)))
 
             if presence_token is not None and cross_attn_mask is not None:
-                presence_token_mask = torch.zeros_like(cross_attn_mask[:, :1, :])
-                cross_attn_mask = torch.cat([presence_token_mask, cross_attn_mask], dim=1)
+                cross_attn_mask = torch.cat([torch.zeros_like(cross_attn_mask[:, :1, :]), cross_attn_mask], dim=1)
 
             tgt2 = self.cross_attn(
                 query=self.with_pos_embed(tgt, tgt_query_pos),
                 key=self.with_pos_embed(memory, memory_pos),
                 value=memory,
                 attn_mask=cross_attn_mask,
-                key_padding_mask=(
-                    memory_key_padding_mask.transpose(0, 1)
-                    if memory_key_padding_mask is not None
-                    else None
-                ),
+                key_padding_mask=memory_key_padding_mask.transpose(0, 1) if memory_key_padding_mask is not None else None,
             )[0]
-            tgt = tgt + self.dropout1(tgt2)
-            tgt = self.norm1(tgt)
-            if half_dt is not None and tgt.dtype != half_dt:
-                tgt = tgt.to(dtype=half_dt)
-            tgt = self.forward_ffn(tgt)
-
-            presence_token_out = None
+            tgt = self.forward_ffn(_to_dt(half_dt, self.norm1(tgt + self.dropout1(tgt2))))
             if presence_token is not None:
-                presence_token_out = tgt[:1]
-                tgt = tgt[1:]
-            return tgt, presence_token_out
+                return tgt[1:], tgt[:1]
+            return tgt, None
 
         TransformerDecoderLayer.forward_ffn = _fast_decoder_layer_ffn
         TransformerDecoderLayer.forward = _fast_decoder_layer_forward
@@ -465,7 +392,6 @@ def _patch_sam3_device_portability() -> None:
                     obj_roi_memory_feat=obj_roi_memory_feat, obj_roi_memory_mask=obj_roi_memory_mask,
                     box_head_trk=box_head_trk,
                 )
-
             if memory_mask is not None:
                 assert self.boxRPB == "none", "inputting a memory_mask in the presence of boxRPB is unexpected"
 
@@ -500,11 +426,7 @@ def _patch_sam3_device_portability() -> None:
             output = tgt
             has_pres = self.presence_token is not None and is_instance_prompt is False
             presence_out = self.presence_token.weight[None].expand(1, bs, -1) if has_pres else None
-            box_head = (
-                self.instance_bbox_embed
-                if (is_instance_prompt and self.instance_bbox_embed is not None)
-                else self.bbox_embed
-            )
+            box_head = self.instance_bbox_embed if (is_instance_prompt and self.instance_bbox_embed is not None) else self.bbox_embed
             out_norm = self.instance_norm if (is_instance_prompt and self.instance_norm is not None) else self.norm
 
             intermediate: list[torch.Tensor] = []
@@ -515,7 +437,7 @@ def _patch_sam3_device_portability() -> None:
 
             for layer_idx, layer in enumerate(self.layers):
                 if layer_idx == 0 and starts_from_ref_weight and hw_py is not None:
-                    cache_dt = memory.dtype if memory.dtype in (torch.float16, torch.bfloat16) else torch.float32
+                    cache_dt = memory.dtype if memory.dtype in _HALF else torch.float32
                     rpb_cache = getattr(self, "_layer0_rpb_cache", None)
                     if rpb_cache is None:
                         rpb_cache = {}
@@ -523,17 +445,14 @@ def _patch_sam3_device_portability() -> None:
                     cache_key = (hw_py[0], hw_py[1], memory.device, cache_dt)
                     if cache_key not in rpb_cache:
                         ref_b1 = self.reference_points.weight.unsqueeze(1).sigmoid()
-                        q_pos_0 = self.ref_point_head(gen_sineembed_for_position(ref_b1, self.d_model))
-                        if cache_dt in (torch.float16, torch.bfloat16) and q_pos_0.dtype != cache_dt:
-                            q_pos_0 = q_pos_0.to(dtype=cache_dt)
-                        if self.boxRPB != "none":
-                            rpb_0_b1 = self._get_rpb_matrix(ref_b1, hw_py)
-                            if cache_dt in (torch.float16, torch.bfloat16) and rpb_0_b1.dtype != cache_dt:
-                                rpb_0_b1 = rpb_0_b1.to(dtype=cache_dt)
-                            rpb_0_b1 = rpb_0_b1.detach()
-                        else:
-                            rpb_0_b1 = None
-                        rpb_cache[cache_key] = (q_pos_0.detach(), rpb_0_b1)
+                        half_c = cache_dt if cache_dt in _HALF else None
+                        q_pos_0 = _to_dt(half_c, self.ref_point_head(gen_sineembed_for_position(ref_b1, self.d_model))).detach()
+                        rpb_0_b1 = (
+                            _to_dt(half_c, self._get_rpb_matrix(ref_b1, hw_py)).detach()
+                            if self.boxRPB != "none"
+                            else None
+                        )
+                        rpb_cache[cache_key] = (q_pos_0, rpb_0_b1)
                     q_pos_0, rpb_0_b1 = rpb_cache[cache_key]
                     if vr_is_unit:
                         reference_points_input = query_sine_embed = None
@@ -548,9 +467,7 @@ def _patch_sam3_device_portability() -> None:
                         memory_mask = (
                             rpb_0_b1.squeeze(0)
                             if bs == 1
-                            else rpb_0_b1.expand(bs, -1, -1, -1).reshape(
-                                bs * rpb_0_b1.shape[1], rpb_0_b1.shape[2], rpb_0_b1.shape[3]
-                            )
+                            else rpb_0_b1.expand(bs, -1, -1, -1).reshape(bs * rpb_0_b1.shape[1], rpb_0_b1.shape[2], rpb_0_b1.shape[3])
                         )
                 else:
                     if vr_cat is None:
@@ -574,14 +491,12 @@ def _patch_sam3_device_portability() -> None:
                     obj_roi_memory_mask=obj_roi_memory_mask,
                 )
 
-                reference_before_sigmoid = inverse_sigmoid(reference_boxes)
                 normed_out = out_norm(output)
                 delta_unsig = box_head(normed_out if self.use_normed_output_consistently else output)
-                new_reference_points = (delta_unsig + reference_before_sigmoid).sigmoid()
+                new_reference_points = (delta_unsig + inverse_sigmoid(reference_boxes)).sigmoid()
                 reference_boxes = new_reference_points.detach()
                 if layer_idx != n_layers - 1:
                     intermediate_ref_boxes.append(new_reference_points)
-
                 intermediate.append(normed_out)
                 if has_pres:
                     layer_pres = self.presence_token_head(self.presence_token_out_norm(presence_out)).squeeze(-1)
@@ -604,123 +519,39 @@ def _patch_sam3_device_portability() -> None:
         TransformerEncoderLayer._orig_forward = TransformerEncoderLayer.forward
 
         def _fast_encoder_layer_forward(
-            self,
-            tgt: torch.Tensor,
-            memory: torch.Tensor,
-            dac: bool = False,
-            tgt_mask: torch.Tensor | None = None,
-            memory_mask: torch.Tensor | None = None,
-            tgt_key_padding_mask: torch.Tensor | None = None,
-            memory_key_padding_mask: torch.Tensor | None = None,
-            pos: torch.Tensor | None = None,
-            query_pos: torch.Tensor | None = None,
-            **kwargs: Any,
+            self, tgt: torch.Tensor, memory: torch.Tensor, dac: bool = False,
+            tgt_mask: torch.Tensor | None = None, memory_mask: torch.Tensor | None = None,
+            tgt_key_padding_mask: torch.Tensor | None = None, memory_key_padding_mask: torch.Tensor | None = None,
+            pos: torch.Tensor | None = None, query_pos: torch.Tensor | None = None, **kwargs: Any,
         ) -> torch.Tensor:
-            if self.training or kwargs:
+            if self.training or dac or not self.pre_norm or kwargs:
                 return TransformerEncoderLayer._orig_forward(
-                    self,
-                    tgt,
-                    memory,
-                    dac=dac,
-                    tgt_mask=tgt_mask,
-                    memory_mask=memory_mask,
-                    tgt_key_padding_mask=tgt_key_padding_mask,
-                    memory_key_padding_mask=memory_key_padding_mask,
-                    pos=pos,
-                    query_pos=query_pos,
-                    **kwargs,
+                    self, tgt, memory, dac=dac, tgt_mask=tgt_mask, memory_mask=memory_mask,
+                    tgt_key_padding_mask=tgt_key_padding_mask, memory_key_padding_mask=memory_key_padding_mask,
+                    pos=pos, query_pos=query_pos, **kwargs,
                 )
+            half_dt = tgt.dtype if tgt.dtype in _HALF else None
+            memory, query_pos, pos, tgt_mask, memory_mask = _to_dt(half_dt, memory, query_pos, pos, tgt_mask, memory_mask)
 
-            half_dt = tgt.dtype if tgt.dtype in (torch.float16, torch.bfloat16) else None
-            if half_dt is not None:
-                if memory.dtype != half_dt:
-                    memory = memory.to(dtype=half_dt)
-                if query_pos is not None and query_pos.dtype != half_dt:
-                    query_pos = query_pos.to(dtype=half_dt)
-                if pos is not None and pos.dtype != half_dt:
-                    pos = pos.to(dtype=half_dt)
-                if tgt_mask is not None and tgt_mask.is_floating_point() and tgt_mask.dtype != half_dt:
-                    tgt_mask = tgt_mask.to(dtype=half_dt)
-                if memory_mask is not None and memory_mask.is_floating_point() and memory_mask.dtype != half_dt:
-                    memory_mask = memory_mask.to(dtype=half_dt)
+            tgt2 = _to_dt(half_dt, self.norm1(tgt))
+            q = k = (tgt2 + query_pos) if (self.pos_enc_at_attn and query_pos is not None) else tgt2
+            tgt = tgt + _to_dt(
+                half_dt, self.self_attn(q, k, value=tgt2, attn_mask=tgt_mask, key_padding_mask=tgt_key_padding_mask, need_weights=False)[0]
+            )
 
-            if self.pre_norm:
-                if dac:
-                    assert tgt.shape[0] % 2 == 0
-                    half_q = tgt.shape[0] // 2
-                    other_tgt = tgt[half_q:]
-                    tgt = tgt[:half_q]
-                tgt2 = self.norm1(tgt)
-                if half_dt is not None and tgt2.dtype != half_dt:
-                    tgt2 = tgt2.to(dtype=half_dt)
-                q = k = (tgt2 + query_pos) if (self.pos_enc_at_attn and query_pos is not None) else tgt2
-                tgt2 = self.self_attn(
-                    q, k, value=tgt2, attn_mask=tgt_mask, key_padding_mask=tgt_key_padding_mask, need_weights=False
-                )[0]
-                if half_dt is not None and tgt2.dtype != half_dt:
-                    tgt2 = tgt2.to(dtype=half_dt)
-                tgt = tgt + tgt2
-                if dac:
-                    tgt = torch.cat((tgt, other_tgt), dim=0)
-
-                tgt2 = self.norm2(tgt)
-                if half_dt is not None and tgt2.dtype != half_dt:
-                    tgt2 = tgt2.to(dtype=half_dt)
-                ca_q = (tgt2 + query_pos) if (self.pos_enc_at_cross_attn_queries and query_pos is not None) else tgt2
-                ca_k = (memory + pos) if (self.pos_enc_at_cross_attn_keys and pos is not None) else memory
-                tgt2 = self.cross_attn_image(
-                    query=ca_q,
-                    key=ca_k,
-                    value=memory,
-                    attn_mask=memory_mask,
-                    key_padding_mask=memory_key_padding_mask,
-                    need_weights=False,
-                )[0]
-                if half_dt is not None and tgt2.dtype != half_dt:
-                    tgt2 = tgt2.to(dtype=half_dt)
-                tgt = tgt + tgt2
-
-                tgt2 = self.norm3(tgt)
-                if half_dt is not None and tgt2.dtype != half_dt:
-                    tgt2 = tgt2.to(dtype=half_dt)
-                tgt2 = self.linear2(self.activation(self.linear1(tgt2)))
-                if half_dt is not None and tgt2.dtype != half_dt:
-                    tgt2 = tgt2.to(dtype=half_dt)
-                return tgt + tgt2
-
-            q = k = (tgt + query_pos) if (self.pos_enc_at_attn and query_pos is not None) else tgt
-            tgt2 = self.self_attn(
-                q, k, value=tgt, attn_mask=tgt_mask, key_padding_mask=tgt_key_padding_mask, need_weights=False
-            )[0]
-            if half_dt is not None and tgt2.dtype != half_dt:
-                tgt2 = tgt2.to(dtype=half_dt)
-            tgt = self.norm1(tgt + tgt2)
-            if half_dt is not None and tgt.dtype != half_dt:
-                tgt = tgt.to(dtype=half_dt)
-
-            ca_q = (tgt + query_pos) if (self.pos_enc_at_cross_attn_queries and query_pos is not None) else tgt
+            tgt2 = _to_dt(half_dt, self.norm2(tgt))
+            ca_q = (tgt2 + query_pos) if (self.pos_enc_at_cross_attn_queries and query_pos is not None) else tgt2
             ca_k = (memory + pos) if (self.pos_enc_at_cross_attn_keys and pos is not None) else memory
-            tgt2 = self.cross_attn_image(
-                query=ca_q,
-                key=ca_k,
-                value=memory,
-                attn_mask=memory_mask,
-                key_padding_mask=memory_key_padding_mask,
-                need_weights=False,
-            )[0]
-            if half_dt is not None and tgt2.dtype != half_dt:
-                tgt2 = tgt2.to(dtype=half_dt)
-            tgt = self.norm2(tgt + tgt2)
-            if half_dt is not None and tgt.dtype != half_dt:
-                tgt = tgt.to(dtype=half_dt)
+            tgt = tgt + _to_dt(
+                half_dt,
+                self.cross_attn_image(
+                    query=ca_q, key=ca_k, value=memory, attn_mask=memory_mask,
+                    key_padding_mask=memory_key_padding_mask, need_weights=False,
+                )[0],
+            )
 
-            tgt2 = self.linear2(self.activation(self.linear1(tgt)))
-            if half_dt is not None and tgt2.dtype != half_dt:
-                tgt2 = tgt2.to(dtype=half_dt)
-            tgt = self.norm3(tgt + tgt2)
-            if half_dt is not None and tgt.dtype != half_dt:
-                tgt = tgt.to(dtype=half_dt)
-            return tgt
+            tgt2 = _to_dt(half_dt, self.norm3(tgt))
+            return tgt + _to_dt(half_dt, self.linear2(self.activation(self.linear1(tgt2))))
 
         TransformerEncoderLayer.forward = _fast_encoder_layer_forward
         TransformerEncoderLayer._sdpa_amp_patched = True
@@ -737,63 +568,41 @@ def _patch_sam3_device_portability() -> None:
             return out
 
         def _fast_encoder_fusion_forward(
-            self,
-            src: list[torch.Tensor],
-            prompt: torch.Tensor,
-            src_key_padding_mask: list[torch.Tensor] | None = None,
-            src_pos: list[torch.Tensor] | None = None,
-            prompt_key_padding_mask: torch.Tensor | None = None,
-            prompt_pos: torch.Tensor | None = None,
-            feat_sizes: list[tuple[int, int]] | None = None,
-            encoder_extra_kwargs: dict[str, Any] | None = None,
+            self, src: list[torch.Tensor], prompt: torch.Tensor,
+            src_key_padding_mask: list[torch.Tensor] | None = None, src_pos: list[torch.Tensor] | None = None,
+            prompt_key_padding_mask: torch.Tensor | None = None, prompt_pos: torch.Tensor | None = None,
+            feat_sizes: list[tuple[int, int]] | None = None, encoder_extra_kwargs: dict[str, Any] | None = None,
         ) -> dict[str, Any]:
             if (
-                self.training
-                or len(src) != 1
-                or self.num_feature_levels != 1
-                or src_key_padding_mask is not None
-                or src_pos is None
-                or len(src_pos) != 1
-                or encoder_extra_kwargs is not None
+                self.training or len(src) != 1 or self.num_feature_levels != 1
+                or src_key_padding_mask is not None or src_pos is None
+                or len(src_pos) != 1 or encoder_extra_kwargs is not None
             ):
                 return TransformerEncoderFusion._orig_forward(
-                    self,
-                    src=src,
-                    prompt=prompt,
-                    src_key_padding_mask=src_key_padding_mask,
-                    src_pos=src_pos,
-                    prompt_key_padding_mask=prompt_key_padding_mask,
-                    prompt_pos=prompt_pos,
-                    feat_sizes=feat_sizes,
-                    encoder_extra_kwargs=encoder_extra_kwargs,
+                    self, src=src, prompt=prompt, src_key_padding_mask=src_key_padding_mask, src_pos=src_pos,
+                    prompt_key_padding_mask=prompt_key_padding_mask, prompt_pos=prompt_pos,
+                    feat_sizes=feat_sizes, encoder_extra_kwargs=encoder_extra_kwargs,
                 )
 
-            s0 = src[0]
-            p0 = src_pos[0]
+            s0, p0 = src[0], src_pos[0]
             if feat_sizes is not None:
                 assert len(feat_sizes) == 1
-                h_i, w_i = int(feat_sizes[0][0]), int(feat_sizes[0][1])
-                bs = int(s0.shape[1])
-                src_flatten = s0.transpose(0, 1)
-                lvl_pos_embed_flatten = p0.transpose(0, 1)
+                h_i, w_i, bs = int(feat_sizes[0][0]), int(feat_sizes[0][1]), int(s0.shape[1])
+                src_flatten, lvl_pos_embed_flatten = s0.transpose(0, 1), p0.transpose(0, 1)
             else:
                 assert s0.dim() == 4, "expected (bs, c, h, w) tensor when feat_sizes is None"
                 bs, _, h_i, w_i = int(s0.shape[0]), int(s0.shape[1]), int(s0.shape[2]), int(s0.shape[3])
-                src_flatten = s0.flatten(2).transpose(1, 2)
-                lvl_pos_embed_flatten = p0.flatten(2).transpose(1, 2)
+                src_flatten, lvl_pos_embed_flatten = s0.flatten(2).transpose(1, 2), p0.flatten(2).transpose(1, 2)
 
             if self.level_embed is not None:
-                lvl_pos_embed_flatten = lvl_pos_embed_flatten + self.level_embed[0].view(1, 1, -1).to(
-                    dtype=lvl_pos_embed_flatten.dtype
-                )
+                lvl_pos_embed_flatten = lvl_pos_embed_flatten + self.level_embed[0].view(1, 1, -1).to(dtype=lvl_pos_embed_flatten.dtype)
 
             if self.add_pooled_text_to_img_feat:
                 pooled_text = pool_text_feat(prompt, prompt_key_padding_mask, self.pool_text_with_mask)
                 proj_dt = self.text_pooling_proj.weight.dtype
                 if not torch.is_autocast_enabled(pooled_text.device.type) and pooled_text.dtype != proj_dt:
                     pooled_text = pooled_text.to(dtype=proj_dt)
-                pooled_text = self.text_pooling_proj(pooled_text).to(dtype=src_flatten.dtype)
-                src_flatten = src_flatten + pooled_text.unsqueeze(1)
+                src_flatten = src_flatten + self.text_pooling_proj(pooled_text).to(dtype=src_flatten.dtype).unsqueeze(1)
 
             dev = src_flatten.device
             meta_cache = getattr(self, "_enc_meta_cache", None)
@@ -812,28 +621,14 @@ def _patch_sam3_device_portability() -> None:
                 meta_cache[meta_key] = meta
             spatial_shapes, level_start_index, valid_ratios = meta
 
-            prompt_b = prompt.transpose(0, 1)
-            if src_flatten.dtype in (torch.float16, torch.bfloat16):
-                if prompt_b.dtype != src_flatten.dtype:
-                    prompt_b = prompt_b.to(dtype=src_flatten.dtype)
-                q_pos = (
-                    lvl_pos_embed_flatten.to(dtype=src_flatten.dtype)
-                    if lvl_pos_embed_flatten.dtype != src_flatten.dtype
-                    else lvl_pos_embed_flatten
-                )
-            else:
-                q_pos = lvl_pos_embed_flatten
-
+            half_dt = src_flatten.dtype if src_flatten.dtype in _HALF else None
+            prompt_b, q_pos = _to_dt(half_dt, prompt.transpose(0, 1), lvl_pos_embed_flatten)
             output = src_flatten
             for layer in self.layers:
                 output = layer(
-                    tgt=output,
-                    memory=prompt_b,
-                    tgt_key_padding_mask=None,
-                    memory_key_padding_mask=prompt_key_padding_mask,
-                    query_pos=q_pos,
+                    tgt=output, memory=prompt_b, tgt_key_padding_mask=None,
+                    memory_key_padding_mask=prompt_key_padding_mask, query_pos=q_pos,
                 )
-
             return {
                 "memory": output.transpose(0, 1),
                 "padding_mask": None,
@@ -1113,10 +908,16 @@ class VisionTrunk(nn.Module):
         if backbone_name == "efficientvit_l1":
             ensure_repo_paths(repos_dir)
             _patch_sam3_device_portability()
-            from efficientvit.sam_model_zoo import create_efficientvit_sam_model
+            try:
+                from efficientvit.models.efficientvit.backbone import efficientvit_backbone_l1
+                from efficientvit.models.nn.norm import set_norm_eps
 
-            evit = create_efficientvit_sam_model("efficientvit-sam-l1", pretrained=False)
-            self.body = evit.image_encoder.backbone
+                self.body = efficientvit_backbone_l1()
+                set_norm_eps(self.body, 1e-6)
+            except ImportError:
+                from efficientvit.sam_model_zoo import create_efficientvit_sam_model
+
+                self.body = create_efficientvit_sam_model("efficientvit-sam-l1", pretrained=False).image_encoder.backbone
         else:
             import open_clip
 
@@ -1177,81 +978,167 @@ class VisionTrunk(nn.Module):
         return {"s1": f1, "s2": f2, "s3": f3, "s4": f4}
 
 
-class DualPyramidNeck(nn.Module):
-    """
-    Produces two native `[224², 112², 56²]` pyramids from shared trunk features:
-      1. `encode_concept`: `[fpn0 (224², 256), fpn1 (112², 256), fpn2 (56², 256)]` -> SAM 3 DETR + `UniversalSegmentationHead`.
-      2. `encode_interactive`: `emb2 (56², 256), [hr0 (224², 32), hr1 (112², 64)]` -> pure SAM 3 `MaskDecoder`.
+class ConvNeXtGNBlock(nn.Module):
+    """Volta/MPS-safe `7x7` depthwise ConvNeXt-GN block (`DW7x7(d) + GN(16) + 1x1 MLP(d -> 3d -> d)`)."""
+
+    def __init__(self, dim: int = 256, mlp_ratio: int = 3, num_groups: int = 16):
+        super().__init__()
+        hidden = dim * mlp_ratio
+        self.dwconv = nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim, bias=False)
+        self.norm = nn.GroupNorm(num_groups, dim)
+        self.pw1 = nn.Conv2d(dim, hidden, kernel_size=1, bias=True)
+        self.act = nn.GELU()
+        self.pw2 = nn.Conv2d(hidden, dim, kernel_size=1, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm(_conv_dw_forward_volta_safe(self.dwconv, x))
+        return x + self.pw2(self.act(self.pw1(h)))
+
+
+class SpatialReductionAttention(nn.Module):
+    """Portable `16x16` spatial-reduction global SDPA block (`q` at `H×W`, pooled `k, v` at `16×16`)."""
+
+    def __init__(
+        self,
+        dim: int = 256,
+        num_heads: int = 8,
+        kv_heads: int = 4,
+        pool_size: int = 16,
+        num_groups: int = 16,
+    ):
+        super().__init__()
+        self.num_heads = num_heads
+        self.kv_heads = kv_heads
+        self.head_dim = dim // num_heads
+        self.pool_size = pool_size
+        self.norm_q = nn.GroupNorm(num_groups, dim)
+        self.norm_kv = nn.GroupNorm(num_groups, dim)
+        self.q_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
+        self.kv_proj = nn.Conv2d(dim, 2 * kv_heads * self.head_dim, kernel_size=1, bias=False)
+        self.out_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x.shape
+        q = self.q_proj(self.norm_q(x))
+        kh, kw = min(h, self.pool_size), min(w, self.pool_size)
+        if (h, w) == (kh, kw):
+            x_sr = x
+        elif x.device.type == "mps" and (h % kh != 0 or w % kw != 0):
+            x_sr = F.adaptive_avg_pool2d(x.float().cpu(), (kh, kw)).to(device=x.device, dtype=x.dtype)
+        else:
+            x_sr = F.adaptive_avg_pool2d(x, (kh, kw))
+        k, v = self.kv_proj(self.norm_kv(x_sr)).chunk(2, dim=1)
+        q = q.flatten(2).view(b, self.num_heads, self.head_dim, h * w).transpose(2, 3)
+        k = k.flatten(2).view(b, self.kv_heads, self.head_dim, kh * kw).transpose(2, 3)
+        v = v.flatten(2).view(b, self.kv_heads, self.head_dim, kh * kw).transpose(2, 3)
+        if self.kv_heads != self.num_heads:
+            rep = self.num_heads // self.kv_heads
+            k = k.repeat_interleave(rep, dim=1)
+            v = v.repeat_interleave(rep, dim=1)
+        if k.dtype != q.dtype:
+            k, v = k.to(dtype=q.dtype), v.to(dtype=q.dtype)
+        attn = F.scaled_dot_product_attention(q, k, v).transpose(2, 3).reshape(b, c, h, w)
+        return x + self.out_proj(attn)
+
+
+class PyramidNeck(nn.Module):
+    """Unified multi-scale `[4, 8, 16]` pyramid neck supporting `"dual"`, `"shared_lite"`, and `"shared_global"`.
+
+    Registers the exact same submodule attribute names for `"dual"` and `"shared_lite"` (`0` `state_dict` key changes),
+    and adds `"shared_global"` (`2x DW7x7 ConvNeXt-GN + 16x16 global SDPA` on `256`-d `p2`, `-9.68M` params).
     """
 
     def __init__(
         self,
         in_channels: tuple[int, int, int, int, int] = (32, 64, 128, 256, 512),
+        variant: str = "dual",
         mid_dim: int = 384,
         d_model: int = 256,
     ):
         super().__init__()
+        if variant not in NECK_VARIANTS:
+            raise ValueError(f"Unsupported neck variant={variant!r}; expected {NECK_VARIANTS}")
         c0, c1, c2, c3, c4 = in_channels
+        self.variant = variant
         self.has_s0 = c0 > 0
+        self.shares_highres = variant in ("shared_lite", "shared_global")
 
-        # Shared 56x56 semantic neck (`encode_p2`)
-        self.lat_s2 = nn.Sequential(nn.Conv2d(c2, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
-        self.lat_s3 = nn.Sequential(nn.Conv2d(c3, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
-        self.lat_s4 = nn.Sequential(nn.Conv2d(c4, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
-        self.fuse_p2 = nn.Sequential(
-            ResConvGN(mid_dim, num_groups=24, dilation=1),
-            ResConvGN(mid_dim, num_groups=24, dilation=1),
-            ResConvGN(mid_dim, num_groups=24, dilation=2),
-            ResConvGN(mid_dim, num_groups=24, dilation=1),
-        )
-        self.norm_p2 = nn.GroupNorm(24, mid_dim)
-        self.out_p2 = nn.Conv2d(mid_dim, d_model, kernel_size=1, bias=True)
+        if variant == "shared_global":
+            p2_dim = d_model
+            self.lat_s2 = nn.Sequential(nn.Conv2d(c2, d_model, 1, bias=False), nn.GroupNorm(16, d_model))
+            self.lat_s3 = nn.Sequential(nn.Conv2d(c3, d_model, 1, bias=False), nn.GroupNorm(16, d_model))
+            self.lat_s4 = nn.Sequential(nn.Conv2d(c4, d_model, 1, bias=False), nn.GroupNorm(16, d_model))
+            self.fuse_p2 = nn.Sequential(
+                ConvNeXtGNBlock(d_model, mlp_ratio=3, num_groups=16),
+                ConvNeXtGNBlock(d_model, mlp_ratio=3, num_groups=16),
+                SpatialReductionAttention(d_model, num_heads=8, kv_heads=4, pool_size=16, num_groups=16),
+            )
+            self.norm_p2 = nn.GroupNorm(16, d_model)
+            self.out_p2 = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
+        else:
+            p2_dim = mid_dim
+            self.lat_s2 = nn.Sequential(nn.Conv2d(c2, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
+            self.lat_s3 = nn.Sequential(nn.Conv2d(c3, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
+            self.lat_s4 = nn.Sequential(nn.Conv2d(c4, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
+            self.fuse_p2 = nn.Sequential(
+                ResConvGN(mid_dim, num_groups=24, dilation=1),
+                ResConvGN(mid_dim, num_groups=24, dilation=1),
+                ResConvGN(mid_dim, num_groups=24, dilation=2),
+                ResConvGN(mid_dim, num_groups=24, dilation=1),
+            )
+            self.norm_p2 = nn.GroupNorm(24, mid_dim)
+            self.out_p2 = nn.Conv2d(mid_dim, d_model, kernel_size=1, bias=True)
 
-        # High-res 256-d concept FPN (`112²` fpn1 & `224²` fpn0) for `UniversalSegmentationHead`
-        self.cfpn1_lat = nn.Conv2d(c2, d_model, 1, bias=False)
-        self.cfpn1_top = nn.Conv2d(mid_dim, d_model, 1, bias=False)
-        self.cfpn1_norm = nn.GroupNorm(16, d_model)
-        self.cfpn1_out = nn.Sequential(
-            nn.Conv2d(d_model, d_model, 3, padding=1, bias=False),
-            nn.GroupNorm(16, d_model),
-            nn.GELU(),
-            nn.Conv2d(d_model, d_model, 1, bias=True),
-        )
+        if variant == "dual":
+            self.cfpn1_lat = nn.Conv2d(c2, d_model, 1, bias=False)
+            self.cfpn1_top = nn.Conv2d(p2_dim, d_model, 1, bias=False)
+            self.cfpn1_norm = nn.GroupNorm(16, d_model)
+            self.cfpn1_out = nn.Sequential(
+                nn.Conv2d(d_model, d_model, 3, padding=1, bias=False), nn.GroupNorm(16, d_model),
+                nn.GELU(), nn.Conv2d(d_model, d_model, 1, bias=True),
+            )
+            self.cfpn0_lat = nn.Conv2d(c1, d_model, 1, bias=False)
+            self.cfpn0_top = nn.Conv2d(d_model, d_model, 1, bias=False)
+            self.cfpn0_norm = nn.GroupNorm(16, d_model)
+            self.cfpn0_out = nn.Sequential(
+                nn.Conv2d(d_model, d_model, 3, padding=1, bias=False), nn.GroupNorm(16, d_model),
+                nn.GELU(), nn.Conv2d(d_model, d_model, 1, bias=True),
+            )
+            self.int_proj = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
 
-        self.cfpn0_lat = nn.Conv2d(c1, d_model, 1, bias=False)
-        self.cfpn0_top = nn.Conv2d(d_model, d_model, 1, bias=False)
-        self.cfpn0_norm = nn.GroupNorm(16, d_model)
-        self.cfpn0_out = nn.Sequential(
-            nn.Conv2d(d_model, d_model, 3, padding=1, bias=False),
-            nn.GroupNorm(16, d_model),
-            nn.GELU(),
-            nn.Conv2d(d_model, d_model, 1, bias=True),
-        )
-
-        # Pure interactive skip pyramid (`emb2`, `hr1`, `hr0`) for `MaskDecoder`
-        self.int_proj = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
         self.lat_s1 = nn.Conv2d(c2, d_model, 1, bias=False)
-        self.top_p1 = nn.Conv2d(mid_dim, d_model, 1, bias=False)
+        self.top_p1: nn.Module = nn.Identity() if variant == "shared_global" else nn.Conv2d(p2_dim, d_model, 1, bias=False)
         self.norm_p1 = nn.GroupNorm(16, d_model)
-        self.hr1 = nn.Sequential(
-            nn.Conv2d(d_model, 64, 3, padding=1, bias=False),
-            nn.GroupNorm(16, 64),
-            nn.GELU(),
-            nn.Conv2d(64, 64, 1, bias=True),
-        )
+        if variant == "dual":
+            self.hr1 = nn.Sequential(
+                nn.Conv2d(d_model, 64, 3, padding=1, bias=False), nn.GroupNorm(16, 64),
+                nn.GELU(), nn.Conv2d(64, 64, 1, bias=True),
+            )
         self.lat_s0 = nn.Conv2d(c1, 128, 1, bias=False)
         self.top_p0 = nn.Conv2d(d_model, 128, 1, bias=False)
         self.norm_p0 = nn.GroupNorm(16, 128)
-        self.hr0 = nn.Sequential(
-            nn.Conv2d(128, 32, 3, padding=1, bias=False),
-            nn.GroupNorm(8, 32),
-            nn.GELU(),
-            nn.Conv2d(32, 32, 1, bias=True),
-        )
+        if variant == "dual":
+            self.hr0 = nn.Sequential(
+                nn.Conv2d(128, 32, 3, padding=1, bias=False), nn.GroupNorm(8, 32),
+                nn.GELU(), nn.Conv2d(32, 32, 1, bias=True),
+            )
         if self.has_s0:
-            self.s0_edge = nn.Conv2d(c0, 32, kernel_size=3, stride=2, padding=1, bias=True)
+            s0_out = 128 if self.shares_highres else 32
+            self.s0_edge = nn.Conv2d(c0, s0_out, kernel_size=3, stride=2, padding=1, bias=True)
             nn.init.zeros_(self.s0_edge.weight)
             nn.init.zeros_(self.s0_edge.bias)
+        if self.shares_highres:
+            self.cfpn1_proj = nn.Sequential(nn.Conv2d(d_model, d_model, 1, bias=False), nn.GroupNorm(16, d_model))
+            self.cfpn0_proj = nn.Sequential(nn.Conv2d(128, d_model, 1, bias=False), nn.GroupNorm(16, d_model))
+            self.int_proj = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
+            self.hr1 = nn.Sequential(
+                nn.Conv2d(d_model, 64, 3, padding=1, bias=False), nn.GroupNorm(16, 64),
+                nn.GELU(), nn.Conv2d(64, 64, 1, bias=True),
+            )
+            self.hr0 = nn.Sequential(
+                nn.Conv2d(128, 32, 3, padding=1, bias=False), nn.GroupNorm(8, 32),
+                nn.GELU(), nn.Conv2d(32, 32, 1, bias=True),
+            )
 
     def encode_p2(self, bb: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         s2, s3, s4 = bb["s2"], bb["s3"], bb["s4"]
@@ -1262,137 +1149,7 @@ class DualPyramidNeck(nn.Module):
             + F.interpolate(self.lat_s4(s4), size=(h3, w3), mode="bilinear", align_corners=False)
         )
         p2_mid = self.fuse_p2(p2_in)
-        fpn2 = self.out_p2(self.norm_p2(p2_mid))
-        return p2_mid, fpn2
-
-    def encode_concept(self, bb: dict[str, torch.Tensor], p2_mid: torch.Tensor, fpn2: torch.Tensor) -> list[torch.Tensor]:
-        s1, s2 = bb["s1"], bb["s2"]
-        h2, w2 = s2.shape[-2:]
-        c1_mid = F.gelu(
-            self.cfpn1_norm(self.cfpn1_lat(s2) + F.interpolate(self.cfpn1_top(p2_mid), size=(h2, w2), mode="bilinear", align_corners=False))
-        )
-        fpn1 = self.cfpn1_out(c1_mid)
-
-        h1, w1 = s1.shape[-2:]
-        c0_mid = F.gelu(
-            self.cfpn0_norm(self.cfpn0_lat(s1) + F.interpolate(self.cfpn0_top(c1_mid), size=(h1, w1), mode="bilinear", align_corners=False))
-        )
-        fpn0 = self.cfpn0_out(c0_mid)
-        return [fpn0, fpn1, fpn2]
-
-    def encode_interactive(
-        self, bb: dict[str, torch.Tensor], p2_mid: torch.Tensor, fpn2: torch.Tensor
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        s1, s2 = bb["s1"], bb["s2"]
-        emb2 = self.int_proj(fpn2)
-        h2, w2 = s2.shape[-2:]
-        p1_mid = F.gelu(
-            self.norm_p1(self.lat_s1(s2) + F.interpolate(self.top_p1(p2_mid), size=(h2, w2), mode="bilinear", align_corners=False))
-        )
-        hr1 = self.hr1(p1_mid)
-        h1, w1 = s1.shape[-2:]
-        p0_mid = F.gelu(
-            self.norm_p0(self.lat_s0(s1) + F.interpolate(self.top_p0(p1_mid), size=(h1, w1), mode="bilinear", align_corners=False))
-        )
-        hr0 = self.hr0(p0_mid)
-        if self.has_s0 and "s0" in bb:
-            hr0 = hr0 + self.s0_edge(bb["s0"])
-        return emb2, [hr0, hr1]
-
-    def concept_highres_modules(self) -> list[nn.Module]:
-        return [
-            self.cfpn1_lat, self.cfpn1_top, self.cfpn1_norm, self.cfpn1_out,
-            self.cfpn0_lat, self.cfpn0_top, self.cfpn0_norm, self.cfpn0_out,
-        ]
-
-    def interactive_modules(self) -> list[nn.Module]:
-        mods: list[nn.Module] = [
-            self.int_proj,
-            self.lat_s1, self.top_p1, self.norm_p1, self.hr1,
-            self.lat_s0, self.top_p0, self.norm_p0, self.hr0,
-        ]
-        if self.has_s0:
-            mods.append(self.s0_edge)
-        return mods
-
-    def forward(self, bb: dict[str, torch.Tensor]) -> tuple[list[torch.Tensor], torch.Tensor, list[torch.Tensor]]:
-        p2_mid, fpn2 = self.encode_p2(bb)
-        concept_fpn = self.encode_concept(bb, p2_mid, fpn2)
-        emb2, hr_feats = self.encode_interactive(bb, p2_mid, fpn2)
-        return concept_fpn, emb2, hr_feats
-
-
-class SharedLitePyramidNeck(nn.Module):
-    """Lightweight shared-stem stride-`[4, 8, 16]` (`[224², 112², 56²]` at `896²`, `[256², 128², 64²]` at `1024²`) neck.
-
-    Shares a single top-down high-res stem (`p1_mid` stride-8 256-ch, `p0_mid` stride-4 128-ch, plus an optional
-    zero-initialized stride-2 `s0_edge` boundary skip when `c0 > 0`) between BOTH:
-      1. Interactive heads (`emb2` 256-ch, `hr1` 64-ch, `hr0` 32-ch) -> pure SAM 3 `MaskDecoder`.
-      2. Concept heads (`fpn1 = cfpn1_proj(p1_mid)` 1x1+GN, `fpn0 = cfpn0_proj(p0_mid)` 1x1+GN) -> `UniversalSegmentationHead`.
-    """
-
-    def __init__(
-        self,
-        in_channels: tuple[int, int, int, int, int] = (32, 64, 128, 256, 512),
-        mid_dim: int = 384,
-        d_model: int = 256,
-    ):
-        super().__init__()
-        c0, c1, c2, c3, c4 = in_channels
-        self.has_s0 = c0 > 0
-
-        self.lat_s2 = nn.Sequential(nn.Conv2d(c2, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
-        self.lat_s3 = nn.Sequential(nn.Conv2d(c3, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
-        self.lat_s4 = nn.Sequential(nn.Conv2d(c4, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
-        self.fuse_p2 = nn.Sequential(
-            ResConvGN(mid_dim, num_groups=24, dilation=1),
-            ResConvGN(mid_dim, num_groups=24, dilation=1),
-            ResConvGN(mid_dim, num_groups=24, dilation=2),
-            ResConvGN(mid_dim, num_groups=24, dilation=1),
-        )
-        self.norm_p2 = nn.GroupNorm(24, mid_dim)
-        self.out_p2 = nn.Conv2d(mid_dim, d_model, kernel_size=1, bias=True)
-
-        self.lat_s1 = nn.Conv2d(c2, d_model, 1, bias=False)
-        self.top_p1 = nn.Conv2d(mid_dim, d_model, 1, bias=False)
-        self.norm_p1 = nn.GroupNorm(16, d_model)
-
-        self.lat_s0 = nn.Conv2d(c1, 128, 1, bias=False)
-        self.top_p0 = nn.Conv2d(d_model, 128, 1, bias=False)
-        self.norm_p0 = nn.GroupNorm(16, 128)
-        if self.has_s0:
-            self.s0_edge = nn.Conv2d(c0, 128, kernel_size=3, stride=2, padding=1, bias=True)
-            nn.init.zeros_(self.s0_edge.weight)
-            nn.init.zeros_(self.s0_edge.bias)
-
-        self.cfpn1_proj = nn.Sequential(nn.Conv2d(d_model, d_model, 1, bias=False), nn.GroupNorm(16, d_model))
-        self.cfpn0_proj = nn.Sequential(nn.Conv2d(128, d_model, 1, bias=False), nn.GroupNorm(16, d_model))
-
-        self.int_proj = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-        self.hr1 = nn.Sequential(
-            nn.Conv2d(d_model, 64, 3, padding=1, bias=False),
-            nn.GroupNorm(16, 64),
-            nn.GELU(),
-            nn.Conv2d(64, 64, 1, bias=True),
-        )
-        self.hr0 = nn.Sequential(
-            nn.Conv2d(128, 32, 3, padding=1, bias=False),
-            nn.GroupNorm(8, 32),
-            nn.GELU(),
-            nn.Conv2d(32, 32, 1, bias=True),
-        )
-
-    def encode_p2(self, bb: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-        s2, s3, s4 = bb["s2"], bb["s3"], bb["s4"]
-        h3, w3 = s3.shape[-2:]
-        p2_in = (
-            F.interpolate(self.lat_s2(s2), size=(h3, w3), mode="bilinear", align_corners=False)
-            + self.lat_s3(s3)
-            + F.interpolate(self.lat_s4(s4), size=(h3, w3), mode="bilinear", align_corners=False)
-        )
-        p2_mid = self.fuse_p2(p2_in)
-        fpn2 = self.out_p2(self.norm_p2(p2_mid))
-        return p2_mid, fpn2
+        return p2_mid, self.out_p2(self.norm_p2(p2_mid))
 
     def encode_shared_highres(self, bb: dict[str, torch.Tensor], p2_mid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         s1, s2 = bb["s1"], bb["s2"]
@@ -1404,7 +1161,7 @@ class SharedLitePyramidNeck(nn.Module):
         p0_mid = F.gelu(
             self.norm_p0(self.lat_s0(s1) + F.interpolate(self.top_p0(p1_mid), size=(h1, w1), mode="bilinear", align_corners=False))
         )
-        if self.has_s0 and "s0" in bb:
+        if self.shares_highres and self.has_s0 and "s0" in bb:
             p0_mid = p0_mid + self.s0_edge(bb["s0"])
         return p1_mid, p0_mid
 
@@ -1415,10 +1172,19 @@ class SharedLitePyramidNeck(nn.Module):
         fpn2: torch.Tensor,
         shared_hr: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> list[torch.Tensor]:
-        p1_mid, p0_mid = self.encode_shared_highres(bb, p2_mid) if shared_hr is None else shared_hr
-        fpn1 = self.cfpn1_proj(p1_mid)
-        fpn0 = self.cfpn0_proj(p0_mid)
-        return [fpn0, fpn1, fpn2]
+        if self.shares_highres:
+            p1_mid, p0_mid = self.encode_shared_highres(bb, p2_mid) if shared_hr is None else shared_hr
+            return [self.cfpn0_proj(p0_mid), self.cfpn1_proj(p1_mid), fpn2]
+        s1, s2 = bb["s1"], bb["s2"]
+        h2, w2 = s2.shape[-2:]
+        c1_mid = F.gelu(
+            self.cfpn1_norm(self.cfpn1_lat(s2) + F.interpolate(self.cfpn1_top(p2_mid), size=(h2, w2), mode="bilinear", align_corners=False))
+        )
+        h1, w1 = s1.shape[-2:]
+        c0_mid = F.gelu(
+            self.cfpn0_norm(self.cfpn0_lat(s1) + F.interpolate(self.cfpn0_top(c1_mid), size=(h1, w1), mode="bilinear", align_corners=False))
+        )
+        return [self.cfpn0_out(c0_mid), self.cfpn1_out(c1_mid), fpn2]
 
     def encode_interactive(
         self,
@@ -1429,13 +1195,20 @@ class SharedLitePyramidNeck(nn.Module):
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         p1_mid, p0_mid = self.encode_shared_highres(bb, p2_mid) if shared_hr is None else shared_hr
         emb2 = self.int_proj(fpn2)
-        return emb2, [self.hr0(p0_mid), self.hr1(p1_mid)]
+        hr0 = self.hr0(p0_mid)
+        if not self.shares_highres and self.has_s0 and "s0" in bb:
+            hr0 = hr0 + self.s0_edge(bb["s0"])
+        return emb2, [hr0, self.hr1(p1_mid)]
 
     def concept_proj_modules(self) -> list[nn.Module]:
-        """Pure concept 1x1+GN projections (`99.3K` params); keeps shared `[lat_s1..s0_edge]` stem 100% locked."""
-        return [self.cfpn1_proj, self.cfpn0_proj]
+        return [self.cfpn1_proj, self.cfpn0_proj] if self.shares_highres else self.concept_highres_modules()
 
     def concept_highres_modules(self) -> list[nn.Module]:
+        if not self.shares_highres:
+            return [
+                self.cfpn1_lat, self.cfpn1_top, self.cfpn1_norm, self.cfpn1_out,
+                self.cfpn0_lat, self.cfpn0_top, self.cfpn0_norm, self.cfpn0_out,
+            ]
         mods: list[nn.Module] = [
             self.lat_s1, self.top_p1, self.norm_p1,
             self.lat_s0, self.top_p0, self.norm_p0,
@@ -1446,14 +1219,33 @@ class SharedLitePyramidNeck(nn.Module):
         return mods
 
     def interactive_modules(self) -> list[nn.Module]:
-        return [self.int_proj, self.hr1, self.hr0]
+        if self.shares_highres:
+            return [self.int_proj, self.hr1, self.hr0]
+        mods: list[nn.Module] = [
+            self.int_proj, self.lat_s1, self.top_p1, self.norm_p1, self.hr1,
+            self.lat_s0, self.top_p0, self.norm_p0, self.hr0,
+        ]
+        if self.has_s0:
+            mods.append(self.s0_edge)
+        return mods
 
     def forward(self, bb: dict[str, torch.Tensor]) -> tuple[list[torch.Tensor], torch.Tensor, list[torch.Tensor]]:
         p2_mid, fpn2 = self.encode_p2(bb)
-        shared_hr = self.encode_shared_highres(bb, p2_mid)
-        concept_fpn = self.encode_concept(bb, p2_mid, fpn2, shared_hr=shared_hr)
-        emb2, hr_feats = self.encode_interactive(bb, p2_mid, fpn2, shared_hr=shared_hr)
-        return concept_fpn, emb2, hr_feats
+        shared_hr = self.encode_shared_highres(bb, p2_mid) if self.shares_highres else None
+        return (
+            self.encode_concept(bb, p2_mid, fpn2, shared_hr=shared_hr),
+            *self.encode_interactive(bb, p2_mid, fpn2, shared_hr=shared_hr),
+        )
+
+
+class DualPyramidNeck(PyramidNeck):
+    def __init__(self, in_channels: tuple[int, int, int, int, int] = (32, 64, 128, 256, 512), mid_dim: int = 384, d_model: int = 256):
+        super().__init__(in_channels=in_channels, variant="dual", mid_dim=mid_dim, d_model=d_model)
+
+
+class SharedLitePyramidNeck(PyramidNeck):
+    def __init__(self, in_channels: tuple[int, int, int, int, int] = (32, 64, 128, 256, 512), mid_dim: int = 384, d_model: int = 256):
+        super().__init__(in_channels=in_channels, variant="shared_lite", mid_dim=mid_dim, d_model=d_model)
 
 
 def build_compact_detr_head(
@@ -1483,71 +1275,35 @@ def build_compact_detr_head(
             self.vision_backbone = _DummyVision(pe)
 
     enc_layer = TransformerEncoderLayer(
-        activation="relu",
-        d_model=256,
-        dim_feedforward=2048,
-        dropout=0.1,
-        pos_enc_at_attn=True,
-        pos_enc_at_cross_attn_keys=False,
-        pos_enc_at_cross_attn_queries=False,
-        pre_norm=True,
+        activation="relu", d_model=256, dim_feedforward=2048, dropout=0.1,
+        pos_enc_at_attn=True, pos_enc_at_cross_attn_keys=False, pos_enc_at_cross_attn_queries=False, pre_norm=True,
         self_attention=MultiheadAttention(num_heads=8, dropout=0.1, embed_dim=256, batch_first=True, use_fa3=False),
         cross_attention=MultiheadAttention(num_heads=8, dropout=0.1, embed_dim=256, batch_first=True, use_fa3=False),
     )
     encoder = TransformerEncoderFusion(
-        layer=enc_layer,
-        num_layers=num_enc_layers,
-        d_model=256,
-        num_feature_levels=1,
-        frozen=False,
-        use_act_checkpoint=True,
-        add_pooled_text_to_img_feat=False,
-        pool_text_with_mask=True,
+        layer=enc_layer, num_layers=num_enc_layers, d_model=256, num_feature_levels=1,
+        frozen=False, use_act_checkpoint=True, add_pooled_text_to_img_feat=False, pool_text_with_mask=True,
     )
     dec_layer = TransformerDecoderLayer(
-        activation="relu",
-        d_model=256,
-        dim_feedforward=2048,
-        dropout=0.1,
+        activation="relu", d_model=256, dim_feedforward=2048, dropout=0.1,
         cross_attention=MultiheadAttention(num_heads=8, dropout=0.1, embed_dim=256, use_fa3=False),
-        n_heads=8,
-        use_text_cross_attention=True,
+        n_heads=8, use_text_cross_attention=True,
     )
     decoder = TransformerDecoder(
-        layer=dec_layer,
-        num_layers=num_dec_layers,
-        num_queries=200,
-        return_intermediate=True,
-        box_refine=True,
-        num_o2m_queries=0,
-        dac=True,
-        boxRPB="log",
-        d_model=256,
-        frozen=False,
-        interaction_layer=None,
-        dac_use_selfatt_ln=True,
-        resolution=None,
-        stride=None,
-        use_act_checkpoint=True,
-        presence_token=True,
+        layer=dec_layer, num_layers=num_dec_layers, num_queries=200, return_intermediate=True,
+        box_refine=True, num_o2m_queries=0, dac=True, boxRPB="log", d_model=256, frozen=False,
+        interaction_layer=None, dac_use_selfatt_ln=True, resolution=None, stride=None,
+        use_act_checkpoint=True, presence_token=True,
     )
     transformer = TransformerWrapper(encoder=encoder, decoder=decoder, d_model=256)
     geo_enc = _create_geometry_encoder()
     if getattr(geo_enc, "mask_encoder", None) is not None:
         geo_enc.mask_encoder = None
-    dot_scorer = _create_dot_product_scoring()
-
     gh = Sam3Image(
-        backbone=_DummyVL(pos_enc),
-        transformer=transformer,
-        input_geometry_encoder=geo_enc,
-        segmentation_head=None,
-        num_feature_levels=1,
-        o2m_mask_predict=True,
-        dot_prod_scoring=dot_scorer,
-        use_instance_query=False,
-        multimask_output=True,
-        inst_interactive_predictor=None,
+        backbone=_DummyVL(pos_enc), transformer=transformer, input_geometry_encoder=geo_enc,
+        segmentation_head=None, num_feature_levels=1, o2m_mask_predict=True,
+        dot_prod_scoring=_create_dot_product_scoring(), use_instance_query=False,
+        multimask_output=True, inst_interactive_predictor=None,
     )
     _patch_decoder_layers_on_module(gh)
     return gh
@@ -1557,12 +1313,39 @@ def build_sam3_grounding_with_seg_head(
     num_enc_layers: int = 6,
     num_dec_layers: int = 6,
     repos_dir: str = AUTO_REPOS_DIR,
+    pixel_decoder_stages: int = 3,
 ) -> nn.Module:
-    """Build SAM 3 DETR + `SequenceGeometryEncoder` + pretrained `UniversalSegmentationHead`."""
+    """Build SAM 3 DETR + `SequenceGeometryEncoder` + `UniversalSegmentationHead` (`2` or `3` `PixelDecoder` stages)."""
     from sam3.model_builder import _create_segmentation_head
 
+    stages = int(pixel_decoder_stages)
+    if stages not in (2, 3):
+        raise ValueError(f"Unsupported pixel_decoder_stages={stages}; expected 2 or 3")
     gh = build_compact_detr_head(num_enc_layers=num_enc_layers, num_dec_layers=num_dec_layers, repos_dir=repos_dir)
-    gh.segmentation_head = _create_segmentation_head(compile_mode=None, use_fa3=False)
+    seg_head = _create_segmentation_head(compile_mode=None, use_fa3=False)
+    if stages < 3:
+        pd = seg_head.pixel_decoder
+        pd.conv_layers = nn.ModuleList(list(pd.conv_layers)[:stages])
+        pd.norms = nn.ModuleList(list(pd.norms)[:stages])
+        pd.num_upsampling_stages = stages
+        seg_head.upsampling_stages = stages
+        _orig_seg_load = seg_head.load_state_dict
+
+        def _load_seg_sd(sd: Mapping[str, Any], strict: bool = True, assign: bool = False):
+            if any(k.startswith(f"pixel_decoder.conv_layers.{stages}.") for k in sd):
+                sd = {
+                    k: v for k, v in sd.items()
+                    if not (
+                        k.startswith(("pixel_decoder.conv_layers.", "pixel_decoder.norms."))
+                        and k.split(".")[2].isdigit()
+                        and int(k.split(".")[2]) >= stages
+                    )
+                }
+            return _orig_seg_load(sd, strict=strict, assign=assign)
+
+        seg_head.load_state_dict = _load_seg_sd  # type: ignore[method-assign]
+    gh.segmentation_head = seg_head
+    _patch_decoder_layers_on_module(gh)
     return gh
 
 
@@ -1619,6 +1402,7 @@ class SAM3StudentModel(nn.Module):
         text_loops: int = 1,
         use_padding_mask: bool = False,
         dynamic_multimask_stability: bool = False,
+        pixel_decoder_stages: int | None = None,
         repos_dir: str = AUTO_REPOS_DIR,
     ):
         super().__init__()
@@ -1638,14 +1422,20 @@ class SAM3StudentModel(nn.Module):
         self.text_loops = int(text_loops)
         self.use_padding_mask = bool(use_padding_mask)
         self.dynamic_multimask_stability = bool(dynamic_multimask_stability)
+        self.pixel_decoder_stages = (
+            (2 if neck_variant == "shared_global" else 3)
+            if pixel_decoder_stages is None
+            else int(pixel_decoder_stages)
+        )
         self._visual_text_cache: tuple[torch.Tensor, torch.Tensor] | None = None
-        self._visual_prompt_override: torch.Tensor | None = None
 
         self.trunk = VisionTrunk(backbone_name=backbone_name, repos_dir=str(repos_dir))
-        neck_cls = DualPyramidNeck if neck_variant == "dual" else SharedLitePyramidNeck
-        self.neck: DualPyramidNeck | SharedLitePyramidNeck = neck_cls(in_channels=self.trunk.in_channels)
+        self.neck = PyramidNeck(in_channels=self.trunk.in_channels, variant=neck_variant)
         self.grounding_head = build_sam3_grounding_with_seg_head(
-            num_enc_layers=self.num_enc_layers, num_dec_layers=self.num_dec_layers, repos_dir=str(repos_dir)
+            num_enc_layers=self.num_enc_layers,
+            num_dec_layers=self.num_dec_layers,
+            repos_dir=str(repos_dir),
+            pixel_decoder_stages=self.pixel_decoder_stages,
         )
         self.text_encoder = StandaloneCompactTextEncoder(
             rank=self.text_rank, num_layers=self.text_layers, num_loops=self.text_loops
@@ -1674,10 +1464,6 @@ class SAM3StudentModel(nn.Module):
 
     def _apply(self, fn, recurse: bool = True):
         out = super()._apply(fn, recurse=recurse)
-        if self._visual_prompt_override is not None:
-            moved = fn(self._visual_prompt_override)
-            if isinstance(moved, torch.Tensor):
-                self._visual_prompt_override = moved.to(dtype=torch.float32).detach()
         self._clear_runtime_caches()
         return out
 
@@ -1693,25 +1479,16 @@ class SAM3StudentModel(nn.Module):
     def encode_visual_prompt(self, tokenizer: Any = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Return FP32 `(3, 1, 256)` embedding and `(1, 3)` padding mask for the constant `"visual"` prompt."""
         dev = self.text_encoder.positional_embedding.device
-        if self._visual_prompt_override is not None:
-            if (
-                self._visual_prompt_override.device != dev
-                or self._visual_prompt_override.dtype != torch.float32
-                or self._visual_prompt_override.shape != (3, 1, 256)
-            ):
-                self._visual_prompt_override = (
-                    self._visual_prompt_override.to(device=dev, dtype=torch.float32).detach().reshape(3, 1, 256)
-                )
-            return self._visual_prompt_override, torch.zeros((1, 3), dtype=torch.bool, device=dev)
         if (
             self._visual_text_cache is None
             or self._visual_text_cache[0].device != dev
             or self._visual_text_cache[0].dtype != torch.float32
         ):
-            if tokenizer is not None:
-                tok_t = tokenizer(["visual"], context_length=32)[:, :3].to(dev)
-            else:
-                tok_t = torch.tensor([VISUAL_PROMPT_TOKENS], dtype=torch.long, device=dev)
+            tok_t = (
+                tokenizer(["visual"], context_length=32)[:, :3].to(dev)
+                if tokenizer is not None
+                else torch.tensor([VISUAL_PROMPT_TOKENS], dtype=torch.long, device=dev)
+            )
             with torch.no_grad(), torch.amp.autocast(device_type=dev.type, enabled=False):
                 lf, lm = self.text_encoder.forward_tokens(tok_t)
             self._visual_text_cache = (lf.float().detach(), lm.detach())
@@ -1747,8 +1524,7 @@ class SAM3StudentModel(nn.Module):
                 pad_2d[bi, vh_c:, :] = True
             if vw_c < grid_w:
                 pad_2d[bi, :, vw_c:] = True
-        pad_p = pad_2d[img_ids]
-        return [pad_p.permute(1, 2, 0).reshape(grid_h * grid_w, img_ids.numel())]
+        return [pad_2d[img_ids].permute(1, 2, 0).reshape(grid_h * grid_w, img_ids.numel())]
 
     def forward_grounding(
         self,
@@ -1768,47 +1544,72 @@ class SAM3StudentModel(nn.Module):
         dev = fpn2.device
         lf = lf.to(device=dev, dtype=fpn2.dtype)
         lm = lm.to(device=dev)
+        img_ids_default = img_ids is None
         if img_ids is None:
             img_ids = torch.zeros(n, dtype=torch.long, device=dev)
 
         gh = self.grounding_head
-        enc = gh.transformer.encoder
-        enc.num_layers = len(enc.layers)
-        self.num_enc_layers = enc.num_layers
-        dec = gh.transformer.decoder
-        dec.num_layers = len(dec.layers)
-        self.num_dec_layers = dec.num_layers
+        enc, dec = gh.transformer.encoder, gh.transformer.decoder
+        enc.num_layers = self.num_enc_layers = len(enc.layers)
+        dec.num_layers = self.num_dec_layers = len(dec.layers)
 
         pos2 = [gh.backbone.vision_backbone.position_encoding(fpn2).to(fpn2.dtype)]
-        bb_in = {
-            "vision_features": fpn2,
-            "vision_pos_enc": pos2,
-            "backbone_fpn": fpns,
-            "language_features": lf,
-            "language_mask": lm,
-        }
-        find_in = FindStage(
-            img_ids=img_ids,
-            text_ids=torch.arange(n, dtype=torch.long, device=dev),
-            input_boxes=None, input_boxes_mask=None, input_boxes_label=None,
-            input_points=None, input_points_mask=None,
+        has_boxes = boxes_cxcywh is not None and boxes_cxcywh.numel() > 0
+        single_img = (not has_boxes) and n > 1 and (
+            img_ids_default or fpn2.shape[0] == 1 or int(img_ids.min().item()) == int(img_ids.max().item())
         )
-        geo = gh._get_dummy_prompt(num_prompts=n)
-        if boxes_cxcywh is not None and boxes_cxcywh.numel() > 0:
-            lbl = box_labels.long() if box_labels is not None else torch.ones(boxes_cxcywh.shape[:2], dtype=torch.long, device=dev)
-            geo.append_boxes(boxes_cxcywh, lbl)
-        prompt, prompt_mask, bb_in = gh._encode_prompt(bb_in, find_in, geo)
-        if fpn2.dtype in (torch.float16, torch.bfloat16) and prompt.dtype != fpn2.dtype:
-            prompt = prompt.to(dtype=fpn2.dtype)
-
-        _, img_feats, img_pos_embeds, vis_feat_sizes = gh._get_img_feats(bb_in, img_ids)
-        h56, w56 = vis_feat_sizes[-1]
+        h56, w56 = pos2[0].shape[-2:]
         src_kpm = (
             self.build_seq_padding_mask(valid_hw56, h56, w56, img_ids, dev)
             if (self.use_padding_mask and valid_hw56 is not None)
             else None
         )
-        mem = gh.transformer.encoder(
+
+        if single_img:
+            i0 = 0 if (img_ids_default or fpn2.shape[0] == 1) else int(img_ids[0].item())
+            f1_seq = fpn2[i0 : i0 + 1].flatten(2).permute(2, 0, 1)
+            p1_seq = pos2[0][i0 : i0 + 1].flatten(2).permute(2, 0, 1)
+            vis_feat_sizes = [(h56, w56)]
+            geo_1, geo_m1 = gh.geometry_encoder(
+                geo_prompt=gh._get_dummy_prompt(num_prompts=1),
+                img_feats=[f1_seq],
+                img_sizes=vis_feat_sizes,
+                img_pos_embeds=[p1_seq],
+            )
+            prompt = torch.cat([lf, geo_1.expand(-1, n, -1)], dim=0)
+            prompt_mask = torch.cat([lm, geo_m1.expand(n, -1)], dim=1)
+            if not enc.training and src_kpm is None:
+                img_feats = [f1_seq.expand(-1, n, -1)]
+                img_pos_embeds = [p1_seq.expand(-1, n, -1)]
+            else:
+                img_feats = [fpn2[img_ids].flatten(2).permute(2, 0, 1)]
+                img_pos_embeds = [pos2[0][img_ids].flatten(2).permute(2, 0, 1)]
+        else:
+            bb_in = {
+                "vision_features": fpn2,
+                "vision_pos_enc": pos2,
+                "backbone_fpn": fpns,
+                "language_features": lf,
+                "language_mask": lm,
+            }
+            find_in = FindStage(
+                img_ids=img_ids,
+                text_ids=torch.arange(n, dtype=torch.long, device=dev),
+                input_boxes=None, input_boxes_mask=None, input_boxes_label=None,
+                input_points=None, input_points_mask=None,
+            )
+            geo = gh._get_dummy_prompt(num_prompts=n)
+            if has_boxes:
+                assert boxes_cxcywh is not None
+                lbl = box_labels.long() if box_labels is not None else torch.ones(boxes_cxcywh.shape[:2], dtype=torch.long, device=dev)
+                geo.append_boxes(boxes_cxcywh, lbl)
+            prompt, prompt_mask, bb_in = gh._encode_prompt(bb_in, find_in, geo)
+            _, img_feats, img_pos_embeds, vis_feat_sizes = gh._get_img_feats(bb_in, img_ids)
+
+        if fpn2.dtype in (torch.float16, torch.bfloat16) and prompt.dtype != fpn2.dtype:
+            prompt = prompt.to(dtype=fpn2.dtype)
+
+        mem = enc(
             src=img_feats.copy(),
             src_key_padding_mask=src_kpm,
             src_pos=img_pos_embeds.copy(),
@@ -1832,10 +1633,7 @@ class SAM3StudentModel(nn.Module):
             "prompt_mask": prompt_mask,
             "img_ids": img_ids,
         }
-        out: dict[str, Any] = {
-            "encoder_hidden_states": enc_out["encoder_hidden_states"],
-            "_enc_out": enc_out,
-        }
+        out: dict[str, Any] = {"encoder_hidden_states": enc_out["encoder_hidden_states"], "_enc_out": enc_out}
         out, hs = gh._run_decoder(
             pos_embed=enc_out["pos_embed"],
             memory=enc_out["encoder_hidden_states"],
@@ -1857,28 +1655,26 @@ class SAM3StudentModel(nn.Module):
     ) -> dict[str, torch.Tensor]:
         """Run pretrained `UniversalSegmentationHead` (`O(1)` dot-product masks for all 200 queries per selected prompt)."""
         enc = out["_enc_out"]
-        hs_all = out["_hs_all"]
-        ehs = enc["encoder_hidden_states"]
-        pa = enc["prompt_after_enc"]
-        pm = enc["prompt_mask"]
-        im_ids = enc["img_ids"]
-
+        hs_all, ehs = out["_hs_all"], enc["encoder_hidden_states"]
+        pa, pm, im_ids = enc["prompt_after_enc"], enc["prompt_mask"], enc["img_ids"]
         if prompt_indices is not None:
             idx = torch.as_tensor(prompt_indices, dtype=torch.long, device=ehs.device)
-            hs_all = hs_all[:, idx]
-            ehs = ehs[:, idx]
-            pa = pa[:, idx]
-            pm = pm[idx]
-            im_ids = im_ids[idx]
+            hs_all, ehs, pa, pm, im_ids = hs_all[:, idx], ehs[:, idx], pa[:, idx], pm[idx], im_ids[idx]
 
-        return self.grounding_head.segmentation_head(
-            backbone_feats=concept_fpn,
-            obj_queries=hs_all,
-            image_ids=im_ids,
-            encoder_hidden_states=ehs,
-            prompt=pa,
-            prompt_mask=pm,
-        )
+        seg_head = self.grounding_head.segmentation_head
+        if self.training:
+            return seg_head(
+                backbone_feats=concept_fpn, obj_queries=hs_all, image_ids=im_ids,
+                encoder_hidden_states=ehs, prompt=pa, prompt_mask=pm,
+            )
+        if seg_head.cross_attend_prompt is not None:
+            ehs = ehs + seg_head.cross_attend_prompt(
+                query=seg_head.cross_attn_norm(ehs), key=pa, value=pa, key_padding_mask=pm
+            )[0]
+        pixel_embed = seg_head._embed_pixels(backbone_feats=concept_fpn, image_ids=im_ids, encoder_hidden_states=ehs)
+        inst_emb = seg_head.instance_seg_head(pixel_embed)
+        mask_pred = seg_head.mask_predictor(hs_all, inst_emb) if seg_head.aux_masks else seg_head.mask_predictor(hs_all[-1], inst_emb)
+        return {"pred_masks": mask_pred}
 
     def decode_interactive(
         self,
@@ -1914,27 +1710,32 @@ class SAM3StudentModel(nn.Module):
         return low_res_masks, iou_preds
 
 
-def _infer_ckpt_arch_dims(ck: Mapping[str, Any]) -> tuple[int, int, int, int, int]:
-    """Resolve `(num_enc_layers, num_dec_layers, text_rank, text_layers, text_loops)` with legacy defaults & state_dict check."""
+def _infer_ckpt_arch_dims(ck: Mapping[str, Any]) -> tuple[int, int, int, int, int, int]:
+    """Resolve `(num_enc_layers, num_dec_layers, text_rank, text_layers, text_loops, pixel_decoder_stages)`."""
     sd = ck.get("state_dict")
     sd_map = sd if isinstance(sd, Mapping) else {}
 
     enc_ids = {int(k.split(".")[4]) for k in sd_map if k.startswith("grounding_head.transformer.encoder.layers.")}
     dec_ids = {int(k.split(".")[4]) for k in sd_map if k.startswith("grounding_head.transformer.decoder.layers.")}
     txt_ids = {int(k.split(".")[3]) for k in sd_map if k.startswith("text_encoder.transformer.resblocks.")}
+    pd_ids = {
+        int(k.split(".")[4])
+        for k in sd_map
+        if k.startswith("grounding_head.segmentation_head.pixel_decoder.conv_layers.") and k.split(".")[4].isdigit()
+    }
 
     num_enc = len(enc_ids) if enc_ids else int(ck.get("num_enc_layers", 6))
     num_dec = len(dec_ids) if dec_ids else int(ck.get("num_dec_layers", 6))
-    if "text_encoder.emb_u.weight" in sd_map:
-        text_rank = int(sd_map["text_encoder.emb_u.weight"].shape[1])
-    else:
-        text_rank = int(ck.get("text_rank", 192))
+    text_rank = int(sd_map["text_encoder.emb_u.weight"].shape[1]) if "text_encoder.emb_u.weight" in sd_map else int(ck.get("text_rank", 192))
     text_layers = len(txt_ids) if txt_ids else int(ck.get("text_layers", 12))
-    if "text_encoder.loop_embed" in sd_map and sd_map["text_encoder.loop_embed"] is not None:
-        text_loops = int(sd_map["text_encoder.loop_embed"].shape[0])
-    else:
-        text_loops = int(ck.get("text_loops", 1))
-    return num_enc, num_dec, text_rank, text_layers, text_loops
+    text_loops = (
+        int(sd_map["text_encoder.loop_embed"].shape[0])
+        if ("text_encoder.loop_embed" in sd_map and sd_map["text_encoder.loop_embed"] is not None)
+        else int(ck.get("text_loops", 1))
+    )
+    default_pd = 2 if str(ck.get("neck_variant", "dual")) == "shared_global" else 3
+    pd_stages = len(pd_ids) if pd_ids else int(ck.get("pixel_decoder_stages", default_pd))
+    return num_enc, num_dec, text_rank, text_layers, text_loops, pd_stages
 
 
 def load_student_model(
@@ -1943,12 +1744,12 @@ def load_student_model(
     device: str = "cpu",
     eval_mode: bool = True,
 ) -> tuple[SAM3StudentModel, dict[str, Any]]:
-    """Load `SAM3StudentModel` checkpoint (`4E–6E`/`4D–6D`, `12L`/`6L` text, optional `visual_prompt_embed`) strictly."""
+    """Load `SAM3StudentModel` checkpoint (`4E–6E`/`4D–6D`, `12L`/`6L` text, `2`/`3` PixelDecoder stages) strictly."""
     ensure_repo_paths(str(repos_dir))
     _patch_sam3_device_portability()
 
     ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
-    num_enc, num_dec, text_rank, text_layers, text_loops = _infer_ckpt_arch_dims(ck)
+    num_enc, num_dec, text_rank, text_layers, text_loops, pd_stages = _infer_ckpt_arch_dims(ck)
     model = SAM3StudentModel(
         backbone_name=str(ck.get("backbone_name", "efficientvit_l1")),
         img_size=int(ck.get("img_size", 896)),
@@ -1960,13 +1761,10 @@ def load_student_model(
         text_loops=text_loops,
         use_padding_mask=bool(ck.get("use_padding_mask", False)),
         dynamic_multimask_stability=bool(ck.get("dynamic_multimask_stability", False)),
+        pixel_decoder_stages=pd_stages,
         repos_dir=str(repos_dir),
     )
     model.load_state_dict(ck["state_dict"], strict=True)
-    if ck.get("visual_prompt_embed") is not None:
-        model._visual_prompt_override = (
-            torch.as_tensor(ck["visual_prompt_embed"], dtype=torch.float32).detach().clone().reshape(3, 1, 256)
-        )
     if not str(device).startswith("cuda"):
         model = model.float()
     model = model.to(device)
@@ -1975,127 +1773,10 @@ def load_student_model(
     return model, ck
 
 
-def apply_box_prior_and_nms(
-    mask_logits: torch.Tensor,
-    boxes_xyxy: torch.Tensor | np.ndarray,
-    scores: torch.Tensor | np.ndarray | None = None,
-    *,
-    box_dilate: float = 0.10,
-    outside_penalty: float = 4.0,
-    nms_iou: float = 0.0,
-    valid_hw: tuple[int, int] | None = None,
-    boxes_normalized: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Attenuate mask logits outside `box_dilate`-expanded predicted boxes and optionally run score-sorted mask/box NMS.
-
-    Args:
-        mask_logits: `(K, H, W)` 2D mask logits (either full square letterbox `(K, S, S)` or cropped `(K, vh, vw)`).
-        boxes_xyxy: `(K, 4)` boxes in `[0, 1]` letterbox-canvas-normalized coords (`boxes_normalized=True`)
-            or mask-grid pixel coords (`boxes_normalized=False`).
-        scores: Optional `(K,)` confidence scores for descending NMS tie-breaking (defaults to input order `0..K-1`).
-        box_dilate: Fractional box expansion per side before applying `outside_penalty` (default `0.10`).
-        outside_penalty: Logit penalty subtracted outside the dilated box (`<= 0` disables box-prior gating).
-        nms_iou: Duplicate mask/box IoU threshold (`<= 0` disables NMS).
-        valid_hw: Optional `(vh, vw)` unpadded region height/width inside `mask_logits`.
-        boxes_normalized: Whether `boxes_xyxy` are normalized in `[0, 1]` relative to the letterbox canvas.
-
-    Returns:
-        `(gated_logits, keep_idx)` where `keep_idx` is a 1D `torch.long` tensor on `mask_logits.device`.
-    """
-    k = int(mask_logits.shape[0])
-    dev = mask_logits.device
-    if k == 0:
-        return mask_logits, torch.zeros((0,), dtype=torch.long, device=dev)
-
-    do_gate = float(outside_penalty) > 0.0
-    do_nms = float(nms_iou) > 0.0
-    if not do_gate and not do_nms:
-        return mask_logits, torch.arange(k, dtype=torch.long, device=dev)
-
-    hm, wm = int(mask_logits.shape[-2]), int(mask_logits.shape[-1])
-    b_t = torch.as_tensor(boxes_xyxy, dtype=torch.float32, device=dev).reshape(k, 4)
-    if boxes_normalized and not (max(hm, wm) > 2 and float(b_t.max().item()) > 1.5):
-        # Letterbox preprocessing always aligns top-left with longer side == square canvas side `S = max(H, W)`.
-        # Using `canvas_s = max(hm, wm, vh, vw)` maps `[0, 1]` letterbox boxes accurately on BOTH full `(S, S)`
-        # and cropped `(:vh, :vw)` mask grids with zero vertical/horizontal shift.
-        v_max = max(int(valid_hw[0]), int(valid_hw[1])) if valid_hw is not None else 0
-        canvas_s = float(max(hm, wm, v_max))
-        b_m = b_t * canvas_s
-    else:
-        b_m = b_t
-
-    logits = mask_logits
-    if do_gate:
-        xs = torch.arange(wm, device=dev, dtype=torch.float32).view(1, 1, wm) + 0.5
-        ys = torch.arange(hm, device=dev, dtype=torch.float32).view(1, hm, 1) + 0.5
-        x1 = b_m[:, 0].view(k, 1, 1)
-        y1 = b_m[:, 1].view(k, 1, 1)
-        x2 = b_m[:, 2].view(k, 1, 1)
-        y2 = b_m[:, 3].view(k, 1, 1)
-        bw = (x2 - x1).clamp(min=1.0)
-        bh = (y2 - y1).clamp(min=1.0)
-        dil = max(0.0, float(box_dilate))
-        in_box = (
-            (xs >= (x1 - dil * bw))
-            & (xs <= (x2 + dil * bw))
-            & (ys >= (y1 - dil * bh))
-            & (ys <= (y2 + dil * bh))
-        )
-        pen = logits.new_tensor(float(outside_penalty))
-        logits = torch.where(in_box, logits, logits - pen)
-
-    if not do_nms or k <= 1:
-        return logits, torch.arange(k, dtype=torch.long, device=dev)
-
-    vh = hm if valid_hw is None else max(1, min(hm, int(valid_hw[0])))
-    vw = wm if valid_hw is None else max(1, min(wm, int(valid_hw[1])))
-    m_flat = (logits[:, :vh, :vw] > 0.0).reshape(k, -1).float()
-    inter = m_flat @ m_flat.t()
-    areas = m_flat.sum(dim=1)
-    union = areas.unsqueeze(1) + areas.unsqueeze(0) - inter
-
-    ix1 = torch.maximum(b_m[:, None, 0], b_m[None, :, 0])
-    iy1 = torch.maximum(b_m[:, None, 1], b_m[None, :, 1])
-    ix2 = torch.minimum(b_m[:, None, 2], b_m[None, :, 2])
-    iy2 = torch.minimum(b_m[:, None, 3], b_m[None, :, 3])
-    b_inter = (ix2 - ix1).clamp(min=0.0) * (iy2 - iy1).clamp(min=0.0)
-    b_area = (b_m[:, 2] - b_m[:, 0]).clamp(min=0.0) * (b_m[:, 3] - b_m[:, 1]).clamp(min=0.0)
-    b_union = b_area.unsqueeze(1) + b_area.unsqueeze(0) - b_inter
-    box_ious = torch.where(b_union > 0.0, b_inter / b_union.clamp(min=1e-6), torch.zeros_like(b_inter))
-
-    ious = torch.where(union > 0.0, inter / union.clamp(min=1e-6), box_ious)
-    ious_cpu = ious.detach().cpu().numpy()
-    if scores is None:
-        order = np.arange(k, dtype=np.int64)
-    else:
-        sc_t = torch.as_tensor(scores, dtype=torch.float32, device=dev).reshape(k)
-        order = torch.argsort(sc_t, descending=True, stable=True).detach().cpu().numpy()
-    thr = float(nms_iou)
-    kept: list[int] = []
-    while order.size > 0:
-        i = int(order[0])
-        kept.append(i)
-        if order.size == 1:
-            break
-        rem = order[1:]
-        order = rem[ious_cpu[i, rem] <= thr]
-    keep_idx = torch.tensor(kept, dtype=torch.long, device=dev)
-    return logits[keep_idx], keep_idx
-
-
 class SAM3StudentPredictor:
     """5-mode research predictor for `SAM3StudentModel` on CUDA / MPS / CPU."""
 
-    def __init__(
-        self,
-        model: SAM3StudentModel,
-        tokenizer: Any,
-        device: str,
-        box_mask_gate: bool = False,
-        box_mask_dilate: float = 0.10,
-        box_mask_penalty: float = 4.0,
-        mask_nms_iou: float = 0.0,
-    ):
+    def __init__(self, model: SAM3StudentModel, tokenizer: Any, device: str):
         self.model = model
         self.tokenizer = tokenizer
         self._device = torch.device(device)
@@ -2106,10 +1787,6 @@ class SAM3StudentPredictor:
             if (is_cuda and cuda_supports_hw_bf16())
             else (torch.float16 if is_cuda else torch.float32)
         )
-        self.box_mask_gate = bool(box_mask_gate)
-        self.box_mask_dilate = float(box_mask_dilate)
-        self.box_mask_penalty = float(box_mask_penalty)
-        self.mask_nms_iou = float(mask_nms_iou)
         self._state: dict[str, Any] = {}
         self._text_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -2178,41 +1855,27 @@ class SAM3StudentPredictor:
         }
 
     def _get_shared_hr(self) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if not hasattr(self.model.neck, "encode_shared_highres"):
-            return None
-        if self._state["shared_hr"] is None:
+        if self.model.neck.shares_highres and self._state["shared_hr"] is None:
             with self._autocast():
-                self._state["shared_hr"] = self.model.neck.encode_shared_highres(
-                    self._state["bb"], self._state["p2_mid"]
-                )
+                self._state["shared_hr"] = self.model.neck.encode_shared_highres(self._state["bb"], self._state["p2_mid"])
         return self._state["shared_hr"]
 
     def _get_interactive_feats(self) -> tuple[torch.Tensor, list[torch.Tensor]]:
         if self._state["interactive_feats"] is None:
-            shared_hr = self._get_shared_hr()
+            hr = self._get_shared_hr()
             with self._autocast():
-                if shared_hr is not None:
-                    self._state["interactive_feats"] = self.model.neck.encode_interactive(
-                        self._state["bb"], self._state["p2_mid"], self._state["fpn2"], shared_hr=shared_hr
-                    )
-                else:
-                    self._state["interactive_feats"] = self.model.neck.encode_interactive(
-                        self._state["bb"], self._state["p2_mid"], self._state["fpn2"]
-                    )
+                self._state["interactive_feats"] = self.model.neck.encode_interactive(
+                    self._state["bb"], self._state["p2_mid"], self._state["fpn2"], shared_hr=hr
+                )
         return self._state["interactive_feats"]
 
     def _get_concept_fpn(self) -> list[torch.Tensor]:
         if self._state["concept_fpn"] is None:
-            shared_hr = self._get_shared_hr()
+            hr = self._get_shared_hr()
             with self._autocast():
-                if shared_hr is not None:
-                    self._state["concept_fpn"] = self.model.neck.encode_concept(
-                        self._state["bb"], self._state["p2_mid"], self._state["fpn2"], shared_hr=shared_hr
-                    )
-                else:
-                    self._state["concept_fpn"] = self.model.neck.encode_concept(
-                        self._state["bb"], self._state["p2_mid"], self._state["fpn2"]
-                    )
+                self._state["concept_fpn"] = self.model.neck.encode_concept(
+                    self._state["bb"], self._state["p2_mid"], self._state["fpn2"], shared_hr=hr
+                )
         return self._state["concept_fpn"]
 
     @torch.inference_mode()
@@ -2236,8 +1899,7 @@ class SAM3StudentPredictor:
         emb2, hr_feats = self._get_interactive_feats()
         with self._autocast():
             m, iou = self.model.decode_interactive(
-                emb2, hr_feats,
-                points=(pt_t, lb_t), mask_input=mask_input, multimask_output=multimask_output,
+                emb2, hr_feats, points=(pt_t, lb_t), mask_input=mask_input, multimask_output=multimask_output
             )
         best = int(iou[0].argmax().item()) if multimask_output else 0
         mask_np = unpad_mask_logits(m[0, best : best + 1], nh, nw, oh, ow, img_size=self.model.img_size)[0]
@@ -2254,8 +1916,7 @@ class SAM3StudentPredictor:
         emb2, hr_feats = self._get_interactive_feats()
         with self._autocast():
             m, iou = self.model.decode_interactive(
-                emb2, hr_feats,
-                boxes=torch.from_numpy(b).unsqueeze(0).to(self.device), multimask_output=multimask_output,
+                emb2, hr_feats, boxes=torch.from_numpy(b).unsqueeze(0).to(self.device), multimask_output=multimask_output
             )
         best = int(iou[0].argmax().item()) if multimask_output else 0
         mask_np = unpad_mask_logits(m[0, best : best + 1], nh, nw, oh, ow, img_size=self.model.img_size)[0]
@@ -2270,7 +1931,6 @@ class SAM3StudentPredictor:
         pres, _, probs, boxes_n = unpack_grounding_outputs(out)
         nh, nw = self._state["lb_hw"]
         oh, ow = self._state["orig_hw"]
-        s_f = float(self.model.img_size)
         pos_p = [bi for bi in range(probs.shape[0]) if bool((probs[bi] > threshold).any().item())]
         seg_by_bi: dict[int, torch.Tensor] = {}
         if pos_p:
@@ -2295,33 +1955,14 @@ class SAM3StudentPredictor:
             k_idx = torch.nonzero(probs[bi] > threshold, as_tuple=False).squeeze(-1)
             if len(k_idx) > max_inst:
                 k_idx = k_idx[torch.topk(probs[bi, k_idx], max_inst).indices]
-            logits_k = seg_by_bi[bi][k_idx]
-            boxes_k = boxes_n[bi, k_idx]
-            scores_k = probs[bi, k_idx]
-            if self.box_mask_gate or self.mask_nms_iou > 0.0:
-                hm, wm = int(logits_k.shape[-2]), int(logits_k.shape[-1])
-                vh_m = max(1, min(hm, int(round(nh * hm / s_f))))
-                vw_m = max(1, min(wm, int(round(nw * wm / s_f))))
-                logits_k, keep_k = apply_box_prior_and_nms(
-                    logits_k,
-                    boxes_k,
-                    scores_k,
-                    box_dilate=self.box_mask_dilate,
-                    outside_penalty=self.box_mask_penalty if self.box_mask_gate else 0.0,
-                    nms_iou=self.mask_nms_iou,
-                    valid_hw=(vh_m, vw_m),
-                    boxes_normalized=True,
-                )
-                boxes_k = boxes_k[keep_k]
-                scores_k = scores_k[keep_k]
-            masks_np = unpad_mask_logits(logits_k, nh, nw, oh, ow, img_size=self.model.img_size)
+            masks_np = unpad_mask_logits(seg_by_bi[bi][k_idx], nh, nw, oh, ow, img_size=self.model.img_size)
             results.append({
                 "present": True,
                 "presence_score": float(pres[bi].item()),
                 "masks": masks_np,
                 "union_mask": masks_np.any(axis=0),
-                "boxes": boxes_lb_to_orig_xyxy(boxes_k, nh, nw, oh, ow, img_size=self.model.img_size),
-                "scores": scores_k.float().cpu().numpy(),
+                "boxes": boxes_lb_to_orig_xyxy(boxes_n[bi, k_idx], nh, nw, oh, ow, img_size=self.model.img_size),
+                "scores": probs[bi, k_idx].float().cpu().numpy(),
             })
         return results
 
