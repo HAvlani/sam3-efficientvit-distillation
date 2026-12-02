@@ -1,6 +1,6 @@
-"""Clean 3-Phase Distillation Pipeline for `SAM3StudentModel` (`--phase pyramid | grounding | interactive`).
+"""Clean Zero-Label 3-Phase Distillation Pipeline for `SAM3StudentModel` (`--phase pyramid | grounding | interactive`).
 
-Re-evaluated distillation scheme:
+100% Zero Human Labels — trained strictly on unlabeled RGB images + frozen SAM 3 teacher predictions:
   1. `pyramid` (Batched Dual-Pyramid KD, `bs=8..32`):
      - Aligns `[fpn0, fpn1, fpn2]` to SAM 3 `backbone_fpn` AND `[hr0, hr1, emb2]` to `sam2_backbone_out`
        with vectorized letterbox-weighted KD (`pad_weight=0.25` on global-attention `56^2` maps `fpn2`/`emb2`
@@ -9,19 +9,18 @@ Re-evaluated distillation scheme:
        + Cosine + Raw MSE + `0.5x` Spatial Gradient loss.
      - Copies pretrained SAM 3 `6E/6D` DETR, `SequenceGeometryEncoder`, `dot_prod_scoring`,
        `UniversalSegmentationHead` (`2.30M`), `PromptEncoder`, and `MaskDecoder` directly from `sam3.pt`.
-  2. `grounding` (Vectorized Batched Cliff-Free Grounding + `F_fused` + `UniversalSegmentationHead` KD):
-     - Freezes `BatchNorm2d` running stats (`set_freeze_bn(True)`) to eliminate small-batch BN jitter,
-       and applies differential LR (`0.4x` pretrained trunk vs `1.0x` neck).
-     - Vectorizes `B` images x `M` prompts (`B*M` prompt-image pairs/step) in ONE batched teacher & student pass.
-     - Cliff-free objective: `T=1,2` logit KD on `presence_logit_dec`, smooth probability-weighted top-`K`
-       Hungarian matching down to `joint_t > 0.12`, multi-layer decoder query alignment (`hs_all[-2:]`),
-       letterbox-weighted `F_fused` KD (`pad_weight=0.25`), and strictly valid-region `UniversalSegmentationHead`
-       `instance_embeds` + `pred_masks` + `semantic_seg` distillation.
-  3. `interactive` (Pure Interactive `MaskDecoder` KD, `0.00%` Grounding Drift):
+  2. `grounding` (Zero-Label Open-Vocab Teacher-Scored Grounding + `F_fused` + `UniversalSegmentationHead` KD):
+     - Samples candidate phrases from a standalone open-vocabulary concept list (`--vocab_file` or built-in
+       curated object/part/attribute bank — zero human annotation JSON reads!) and scores/selects high-value
+       teacher positives + hard negatives per unlabeled image directly with the SAM 3 teacher.
+     - Vectorizes `B` images x `M` selected prompts in ONE batched student pass (`T=1,2` logit KD on
+       `presence_logit_dec`, smooth probability-weighted top-`K` Hungarian matching down to `joint_t > 0.12`,
+       multi-layer decoder query alignment, `F_fused` KD, and IoU-gated `UniversalSegmentationHead` KD).
+  3. `interactive` (Zero-Label Pure Interactive `MaskDecoder` KD, `0.00%` Grounding Drift):
      - Freezes `trunk`, `encode_p2`, concept-only neck heads, `grounding_head`, and `text_encoder`.
-     - Trains only interactive neck heads, `PromptEncoder`, and `MaskDecoder` (`dynamic_multimask_via_stability=False`
-       by default for letterbox stability) on `1/2/3-click` DT corrective rollouts + `box` (`multimask_output=False` & `True`)
-       across `train2017` + `HQSeg-Train`.
+     - Generates candidate instance/part masks and boxes purely from automatic SAM 3 teacher point-grid
+       proposals (`ti > 0.86`, area `>= 16`) on raw unlabeled `train2017` + `HQSeg` RGB images, and supervises
+       `1/2/3-click` DT corrective rollouts + `box` (`multimask_output=False` & `True`) strictly from teacher masks.
 """
 from __future__ import annotations
 
@@ -34,7 +33,6 @@ import random
 import re
 import time
 import zipfile
-from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -46,14 +44,294 @@ from PIL import Image
 from scipy.optimize import linear_sum_assignment
 from torch.utils.data import DataLoader, Dataset
 
-from datasets_zip import HQSegZipDataset, LazyZipReader, index_hqseg_zip_splits
+from datasets_zip import LazyZipReader
 import model as model_mod
 from model import AUTO_DATA_DIR, AUTO_REPOS_DIR, SAM3StudentModel, build_sam3_tokenizer, letterbox_rgb, preprocess_letterbox
 from models_wrapper import ensure_repo_paths
-from train_text_encoder import COLORS, OPEN_VOCAB_PHRASES, build_lr_lambda
+from train_text_encoder import COLORS, MATERIALS, build_lr_lambda, is_leaked
 from unified_student import reset_leaked_cuda_autocast
 from v2_train_mask_decoder import _sample_dt_peak, compute_actual_iou, sample_error_click, valid_dice_only, valid_mask_loss
-from v2_train_stage2b_functional import MATERIALS, PARTS_BY_SUPERCAT, extract_caption_phrases
+
+
+ZERO_LABEL_ANCHOR_CONCEPTS: tuple[str, ...] = (
+    "person", "man", "woman", "child", "car", "truck", "bus", "bicycle", "motorcycle",
+    "chair", "table", "couch", "bed", "bottle", "cup", "bowl", "plate", "glass",
+    "window", "door", "wall", "floor", "ceiling", "building", "house", "road", "sidewalk",
+    "tree", "plant", "grass", "sky", "cloud", "water", "light", "lamp", "sign", "pole",
+    "fence", "bag", "backpack", "shirt", "jacket", "pants", "shoes", "hat", "hand", "face", "hair",
+)
+
+ZERO_LABEL_OBJECT_CONCEPTS: tuple[str, ...] = (
+    "dog", "cat", "bird", "horse", "cow", "sheep", "elephant", "bear", "zebra", "giraffe",
+    "duck", "goose", "fish", "butterfly", "insect", "train", "airplane", "boat", "ship", "helicopter",
+    "skateboard", "surfboard", "snowboard", "skis", "stroller", "wheelchair", "tractor", "trailer", "van",
+    "bench", "desk", "cabinet", "shelf", "bookshelf", "drawer", "wardrobe", "nightstand", "stool", "armchair",
+    "pillow", "cushion", "blanket", "curtain", "blinds", "rug", "carpet", "mirror", "clock", "vase",
+    "potted plant", "flower", "painting", "picture frame", "poster", "television", "computer monitor", "laptop",
+    "keyboard", "computer mouse", "cell phone", "camera", "remote control", "microphone", "speaker", "headphones",
+    "book", "notebook", "newspaper", "magazine", "box", "cardboard box", "basket", "bucket", "trash can",
+    "suitcase", "handbag", "umbrella", "wallet", "helmet", "sunglasses", "tie", "scarf", "gloves", "belt",
+    "watch", "fork", "knife", "spoon", "tray", "cutting board", "pot", "pan", "kettle", "toaster",
+    "microwave", "oven", "refrigerator", "sink", "faucet", "towel", "soap dispenser", "toothbrush",
+    "apple", "banana", "orange", "strawberry", "lemon", "broccoli", "carrot", "tomato", "pizza", "sandwich",
+    "burger", "hot dog", "cake", "donut", "bread", "cheese", "egg", "coffee mug", "wine glass",
+    "traffic light", "stop sign", "street sign", "fire hydrant", "parking meter", "street lamp", "traffic cone",
+    "bridge", "tower", "statue", "fountain", "tent", "flag", "balloon", "kite", "sports ball",
+    "tennis racket", "baseball bat", "baseball glove", "frisbee", "guitar", "piano", "drum", "scissors",
+    "teddy bear", "toy", "candle", "lantern", "ladder", "rope", "chain", "pipe", "wire", "rock", "mountain", "sand", "snow",
+)
+
+ZERO_LABEL_PART_CONCEPTS: tuple[str, ...] = (
+    "wheel", "car wheel", "bicycle wheel", "tire", "windshield", "car door", "car window", "car roof",
+    "car bumper", "side mirror", "license plate", "steering wheel", "taillight", "bicycle frame",
+    "bicycle seat", "bicycle handlebar", "person head", "person arm", "person leg", "person foot",
+    "shirt sleeve", "jacket collar", "shoe sole", "pocket", "strap", "handle", "bag strap", "door handle",
+    "cup handle", "chair back", "chair leg", "table leg", "tabletop", "bottle cap", "bottle label", "lid",
+    "spout", "dog ear", "dog tail", "cat ear", "cat tail", "bird wing", "bird beak", "horse leg",
+    "tree trunk", "leaf", "flower petal", "house roof", "house window", "stone bridge", "train track",
+)
+
+ZERO_LABEL_ATTR_CONCEPTS: tuple[str, ...] = (
+    "red car", "white car", "black car", "silver car", "blue car", "wooden table", "wooden chair",
+    "wooden door", "wooden fence", "metal fence", "metal gate", "glass window", "glass bottle",
+    "glass table", "plastic bottle", "plastic chair", "leather bag", "leather couch", "ceramic bowl",
+    "ceramic plate", "stone wall", "paved road", "tall building", "small dog", "black dog", "brown horse",
+    "white plate", "black shoes", "blue jacket", "red shirt", "black shirt", "open door", "closed window",
+    "parked car", "walking person", "red object", "white object", "black object", "wooden object", "metal object",
+)
+
+ZERO_LABEL_PARTS_SHORT: tuple[str, ...] = (
+    "wheel", "handle", "door", "window", "leg", "head", "ear", "tail", "wing", "roof", "lid", "strap", "edge", "top",
+)
+
+DEFAULT_ZERO_LABEL_VOCAB: tuple[str, ...] = tuple(
+    p
+    for p in dict.fromkeys(
+        (*ZERO_LABEL_ANCHOR_CONCEPTS, *ZERO_LABEL_OBJECT_CONCEPTS, *ZERO_LABEL_PART_CONCEPTS, *ZERO_LABEL_ATTR_CONCEPTS)
+    )
+    if not is_leaked(p)
+)
+
+
+def load_zero_label_vocab(vocab_file: str | Path = "") -> dict[str, list[str]]:
+    """Load standalone open-vocabulary concept lists from `--vocab_file` (`.json`/`.txt`) or curated built-ins."""
+    vf = str(vocab_file).strip()
+    if vf:
+        p = Path(vf)
+        if not p.exists():
+            raise FileNotFoundError(f"Missing --vocab_file: {p}")
+        if p.suffix.lower() == ".json":
+            raw = json.loads(p.read_text())
+            if isinstance(raw, dict):
+                seq = raw.get("phrases") or raw.get("concepts") or raw.get("vocab") or []
+            elif isinstance(raw, list):
+                seq = raw
+            else:
+                raise ValueError(f"Unsupported JSON format in {p}")
+            phrases = [str(x).strip().lower() for x in seq if str(x).strip()]
+        else:
+            phrases = [
+                ln.strip().lower()
+                for ln in p.read_text().splitlines()
+                if ln.strip() and not ln.lstrip().startswith("#")
+            ]
+        clean = [ph for ph in dict.fromkeys(phrases) if len(ph) >= 2 and not is_leaked(ph)]
+        if not clean:
+            raise ValueError(f"No valid leak-free concept phrases found in {p}")
+        return {"custom": clean, "all": clean}
+
+    return {
+        "anchor": [p for p in ZERO_LABEL_ANCHOR_CONCEPTS if not is_leaked(p)],
+        "object": [p for p in ZERO_LABEL_OBJECT_CONCEPTS if not is_leaked(p)],
+        "part": [p for p in ZERO_LABEL_PART_CONCEPTS if not is_leaked(p)],
+        "attr": [p for p in ZERO_LABEL_ATTR_CONCEPTS if not is_leaked(p)],
+        "all": list(DEFAULT_ZERO_LABEL_VOCAB),
+    }
+
+
+def sample_zero_label_candidates(
+    vocab: dict[str, list[str]],
+    rng: random.Random,
+    k_pool: int,
+    known_pos: list[str] | None = None,
+) -> list[str]:
+    """Sample `k_pool` diverse open-vocab candidate phrases per unlabeled image (zero human labels)."""
+    k_eff = max(1, int(k_pool))
+    out: list[str] = []
+    seen: set[str] = set()
+    hard_mods = tuple(COLORS[:10]) + tuple(MATERIALS[:8])
+
+    def _push(ph: str) -> None:
+        s = ph.strip().lower()
+        if s and s not in seen and not is_leaked(s):
+            seen.add(s)
+            out.append(s)
+
+    if known_pos:
+        pos_shuf = list(dict.fromkeys(known_pos))
+        rng.shuffle(pos_shuf)
+        for kp in pos_shuf[: min(2, max(1, k_eff // 3))]:
+            _push(kp)
+        base_nouns = [kp for kp in pos_shuf if " " not in kp] or pos_shuf
+        base = rng.choice(base_nouns)
+        for _ in range(4):
+            cand_attr = f"{rng.choice(hard_mods)} {base}"
+            if not is_leaked(cand_attr):
+                _push(cand_attr)
+                break
+        if " " not in base and len(out) < k_eff:
+            for _ in range(4):
+                cand_part = f"{base} {rng.choice(ZERO_LABEL_PARTS_SHORT)}"
+                if not is_leaked(cand_part):
+                    _push(cand_part)
+                    break
+
+    if "custom" in vocab:
+        pool = vocab["custom"]
+        if len(pool) <= k_eff - len(out):
+            for ph in pool:
+                _push(ph)
+        else:
+            for ph in rng.sample(pool, k=min(len(pool), k_eff - len(out) + 2)):
+                if len(out) >= k_eff:
+                    break
+                _push(ph)
+    else:
+        anc, obj, prt, atr = vocab["anchor"], vocab["object"], vocab["part"], vocab["attr"]
+        n_anc = max(1, round(0.38 * k_eff))
+        n_obj = max(1, round(0.37 * k_eff))
+        n_prt = max(1, k_eff // 6) if k_eff >= 4 else 0
+        for pool, cnt in ((anc, n_anc), (obj, n_obj), (prt, n_prt), (atr, k_eff)):
+            if len(out) >= k_eff or cnt <= 0 or not pool:
+                continue
+            for ph in rng.sample(pool, k=min(len(pool), cnt + 1)):
+                if len(out) >= k_eff:
+                    break
+                _push(ph)
+
+    all_pool = vocab["all"]
+    while len(out) < min(k_eff, len(all_pool)):
+        _push(rng.choice(all_pool))
+    return out[:k_eff]
+
+
+def select_prompts_from_teacher_scores(
+    cand_phrases: list[str],
+    pres_probs: np.ndarray | list[float],
+    max_joint_probs: np.ndarray | list[float],
+    m_select: int,
+    pos_joint_thr: float = 0.12,
+    strong_pos_thr: float = 0.30,
+    neg_pres_thr: float = 0.12,
+) -> tuple[list[int], list[str], list[str]]:
+    """Select `m_select` prompts per image from SAM 3 teacher scores (verified positives + hardest negatives)."""
+    m_eff = max(1, int(m_select))
+    uniq_idx: list[int] = []
+    seen_p: set[str] = set()
+    for i, ph in enumerate(cand_phrases):
+        if ph not in seen_p:
+            seen_p.add(ph)
+            uniq_idx.append(i)
+
+    pres_arr = np.asarray(pres_probs, dtype=np.float32)
+    joint_arr = np.asarray(max_joint_probs, dtype=np.float32)
+
+    pos_idx = [i for i in uniq_idx if float(pres_arr[i]) > pos_joint_thr and float(joint_arr[i]) > pos_joint_thr]
+    pos_idx.sort(
+        key=lambda i: (
+            1 if float(joint_arr[i]) >= strong_pos_thr else 0,
+            float(joint_arr[i]) + (0.04 if (" " in cand_phrases[i] and float(joint_arr[i]) >= strong_pos_thr) else 0.0),
+        ),
+        reverse=True,
+    )
+    strong_pos = [cand_phrases[i] for i in pos_idx if float(joint_arr[i]) >= strong_pos_thr]
+
+    if len(uniq_idx) <= m_eff:
+        return uniq_idx, [cand_phrases[i] for i in uniq_idx], strong_pos
+
+    neg_idx = [i for i in uniq_idx if float(pres_arr[i]) < neg_pres_thr and i not in pos_idx]
+    neg_idx.sort(key=lambda i: max(float(pres_arr[i]), float(joint_arr[i])), reverse=True)
+    pos_neg_set = set(pos_idx) | set(neg_idx)
+    ambig_idx = [i for i in uniq_idx if i not in pos_neg_set]
+    ambig_idx.sort(key=lambda i: float(joint_arr[i]), reverse=True)
+
+    reserve_neg = 1 if (m_eff >= 2 and len(neg_idx) > 0) else 0
+    max_pos = max(1, m_eff - reserve_neg)
+    chosen: list[int] = list(pos_idx[:max_pos])
+    for pool in (neg_idx, pos_idx[max_pos:], ambig_idx):
+        for i in pool:
+            if len(chosen) >= m_eff:
+                break
+            chosen.append(i)
+    return chosen[:m_eff], [cand_phrases[i] for i in chosen[:m_eff]], strong_pos
+
+
+def list_unlabeled_zip_images(zip_path: str | Path) -> list[str]:
+    """List RGB image members directly from a `.zip` archive without opening any annotation files."""
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        return sorted(
+            n
+            for n in zf.namelist()
+            if not n.endswith("/")
+            and "__MACOSX" not in n
+            and not Path(n).name.startswith("._")
+            and n.lower().endswith((".jpg", ".jpeg", ".png"))
+        )
+
+
+def list_unlabeled_hqseg_train_images(
+    dis_zip_path: str | Path,
+    thin_zip_path: str | Path,
+) -> list[tuple[str, str]]:
+    """Index raw train-split RGB image members `(zip_path, img_member)` from HQSeg archives (zero mask files)."""
+    items: list[tuple[str, str]] = []
+    if os.path.exists(dis_zip_path):
+        zp = str(dis_zip_path)
+        with zipfile.ZipFile(zp, "r") as zf:
+            for n in sorted(zf.namelist()):
+                low = n.lower()
+                if (
+                    not n.endswith("/")
+                    and "__MACOSX" not in n
+                    and "DIS-TR/" in n
+                    and "/im/" in low
+                    and low.endswith((".jpg", ".jpeg", ".png"))
+                ):
+                    items.append((zp, n))
+
+    if os.path.exists(thin_zip_path):
+        zp = str(thin_zip_path)
+        with zipfile.ZipFile(zp, "r") as zf:
+            for n in sorted(zf.namelist()):
+                low = n.lower()
+                if n.endswith("/") or "__MACOSX" in n or not low.endswith((".jpg", ".jpeg", ".png")):
+                    continue
+                if ("HRSOD/" in n and "/images/" in low) or ("ThinObject5K/" in n and "/images_train/" in low):
+                    items.append((zp, n))
+    return items
+
+
+class UnlabeledMultiZipDataset(Dataset):
+    """PID-safe raw RGB loader over `(zip_path, img_member)` pairs (zero mask files opened)."""
+
+    def __init__(self, items: list[tuple[str, str]]):
+        self.items = items
+        self._readers: dict[tuple[int, str], LazyZipReader] = {}
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        zp, img_m = self.items[idx]
+        rk = (os.getpid(), zp)
+        reader = self._readers.get(rk)
+        if reader is None:
+            reader = LazyZipReader(zp)
+            self._readers[rk] = reader
+        return {
+            "id": f"{Path(zp).stem}:{img_m}",
+            "image": reader.read_rgb(img_m),
+        }
 
 
 def _amp_ctx(device: str, amp_dtype: torch.dtype):
@@ -273,6 +551,7 @@ class TeacherTrunkCache:
         self.cache_dir = Path(cache_dir) if str(cache_dir).strip() else None
         self.enabled = bool(self.cache_dir is not None and self.cache_dir.exists())
         self.shard_map: dict[str, tuple[str, str]] = {}
+        self._loose_keys: set[str] = set()
         self._readers: dict[tuple[int, str], LazyZipReader] = {}
         if self.enabled and self.cache_dir is not None:
             idx_p = self.cache_dir / "index.json"
@@ -280,6 +559,11 @@ class TeacherTrunkCache:
                 self._merge_manifest(json.loads(idx_p.read_text()))
             for mp in sorted(self.cache_dir.glob("manifest_r*.json")):
                 self._merge_manifest(json.loads(mp.read_text()))
+            if not self.shard_map:
+                for p in self.cache_dir.glob("*.pt"):
+                    self._loose_keys.add(p.stem)
+                for p in self.cache_dir.glob("*.npy"):
+                    self._loose_keys.add(p.stem)
 
     def _merge_manifest(self, data: dict[str, Any]) -> None:
         entries = data.get("entries", data)
@@ -288,6 +572,13 @@ class TeacherTrunkCache:
                 self.shard_map[str(k)] = (str(val[0]), str(val[1]))
             elif isinstance(val, str):
                 self.shard_map[str(k)] = (val, f"{k}.npy")
+
+    def has(self, item_id: str) -> bool:
+        """Lustre-safe O(1) check whether `item_id` is indexed in this cache (zero per-item `stat()` RPCs)."""
+        if not self.enabled:
+            return False
+        key = teacher_cache_key(item_id)
+        return (key in self.shard_map) or (key in self._loose_keys)
 
     def _get_shard_reader(self, shard_name: str) -> LazyZipReader:
         assert self.cache_dir is not None
@@ -392,6 +683,26 @@ def _collate_cache_build(batch: list[tuple[str, torch.Tensor]]) -> tuple[list[st
     return list(keys), torch.stack(x_t, dim=0)
 
 
+def select_unlabeled_images_with_cache(
+    imgs: list[str],
+    teacher_cache: TeacherTrunkCache | None = None,
+    seed: int = 42,
+    min_cached_pool: int = 128,
+) -> list[str]:
+    """Deterministically shuffle unlabeled `imgs`, prioritizing pre-cached entries when `teacher_cache` is active."""
+    shuf = list(imgs)
+    random.Random(seed).shuffle(shuf)
+    if teacher_cache is None or not teacher_cache.enabled:
+        return shuf
+    cached = [p for p in shuf if teacher_cache.has(p)]
+    if not cached:
+        return shuf
+    if len(cached) >= min_cached_pool:
+        return cached
+    cached_set = set(cached)
+    return cached + [p for p in shuf if p not in cached_set]
+
+
 def build_teacher_cache(
     args: argparse.Namespace,
     sam3: torch.nn.Module,
@@ -408,13 +719,7 @@ def build_teacher_cache(
     existing = TeacherTrunkCache(cache_dir)
 
     coco_zip = data_dir / "datasets" / "train2017.zip"
-    coco_json = data_dir / "datasets" / "annotations" / "instances_train2017.json"
-    if coco_json.exists():
-        coco_tr = json.loads(coco_json.read_text())
-        rel_imgs = [f"train2017/{im['file_name']}" for im in coco_tr["images"]]
-    else:
-        with zipfile.ZipFile(coco_zip, "r") as zf:
-            rel_imgs = sorted(n for n in zf.namelist() if n.lower().endswith((".jpg", ".jpeg", ".png")))
+    rel_imgs = list_unlabeled_zip_images(coco_zip)
     random.Random(42).shuffle(rel_imgs)
     if args.cache_max_images > 0:
         rel_imgs = rel_imgs[: args.cache_max_images]
@@ -423,7 +728,7 @@ def build_teacher_cache(
     seen_keys: set[str] = set()
     for rel_p in rel_imgs:
         k = teacher_cache_key(rel_p)
-        if k not in seen_keys and k not in existing.shard_map and not (cache_dir / f"{k}.pt").exists():
+        if k not in seen_keys and not existing.has(rel_p):
             seen_keys.add(k)
             all_items.append((str(coco_zip), rel_p, k))
 
@@ -636,6 +941,7 @@ def _collate_grounding(batch: list[tuple[Any, ...]]) -> dict[str, Any]:
         "hw56": list(hw56),
         "hw112": list(hw112),
         "hw224": list(hw224),
+        "cand_ps": [list(cp) for cp in cand_ps],
         "flat_phrases": flat_phrases,
         "flat_img_ids": flat_img_ids,
     }
@@ -1482,13 +1788,15 @@ def run_phase_pyramid(
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, build_lr_lambda(warmup_steps=min(200, max(20, args.steps // 10)), total_steps=args.steps))
 
-    coco_tr = json.loads((data_dir / "datasets" / "annotations" / "instances_train2017.json").read_text())
-    imgs = [f"train2017/{im['file_name']}" for im in coco_tr["images"]]
-    random.Random(42).shuffle(imgs)
-
     bs = args.batch_size
     teacher_res = int(getattr(proc, "resolution", 1008))
     zip_path = data_dir / "datasets" / "train2017.zip"
+    tcache_dir = getattr(args, "teacher_cache_dir", "")
+    imgs = select_unlabeled_images_with_cache(
+        list_unlabeled_zip_images(zip_path),
+        TeacherTrunkCache(tcache_dir),
+        seed=42,
+    )
     ds = PyramidZipDataset(
         zip_path=zip_path,
         imgs=imgs,
@@ -1498,7 +1806,7 @@ def run_phase_pyramid(
         teacher_resolution=teacher_res,
         rank=rank,
         world_size=world_size,
-        teacher_cache_dir=getattr(args, "teacher_cache_dir", ""),
+        teacher_cache_dir=tcache_dir,
     )
     loader = _make_dataloader(ds, batch_size=bs, num_workers=args.num_workers, device=device, collate_fn=_collate_pyramid)
     bn_cal_loader = (
@@ -1669,6 +1977,141 @@ def _configure_grounding_trainable(
     return opt, all_trainable, readout_params, readout_init
 
 
+def score_and_select_teacher_grounding(
+    sam3: Any,
+    bb_out: dict[str, Any],
+    cand_ps: list[list[str]],
+    encode_phrases_fn,
+    m_per_img: int,
+    device: str,
+    pos_memory: dict[str, list[str]] | None = None,
+    img_keys: list[str] | None = None,
+    max_chunk_prompts: int = 32,
+) -> dict[str, Any]:
+    """Score candidate zero-label phrases per image with `sam3` and slice down to `m_per_img` selected prompts."""
+    from sam3.model.box_ops import box_cxcywh_to_xyxy
+    from sam3.model.data_misc import FindStage
+
+    b_sz = len(cand_ps)
+    img_chunks: list[list[int]] = []
+    cur_chunk: list[int] = []
+    cur_n = 0
+    cap = max(1, int(max_chunk_prompts))
+    for bi in range(b_sz):
+        ki = max(1, len(cand_ps[bi]))
+        if cur_chunk and (cur_n + ki > cap):
+            img_chunks.append(cur_chunk)
+            cur_chunk = []
+            cur_n = 0
+        cur_chunk.append(bi)
+        cur_n += ki
+    if cur_chunk:
+        img_chunks.append(cur_chunk)
+
+    sel_phrases_all: list[str] = []
+    sel_img_ids_all: list[int] = []
+    slf_parts, slm_parts = [], []
+    z_pres_parts, z_cond_parts, bx_parts, pb_parts = [], [], [], []
+    hs_parts, enc_hs_parts, pae_parts, pm_parts = [], [], [], []
+
+    for chunk_b in img_chunks:
+        c_phrases: list[str] = []
+        c_img_ids: list[int] = []
+        c_spans: list[tuple[int, int, int]] = []
+        for bi in chunk_b:
+            s_off = len(c_phrases)
+            cp_i = cand_ps[bi]
+            c_phrases.extend(cp_i)
+            c_img_ids.extend([bi] * len(cp_i))
+            c_spans.append((bi, s_off, len(c_phrases)))
+
+        n_c = len(c_phrases)
+        c_img_ids_t = torch.tensor(c_img_ids, dtype=torch.long, device=device)
+        tlf_c, tlm_c, slf_c, slm_c = encode_phrases_fn(c_phrases)
+
+        find_c = FindStage(
+            img_ids=c_img_ids_t,
+            text_ids=torch.arange(n_c, dtype=torch.long, device=device),
+            input_boxes=None, input_boxes_mask=None, input_boxes_label=None,
+            input_points=None, input_points_mask=None,
+        )
+        bb_c = {**bb_out, "language_features": tlf_c, "language_mask": tlm_c}
+        pt_c, pm_c, bb_c = sam3._encode_prompt(bb_c, find_c, sam3._get_dummy_prompt(num_prompts=n_c))
+        bb_c, enc_c, _ = sam3._run_encoder(bb_c, find_c, pt_c, pm_c)
+        out_c = {"encoder_hidden_states": enc_c["encoder_hidden_states"]}
+        out_c, hs_c_all = sam3._run_decoder(
+            memory=enc_c["encoder_hidden_states"], pos_embed=enc_c["pos_embed"], src_mask=enc_c["padding_mask"],
+            out=out_c, prompt=pt_c, prompt_mask=pm_c, encoder_out=enc_c,
+        )
+
+        z_pres_c = out_c["presence_logit_dec"].float()[:, 0]
+        z_cond_c = out_c["pred_logits"].float().squeeze(-1)
+        pb_c = out_c["pred_boxes"].float()
+        bx_c = (out_c["pred_boxes_xyxy"].float() if "pred_boxes_xyxy" in out_c else box_cxcywh_to_xyxy(pb_c)).clamp(0.0, 1.0)
+
+        pres_p = z_pres_c.sigmoid()
+        joint_max = (pres_p.unsqueeze(1) * z_cond_c.sigmoid()).max(dim=1).values
+        scores_np = torch.stack([pres_p, joint_max], dim=1).detach().cpu().numpy()
+
+        sel_c_idx: list[int] = []
+        for bi, s_off, e_off in c_spans:
+            sel_rel, sel_p, strong_pos = select_prompts_from_teacher_scores(
+                cand_ps[bi],
+                scores_np[s_off:e_off, 0],
+                scores_np[s_off:e_off, 1],
+                m_select=m_per_img,
+            )
+            if pos_memory is not None and img_keys is not None and strong_pos:
+                if len(pos_memory) > 16384 and img_keys[bi] not in pos_memory:
+                    pos_memory.clear()
+                prev_pos = pos_memory.get(img_keys[bi], [])
+                pos_memory[img_keys[bi]] = list(dict.fromkeys([*strong_pos, *prev_pos]))[:12]
+
+            for r in sel_rel:
+                sel_c_idx.append(s_off + r)
+            sel_phrases_all.extend(sel_p)
+            sel_img_ids_all.extend([bi] * len(sel_p))
+
+        idx_t = torch.tensor(sel_c_idx, dtype=torch.long, device=device)
+        slf_parts.append(slf_c[:, idx_t])
+        slm_parts.append(slm_c[idx_t])
+        z_pres_parts.append(z_pres_c[idx_t])
+        z_cond_parts.append(z_cond_c[idx_t])
+        bx_parts.append(bx_c[idx_t])
+        pb_parts.append(pb_c[idx_t])
+        hs_parts.append(hs_c_all[:, idx_t])
+        enc_hs_parts.append(enc_c["encoder_hidden_states"][:, idx_t])
+        pae_parts.append(enc_c["prompt_after_enc"][:, idx_t])
+        pm_parts.append(pm_c[idx_t])
+
+    def _cat(parts: list[torch.Tensor], dim: int) -> torch.Tensor:
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=dim)
+
+    hs_t_all = _cat(hs_parts, dim=1)
+    enc_hs_t = _cat(enc_hs_parts, dim=1)
+    t_h, t_w = bb_out["backbone_fpn"][-1].shape[-2:]
+    n_sel = len(sel_phrases_all)
+    t_fused = enc_hs_t[: t_h * t_w].permute(1, 2, 0).reshape(n_sel, -1, t_h, t_w)
+
+    return {
+        "flat_phrases": sel_phrases_all,
+        "flat_img_ids": sel_img_ids_all,
+        "img_ids_t": torch.tensor(sel_img_ids_all, dtype=torch.long, device=device),
+        "slf_b": _cat(slf_parts, dim=1),
+        "slm_b": _cat(slm_parts, dim=0),
+        "z_pres_t": _cat(z_pres_parts, dim=0),
+        "z_cond_t": _cat(z_cond_parts, dim=0),
+        "bx_t": _cat(bx_parts, dim=0),
+        "pred_boxes_t": _cat(pb_parts, dim=0),
+        "hs_t_all": hs_t_all,
+        "hs_t_top2": hs_t_all[-2:].float(),
+        "enc_hs_t": enc_hs_t,
+        "prompt_after_enc_t": _cat(pae_parts, dim=1),
+        "pm_t": _cat(pm_parts, dim=0),
+        "t_fused": t_fused,
+    }
+
+
 def run_phase_grounding(
     args: argparse.Namespace,
     model: SAM3StudentModel,
@@ -1680,7 +2123,7 @@ def run_phase_grounding(
     rank: int = 0,
     world_size: int = 1,
 ) -> None:
-    """Phase 2: Vectorized Batched (`B` imgs x `M` prompts) Cliff-Free Grounding + `F_fused` + `UniversalSegmentationHead` KD."""
+    """Phase 2: Zero-Label Open-Vocab Teacher-Scored Grounding + `F_fused` + `UniversalSegmentationHead` KD."""
     from sam3.model.box_ops import box_cxcywh_to_xyxy
     from sam3.model.data_misc import FindStage
 
@@ -1709,115 +2152,37 @@ def run_phase_grounding(
         if rank == 0:
             print(f"Resumed grounding phase from {args.resume_state} at step {args.start_step}", flush=True)
 
-    coco_tr = json.loads((data_dir / "datasets" / "annotations" / "instances_train2017.json").read_text())
-    cat_id_to_info = {c["id"]: c for c in coco_tr["categories"]}
-    cat_names = [c["name"] for c in coco_tr["categories"]]
-    coco_cat_set = {c.lower() for c in cat_names}
-    supercat_to_cats: dict[str, list[str]] = defaultdict(list)
-    cat_to_supercat: dict[str, str] = {}
-    for c in coco_tr["categories"]:
-        supercat_to_cats[c["supercategory"]].append(c["name"])
-        cat_to_supercat[c["name"]] = c["supercategory"]
+    zip_path = data_dir / "datasets" / "train2017.zip"
+    tcache_dir = getattr(args, "teacher_cache_dir", "")
+    imgs = select_unlabeled_images_with_cache(
+        list_unlabeled_zip_images(zip_path),
+        TeacherTrunkCache(tcache_dir),
+        seed=303,
+    )
+    calib_imgs = imgs[:512]
+    vocab = load_zero_label_vocab(getattr(args, "vocab_file", ""))
 
-    img_cats: dict[int, list[str]] = {}
-    for a in coco_tr["annotations"]:
-        img_cats.setdefault(a["image_id"], []).append(cat_id_to_info[a["category_id"]]["name"])
-
-    img_captions: dict[int, list[str]] = defaultdict(list)
-    ann_zip_path = data_dir / "datasets" / "annotations_trainval2017.zip"
-    if ann_zip_path.exists():
-        with zipfile.ZipFile(ann_zip_path, "r") as zf:
-            cap_tr = json.loads(zf.read("annotations/captions_train2017.json"))
-        for ann in cap_tr["annotations"]:
-            img_captions[ann["image_id"]].append(ann["caption"])
-        del cap_tr
-
-    lvis_by_head: dict[str, list[str]] = defaultdict(list)
-    noun_vocab: set[str] = set(cat_names)
-    rare_1w, rare_mw, com_1w, com_mw = {}, {}, {}, {}
-    lvis_path = data_dir / "datasets" / "annotations" / "lvis_v1_val.json"
-    if lvis_path.exists():
-        for c in json.loads(lvis_path.read_text())["categories"]:
-            nm = c["name"].replace("_", " ").strip().lower()
-            noun_vocab.add(nm)
-            lvis_by_head[nm.split()[-1]].append(nm)
-            freq = c.get("frequency")
-            if nm not in coco_cat_set and freq in ("r", "c"):
-                for v in [nm] + [s.replace("_", " ").strip().lower() for s in c.get("synonyms", [])[:2]]:
-                    if len(v) < 3:
-                        continue
-                    lvis_by_head[v.split()[-1]].append(v)
-                    for form in (v, v + "s", v + "es"):
-                        if " " not in form:
-                            (rare_1w if freq == "r" else com_1w)[form] = nm
-                        else:
-                            (rare_mw if freq == "r" else com_mw)[form] = nm
-
-    imgs = [(im["id"], f"train2017/{im['file_name']}", list(dict.fromkeys(img_cats[im["id"]]))) for im in coco_tr["images"] if img_cats.get(im["id"])]
-    random.Random(303).shuffle(imgs)
-    calib_imgs = [im_rel for _, im_rel, _ in imgs[:512]]
-    rare_pool, common_pool = [], []
-    r_keys, c_keys = rare_1w.keys(), com_1w.keys()
-    for iid, rel_p, pcats in imgs:
-        clist = img_captions.get(iid)
-        if not clist:
-            continue
-        blob = " | ".join(c.lower() for c in clist)
-        toks = set(re.findall(r"[a-z]+", blob))
-        rh = {rare_1w[w] for w in (toks & r_keys)}
-        for ph, can in rare_mw.items():
-            if ph in blob:
-                rh.add(can)
-        if rh:
-            rare_pool.append((iid, rel_p, pcats, sorted(rh)))
-        ch = {com_1w[w] for w in (toks & c_keys)}
-        if ch:
-            common_pool.append((iid, rel_p, pcats, sorted(ch)))
-    random.Random(404).shuffle(rare_pool)
-    random.Random(505).shuffle(common_pool)
-
-    # Pre-sample lightweight `(rel_p, cand_p)` schedule on main thread so DataLoader workers stay lean
-    # (no caption/LVIS dicts forked to workers) and multi-GPU ranks get guaranteed disjoint batches!
-    hard_attrs = list(COLORS[:8]) + MATERIALS[:6]
+    # Pre-sample lightweight `(rel_p, cand_p)` schedule on main thread from standalone zero-label vocabulary
+    # so DataLoader workers stay lean and multi-GPU ranks get guaranteed disjoint batches!
     bs = args.batch_size
     m_per_img = args.prompts_per_image
+    k_pool = max(m_per_img, int(getattr(args, "vocab_pool_size", 8)))
     rank_items: list[tuple[str, list[str]]] = []
     for step in range(args.start_step + 1, args.end_step + 1):
         step_items: list[tuple[str, list[str]]] = []
         for gbi in range(bs * world_size):
-            u = rng.random()
-            matched_pos: list[str] = []
-            if rare_pool and u < 0.30:
-                img_id, rel_p, pcats, matched_pos = rare_pool[rng.randrange(len(rare_pool))]
-            elif common_pool and u < 0.55:
-                img_id, rel_p, pcats, matched_pos = common_pool[rng.randrange(len(common_pool))]
-            else:
-                img_id, rel_p, pcats = imgs[((step - 1) * bs * world_size + gbi) % len(imgs)]
-
-            pos_coco = rng.choice(pcats)
-            sc = cat_to_supercat.get(pos_coco, "")
-            p1 = rng.choice(matched_pos) if matched_pos else pos_coco
-            caps = extract_caption_phrases(img_captions.get(img_id, []), noun_vocab, rng)
-            p2 = caps[0] if (caps and rng.random() < 0.70) else f"{pos_coco} {rng.choice(PARTS_BY_SUPERCAT.get(sc, ['handle', 'wheel', 'head', 'edge', 'top']))}"
-            p3 = f"{rng.choice(hard_attrs)} {p1}"
-            pres_all = set(pcats) | set(matched_pos)
-            sibs = [s for s in (supercat_to_cats.get(sc, []) + lvis_by_head.get(pos_coco.split()[-1], [])) if s not in pres_all]
-            p4 = rng.choice(sibs) if (sibs and rng.random() < 0.65) else rng.choice([c for c in cat_names if c not in pres_all] or cat_names)
-            cand_p = list(dict.fromkeys([p1, p2, p3, p4, rng.choice(OPEN_VOCAB_PHRASES)]))[:m_per_img]
+            rel_p = imgs[((step - 1) * bs * world_size + gbi) % len(imgs)]
+            cand_p = sample_zero_label_candidates(vocab, rng, k_pool=k_pool)
             step_items.append((rel_p, cand_p))
         rank_items.extend(step_items[rank * bs : (rank + 1) * bs])
 
-    # Free heavy metadata before spawning DataLoader workers
-    del coco_tr, img_cats, img_captions, imgs, rare_pool, common_pool, lvis_by_head, noun_vocab
-
     teacher_res = int(getattr(proc, "resolution", 1008))
-    zip_path = data_dir / "datasets" / "train2017.zip"
     ds = GroundingZipDataset(
         zip_path=zip_path,
         items=rank_items,
         img_size=model.img_size,
         teacher_resolution=teacher_res,
-        teacher_cache_dir=getattr(args, "teacher_cache_dir", ""),
+        teacher_cache_dir=tcache_dir,
     )
     loader = _make_dataloader(ds, batch_size=bs, num_workers=args.num_workers, device=device, collate_fn=_collate_grounding)
     bn_cal_loader = (
@@ -1829,6 +2194,8 @@ def run_phase_grounding(
 
     t_txt_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     s_txt_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    pos_memory: dict[str, list[str]] = {}
+    online_rng = random.Random(4049 + rank * 10007)
     with torch.no_grad(), _amp_ctx(device, amp_dtype):
         tv_d = sam3.backbone.forward_text(["visual"], device=device)
         t_vis_lf, t_vis_lm = tv_d["language_features"], tv_d["language_mask"]
@@ -1857,7 +2224,8 @@ def run_phase_grounding(
 
     if rank == 0:
         print(
-            f"[Phase: grounding] backbone={model.backbone_name} neck={getattr(model, 'neck_variant', 'dual')} "
+            f"[Phase: grounding] zero-label vocab={len(vocab['all'])} pool={k_pool}->{m_per_img} "
+            f"backbone={model.backbone_name} neck={getattr(model, 'neck_variant', 'dual')} "
             f"tune_readout={bool(readout_params)} student_amp={use_student_amp} cache={bool(ds.teacher_cache.enabled)} "
             f"bs={bs}x{world_size}x{m_per_img} prompts workers={args.num_workers} | steps {args.start_step + 1}..{args.end_step}...",
             flush=True,
@@ -1871,39 +2239,42 @@ def run_phase_grounding(
     for step, batch in enumerate(loader, start=args.start_step + 1):
         x_t = batch["x_s"].to(device, non_blocking=non_block)
         hw56, hw112, hw224 = batch["hw56"], batch["hw112"], batch["hw224"]
-        flat_phrases: list[str] = batch["flat_phrases"]
-        flat_img_ids: list[int] = batch["flat_img_ids"]
+        step_off = (step - args.start_step - 1) * bs
+        step_img_keys = [teacher_cache_key(rank_items[step_off + bi][0]) for bi in range(len(hw56))]
 
-        n_tot = len(flat_phrases)
-        img_ids_t = torch.tensor(flat_img_ids, dtype=torch.long, device=device)
-        tlf_b, tlm_b, slf_b, slm_b = _encode_batch_phrases(flat_phrases)
+        cand_ps: list[list[str]] = []
+        for bi, base_cp in enumerate(batch["cand_ps"]):
+            known = pos_memory.get(step_img_keys[bi])
+            if known:
+                cand_ps.append(sample_zero_label_candidates(vocab, online_rng, k_pool=max(len(base_cp), m_per_img), known_pos=known))
+            else:
+                cand_ps.append(list(base_cp))
 
-        # Single vectorized teacher forward over all `B` images and all `N = B*M` prompts!
+        # Vectorized teacher forward + zero-label candidate scoring & selection!
         with torch.no_grad(), _amp_ctx(device, amp_dtype):
             bb_out = forward_or_cached_teacher_batch(sam3, batch, device, non_block=non_block)
             t_cfpn = bb_out["backbone_fpn"]
             t_sam2 = bb_out["sam2_backbone_out"]["backbone_fpn"]
             t_emb2 = t_sam2[2] + no_mem.to(t_sam2[2].dtype)
 
-            find_t = FindStage(
-                img_ids=img_ids_t,
-                text_ids=torch.arange(n_tot, dtype=torch.long, device=device),
-                input_boxes=None, input_boxes_mask=None, input_boxes_label=None,
-                input_points=None, input_points_mask=None,
+            sel_t = score_and_select_teacher_grounding(
+                sam3=sam3,
+                bb_out=bb_out,
+                cand_ps=cand_ps,
+                encode_phrases_fn=_encode_batch_phrases,
+                m_per_img=m_per_img,
+                device=device,
+                pos_memory=pos_memory,
+                img_keys=step_img_keys,
             )
-            bb_t = {**bb_out, "language_features": tlf_b, "language_mask": tlm_b}
-            pt_t, pm_t, bb_t = sam3._encode_prompt(bb_t, find_t, sam3._get_dummy_prompt(num_prompts=n_tot))
-            bb_t, enc_t, _ = sam3._run_encoder(bb_t, find_t, pt_t, pm_t)
-            out_t = {"encoder_hidden_states": enc_t["encoder_hidden_states"]}
-            out_t, hs_t_all = sam3._run_decoder(
-                memory=enc_t["encoder_hidden_states"], pos_embed=enc_t["pos_embed"], src_mask=enc_t["padding_mask"],
-                out=out_t, prompt=pt_t, prompt_mask=pm_t, encoder_out=enc_t,
-            )
-            z_pres_t = out_t["presence_logit_dec"].float()[:, 0]
-            z_cond_t = out_t["pred_logits"].float().squeeze(-1)
-            bx_t = (out_t["pred_boxes_xyxy"].float() if "pred_boxes_xyxy" in out_t else box_cxcywh_to_xyxy(out_t["pred_boxes"].float())).clamp(0.0, 1.0)
-            hs_t_top2 = hs_t_all[-2:].float()
-            t_fused = enc_t["encoder_hidden_states"][: 72 * 72].permute(1, 2, 0).reshape(n_tot, 256, 72, 72)
+            flat_phrases = sel_t["flat_phrases"]
+            flat_img_ids = sel_t["flat_img_ids"]
+            n_tot = len(flat_phrases)
+            img_ids_t = sel_t["img_ids_t"]
+            slf_b, slm_b = sel_t["slf_b"], sel_t["slm_b"]
+            z_pres_t, z_cond_t, bx_t = sel_t["z_pres_t"], sel_t["z_cond_t"], sel_t["bx_t"]
+            hs_t_all, hs_t_top2 = sel_t["hs_t_all"], sel_t["hs_t_top2"]
+            t_fused = sel_t["t_fused"]
 
             joint_t_max = (z_pres_t.sigmoid().unsqueeze(1) * z_cond_t.sigmoid()).max(dim=1).values
             pos_q_idx = torch.nonzero(joint_t_max > 0.12, as_tuple=False).squeeze(-1)
@@ -1918,9 +2289,9 @@ def run_phase_grounding(
                     backbone_feats=t_cfpn,
                     obj_queries=hs_t_all[:, pos_q_idx],
                     image_ids=img_ids_t[pos_q_idx],
-                    encoder_hidden_states=enc_t["encoder_hidden_states"][:, pos_q_idx],
-                    prompt=enc_t["prompt_after_enc"][:, pos_q_idx],
-                    prompt_mask=pm_t[pos_q_idx],
+                    encoder_hidden_states=sel_t["enc_hs_t"][:, pos_q_idx],
+                    prompt=sel_t["prompt_after_enc_t"][:, pos_q_idx],
+                    prompt_mask=sel_t["pm_t"][pos_q_idx],
                 )
                 t_seg_masks = F.interpolate(seg_t["pred_masks"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
                 t_sem_masks = F.interpolate(seg_t["semantic_seg"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
@@ -1935,7 +2306,7 @@ def run_phase_grounding(
                     q0 = int(torch.nonzero(im0_mask, as_tuple=False)[0].item())
                     jt0 = z_pres_t[q0].sigmoid() * z_cond_t[q0].sigmoid()
                     top_k0 = int(jt0.argmax().item())
-                    cxcy = out_t["pred_boxes"][q0, top_k0].float().clone()
+                    cxcy = sel_t["pred_boxes_t"][q0, top_k0].float().clone()
                     cxcy[0] = (cxcy[0] + rng.uniform(-0.02, 0.02)).clamp(0.02, 0.98)
                     cxcy[1] = (cxcy[1] + rng.uniform(-0.02, 0.02)).clamp(0.02, 0.98)
                     cxcy[2] = (cxcy[2] * rng.uniform(0.95, 1.05)).clamp(0.02, 1.0)
@@ -2157,6 +2528,122 @@ def run_phase_grounding(
         save_student_ckpt(model, args.out_ckpt, {"phase": "grounding", "step": args.end_step})
 
 
+def sample_teacher_interactive_proposals(
+    sam3: Any,
+    stt: dict[str, Any],
+    nh: int,
+    nw: int,
+    nh224: int,
+    nw224: int,
+    m_sz: int,
+    rng: random.Random,
+    device: str,
+    max_proposals: int = 2,
+    grid_side: int = 3,
+    iou_thr: float = 0.85,
+    min_area_224: int = 17,
+    dedup_iou_thr: float = 0.55,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Generate deduplicated `(tgt_bin, box_896)` proposals purely from SAM 3 teacher on a jittered point grid."""
+    g = max(1, int(grid_side))
+    pts_xy: list[list[float]] = []
+    for gy in range(g):
+        for gx in range(g):
+            ux = (gx + rng.uniform(0.20, 0.80)) / float(g)
+            uy = (gy + rng.uniform(0.20, 0.80)) / float(g)
+            px = float(np.clip(ux * nw, 2.0, max(2.0, float(nw) - 2.0)))
+            py = float(np.clip(uy * nh, 2.0, max(2.0, float(nh) - 2.0)))
+            pts_xy.append([px, py])
+
+    pts_b = np.asarray(pts_xy, dtype=np.float32)[:, None, :]
+    lbl_b = np.ones((len(pts_xy), 1), dtype=np.int32)
+    try:
+        tm_np, ti_np, _ = sam3.predict_inst(
+            stt,
+            point_coords=pts_b,
+            point_labels=lbl_b,
+            multimask_output=True,
+            return_logits=True,
+        )
+        if tm_np.ndim == 3:
+            tm_np = tm_np[None, ...]
+            ti_np = ti_np[None, ...]
+    except (TypeError, ValueError, AssertionError, RuntimeError):
+        tm_list, ti_list = [], []
+        for p_idx in range(len(pts_xy)):
+            m1, i1, _ = sam3.predict_inst(
+                stt,
+                point_coords=pts_b[p_idx],
+                point_labels=lbl_b[p_idx],
+                multimask_output=True,
+                return_logits=True,
+            )
+            tm_list.append(m1)
+            ti_list.append(i1)
+        tm_np = np.stack(tm_list, axis=0)
+        ti_np = np.stack(ti_list, axis=0)
+
+    p_cnt, c_cnt, h_m, w_m = tm_np.shape
+    tm_224 = F.interpolate(
+        torch.as_tensor(tm_np, dtype=torch.float32, device=device).reshape(p_cnt * c_cnt, 1, h_m, w_m),
+        size=(m_sz, m_sz),
+        mode="bilinear",
+        align_corners=False,
+    ).reshape(p_cnt, c_cnt, m_sz, m_sz)
+
+    tbin_all = (tm_224 > 0.0).float()
+    if nh224 < m_sz:
+        tbin_all[:, :, nh224:, :] = 0.0
+    if nw224 < m_sz:
+        tbin_all[:, :, :, nw224:] = 0.0
+
+    areas = tbin_all[:, :, :nh224, :nw224].flatten(2).sum(dim=-1).detach().cpu().numpy()
+    max_valid_area = 0.94 * float(nh224 * nw224)
+    min_a = max(1, int(min_area_224))
+
+    cands: list[tuple[float, int, int]] = []
+    for pi in range(p_cnt):
+        for ci in range(c_cnt):
+            sc = float(ti_np[pi, ci])
+            ar = float(areas[pi, ci])
+            if sc > float(iou_thr) and ar >= float(min_a) and ar <= max_valid_area:
+                cands.append((sc + rng.uniform(0.0, 0.015), pi, ci))
+    cands.sort(key=lambda x: x[0], reverse=True)
+
+    rollouts: list[tuple[torch.Tensor, torch.Tensor]] = []
+    kept_valid: list[torch.Tensor] = []
+    for _, pi, ci in cands:
+        if len(rollouts) >= int(max_proposals):
+            break
+        m_bin = tbin_all[pi, ci]
+        mv = m_bin[:nh224, :nw224]
+        is_dup = False
+        for prev_v in kept_valid:
+            inter = float((mv * prev_v).sum().item())
+            union = float(((mv + prev_v) > 0.0).float().sum().clamp(min=1.0).item())
+            if (inter / union) >= float(dedup_iou_thr):
+                is_dup = True
+                break
+        if is_dup:
+            continue
+        ys_t, xs_t = torch.where(mv > 0.5)
+        if ys_t.numel() < min_a:
+            continue
+        b896 = torch.tensor(
+            [
+                float(xs_t.min()) * 4.0,
+                float(ys_t.min()) * 4.0,
+                min(float(nw), float(xs_t.max() + 1) * 4.0),
+                min(float(nh), float(ys_t.max() + 1) * 4.0),
+            ],
+            device=device,
+            dtype=torch.float32,
+        )
+        kept_valid.append(mv)
+        rollouts.append((m_bin, b896))
+    return rollouts
+
+
 def run_phase_interactive(
     args: argparse.Namespace,
     model: SAM3StudentModel,
@@ -2168,7 +2655,7 @@ def run_phase_interactive(
     rank: int = 0,
     world_size: int = 1,
 ) -> None:
-    """Phase 3: Pure Interactive `MaskDecoder` KD (`0.00%` concept/box/mask drift, zero adapter glue)."""
+    """Phase 3: Zero-Label Pure Interactive `MaskDecoder` KD (`0.00%` concept/box/mask drift, teacher-only supervision)."""
     no_mem = sam3.inst_interactive_predictor.model.no_mem_embed.detach().view(1, 256, 1, 1)
 
     for m in (model.trunk, model.neck, model.grounding_head, model.text_encoder):
@@ -2193,52 +2680,54 @@ def run_phase_interactive(
     sched = torch.optim.lr_scheduler.LambdaLR(opt, build_lr_lambda(warmup_steps=200, total_steps=args.steps))
     rng = random.Random(2030 + rank * 100003)
 
-    coco_tr = json.loads((data_dir / "datasets" / "annotations" / "instances_train2017.json").read_text())
-    img_boxes: dict[int, list[list[float]]] = defaultdict(list)
-    for a in coco_tr["annotations"]:
-        if a.get("iscrowd", 0) == 0 and a.get("area", 0) > 144:
-            img_boxes[a["image_id"]].append(a["bbox"])
-    imgs = [(im["id"], f"train2017/{im['file_name']}") for im in coco_tr["images"] if img_boxes.get(im["id"])]
-    random.Random(42).shuffle(imgs)
+    coco_zip = data_dir / "datasets" / "train2017.zip"
+    imgs = select_unlabeled_images_with_cache(
+        list_unlabeled_zip_images(coco_zip),
+        teacher_cache,
+        seed=42,
+    )
     if world_size > 1:
         imgs = imgs[rank::world_size]
-    reader = LazyZipReader(str(data_dir / "datasets" / "train2017.zip"))
+    reader = LazyZipReader(str(coco_zip))
 
-    hq_splits = index_hqseg_zip_splits(data_dir / "datasets" / "DIS5K.zip", data_dir / "datasets" / "thin_object_detection.zip")
-    hq_pairs = list(hq_splits.get("HQSeg-Train", []))
-    random.Random(99).shuffle(hq_pairs)
-    if world_size > 1 and hq_pairs:
-        hq_pairs = hq_pairs[rank::world_size]
-    hq_ds = HQSegZipDataset(hq_pairs) if hq_pairs else None
+    hq_items = list_unlabeled_hqseg_train_images(
+        data_dir / "datasets" / "DIS5K.zip",
+        data_dir / "datasets" / "thin_object_detection.zip",
+    )
+    random.Random(99).shuffle(hq_items)
+    if world_size > 1 and hq_items:
+        hq_items = hq_items[rank::world_size]
+    hq_ds = UnlabeledMultiZipDataset(hq_items) if hq_items else None
+
+    prop_grid_side = int(getattr(args, "proposal_grid_side", 3))
+    prop_iou_thr = float(getattr(args, "proposal_iou_thr", 0.85))
 
     if rank == 0:
         print(
-            f"[Phase: interactive] Pure MaskDecoder KD ({args.steps} steps, world_size={world_size}, "
+            f"[Phase: interactive] Zero-Label MaskDecoder KD ({args.steps} steps, world_size={world_size}, "
             f"student_amp={use_student_amp}, cache={bool(teacher_cache.enabled)}, "
-            f"HQSeg-Train={len(hq_ds) if hq_ds else 0}, dynamic_multimask_stability={getattr(model, 'dynamic_multimask_stability', False)})...",
+            f"grid={prop_grid_side}x{prop_grid_side} iou>{prop_iou_thr:.2f}, "
+            f"unlabeled_hq={len(hq_ds) if hq_ds else 0}, dynamic_multimask_stability={getattr(model, 'dynamic_multimask_stability', False)})...",
             flush=True,
         )
     run_loss = 0.0
     updates = 0
     im_cursor = 0
+    hq_cursor = 0
 
     while updates < args.steps:
-        use_hq = (hq_ds is not None) and (updates % 3 == 2)
-        hq_gt: np.ndarray | None = None
-        gt_bxs: list[list[float]] = []
+        use_hq = (hq_ds is not None) and ((im_cursor + hq_cursor) % 3 == 2)
         if use_hq and hq_ds is not None:
-            item = hq_ds[(updates // 3) % len(hq_ds)]
+            item = hq_ds[hq_cursor % len(hq_ds)]
+            hq_cursor += 1
             rgb = item["image"]
-            hq_gt = item["gt_mask"]
             cache_id = item["id"]
         else:
-            iid, rel_p = imgs[im_cursor % len(imgs)]
+            rel_p = imgs[im_cursor % len(imgs)]
             im_cursor += 1
             rgb = reader.read_rgb(rel_p)
-            gt_bxs = img_boxes[iid]
             cache_id = rel_p
 
-        orig_h, orig_w = rgb.shape[:2]
         m_sz = 4 * model.grid_size
         lb_rgb, (nh, nw), _ = letterbox_rgb(rgb, img_size=model.img_size)
         x_s, _, _ = preprocess_letterbox(rgb, img_size=model.img_size)
@@ -2246,9 +2735,7 @@ def run_phase_interactive(
         nh56, nw56 = max(2, round(nh / 16.0)), max(2, round(nw / 16.0))
         nh112, nw112 = max(2, round(nh / 8.0)), max(2, round(nw / 8.0))
         nh224, nw224 = max(2, round(nh / 4.0)), max(2, round(nw / 4.0))
-        sx, sy = float(nw) / max(1, orig_w), float(nh) / max(1, orig_h)
 
-        rollouts: list[tuple[torch.Tensor, torch.Tensor]] = []
         with torch.no_grad():
             xs_cached = teacher_cache.get(cache_id)
             with _amp_ctx(device, amp_dtype):
@@ -2263,33 +2750,28 @@ def run_phase_interactive(
                     stt = proc.set_image(Image.fromarray(lb_rgb))
                 t_sam2 = [f.float() for f in stt["backbone_out"]["sam2_backbone_out"]["backbone_fpn"]]
                 t_emb2_ref = t_sam2[2] + no_mem.float()
+                rollouts = sample_teacher_interactive_proposals(
+                    sam3=sam3,
+                    stt=stt,
+                    nh=nh,
+                    nw=nw,
+                    nh224=nh224,
+                    nw224=nw224,
+                    m_sz=m_sz,
+                    rng=rng,
+                    device=device,
+                    max_proposals=1 if use_hq else 2,
+                    grid_side=prop_grid_side,
+                    iou_thr=prop_iou_thr,
+                    min_area_224=17,
+                )
+
+            if not rollouts:
+                continue
 
             with _student_ctx(device, amp_dtype, use_student_amp):
                 bb = model.trunk(x_s if use_student_amp else x_s.float())
                 p2_mid, fpn2 = model.neck.encode_p2(bb)
-
-            if use_hq and hq_gt is not None and hq_gt.any():
-                gt_t = torch.from_numpy(hq_gt.astype(np.float32)).view(1, 1, orig_h, orig_w).to(device)
-                gt_lb = F.interpolate(gt_t, size=(nh224, nw224), mode="nearest")
-                gt_c = torch.zeros((m_sz, m_sz), device=device)
-                gt_c[:nh224, :nw224] = (gt_lb[0, 0] > 0.5).float()
-                if gt_c[:nh224, :nw224].sum().item() >= 16:
-                    ys_t, xs_t = torch.where(gt_c[:nh224, :nw224] > 0.5)
-                    b896 = torch.tensor([float(xs_t.min()) * 4.0, float(ys_t.min()) * 4.0, float(xs_t.max() + 1) * 4.0, float(ys_t.max() + 1) * 4.0], device=device)
-                    rollouts.append((gt_c, b896))
-            elif gt_bxs:
-                for bx0, by0, bw0, bh0 in rng.sample(gt_bxs, k=min(2, len(gt_bxs))):
-                    b896 = torch.tensor([bx0 * sx, by0 * sy, (bx0 + bw0) * sx, (by0 + bh0) * sy], device=device, dtype=torch.float32)
-                    with _amp_ctx(device, amp_dtype):
-                        tm_np, ti_np, _ = sam3.predict_inst(stt, box=b896.cpu().numpy()[None, :], multimask_output=True, return_logits=True)
-                    bk = int(np.argmax(ti_np))
-                    tm_224 = F.interpolate(torch.from_numpy(tm_np[bk : bk + 1]).float().to(device).unsqueeze(0), size=(m_sz, m_sz), mode="bilinear", align_corners=False)[0, 0]
-                    tbin = (tm_224 > 0.0).float()
-                    if tbin[:nh224, :nw224].sum().item() >= 16:
-                        rollouts.append((tbin, b896))
-
-        if not rollouts:
-            continue
 
         with _student_ctx(device, amp_dtype, use_student_amp):
             emb2, hr_feats = model.neck.encode_interactive(bb, p2_mid, fpn2)
@@ -2319,7 +2801,7 @@ def run_phase_interactive(
                 slot_ious = compute_actual_iou(tm1_224, tgt_bin.view(1, 1, m_sz, m_sz).expand_as(tm1_224), nh224, nw224)[0]
                 t_best1 = int(slot_ious.argmax().item())
                 t_lowres = tl1_np[t_best1 : t_best1 + 1]
-                tgt_err = tgt_bin if (use_hq or float(slot_ious[t_best1].item()) >= 0.45) else (tm1_224[0, t_best1] > 0.0).float()
+                tgt_err = tgt_bin if float(slot_ious[t_best1].item()) >= 0.45 else (tm1_224[0, t_best1] > 0.0).float()
 
             with _student_ctx(device, amp_dtype, use_student_amp):
                 sm1, si1 = model.decode_interactive(emb2, hr_feats, points=(torch.tensor([pts_list], device=device), torch.tensor([lbl_list], device=device, dtype=torch.int64)), multimask_output=True)
@@ -2353,7 +2835,7 @@ def run_phase_interactive(
                     loss_int = loss_int + 0.90 * (
                         valid_mask_loss(smc, tmc_224, tc_bin, nh224, nw224)
                         + 0.50 * err_bce
-                        + 0.35 * valid_dice_only(smc, tgt_err.view(1, 1, m_sz, m_sz), nh224, nw224)
+                        + 0.35 * valid_dice_only(smc, tc_bin, nh224, nw224)
                         + 0.25 * F.mse_loss(sic.float(), 0.5 * sc_iou + 0.5 * tic_t)
                     )
                 cur_s_logits = smc.detach()
@@ -2437,6 +2919,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no_student_amp", dest="student_amp", action="store_false", help="Disable AMP on student forward (run student in FP32)")
     parser.add_argument("--tune_readout", action="store_true", help="Unfreeze DETR presence_token* + dot_prod_scoring at 0.15x lr with L2 anchor")
     parser.add_argument("--readout_anchor_w", type=float, default=100.0, help="L2 anchor weight on tuned DETR readout params: w * mean((theta - theta_init)**2)")
+    parser.add_argument("--vocab_file", type=str, default="", help="Optional standalone .txt or .json concept phrase list (default: built-in curated zero-label vocabulary)")
+    parser.add_argument("--vocab_pool_size", type=int, default=8, help="Candidate phrases scored per unlabeled image by SAM 3 teacher before selecting --prompts_per_image prompts")
+    parser.add_argument("--proposal_grid_side", type=int, default=3, help="Grid side (GxG points) for automatic SAM 3 teacher proposals in --phase interactive")
+    parser.add_argument("--proposal_iou_thr", type=float, default=0.85, help="Minimum SAM 3 teacher predicted IoU (> thr) for automatic interactive proposals")
     return parser
 
 
