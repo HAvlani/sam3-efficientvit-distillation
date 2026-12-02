@@ -4,8 +4,8 @@ Key design (re-evaluated from first principles):
   1. Decoupled Concept vs. Interactive Mask Decoding (zero custom `MaskDecoder` bridge glue):
      - Concept/Exemplar path uses SAM 3's pretrained `UniversalSegmentationHead` (`PixelDecoder` + `MaskPredictor`
        + `cross_attend_prompt` + `semantic_seg_head`, `2.30M` params), decoding all 200 DETR queries in `O(1)` (`<1.5 ms`).
-     - Interactive path uses pure SAM 3 `PromptEncoder` + `MaskDecoder` (`dynamic_multimask_via_stability = True`,
-       `concat_points` `[2, 3]` box encoding) with zero task interference on `slot 0`.
+     - Interactive path uses pure SAM 3 `PromptEncoder` + `MaskDecoder` (`dynamic_multimask_via_stability`
+       configured per checkpoint metadata, default `False` for `v2` fidelity; `concat_points` `[2, 3]` box encoding).
   2. Exact Letterbox `src_key_padding_mask` inside `TransformerEncoderFusion` & `TransformerDecoder` (`valid_ratios`
      and attention masks exclude zero-padded letterbox borders).
   3. Pluggable Hierarchical Vision Trunk (`"efficientvit_l1"` `38M` or `"convnext_base_w"` `87.5M` OpenCLIP LAION-2B)
@@ -102,6 +102,8 @@ class VisionTrunk(nn.Module):
         return self
 
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        if x.is_cuda and x.ndim == 4:
+            x = x.contiguous(memory_format=torch.channels_last)
         if self.backbone_name == "efficientvit_l1":
             bb = self.body(x)
             return {
@@ -115,9 +117,13 @@ class VisionTrunk(nn.Module):
         if x.is_cuda and not cuda_supports_hw_bf16():
             with torch.autocast(device_type="cuda", enabled=False):
                 xf = x.float() * self._in_scale.float() + self._in_shift.float()
+                if xf.ndim == 4:
+                    xf = xf.contiguous(memory_format=torch.channels_last)
                 f1, f2, f3, f4 = self.body.forward_intermediates(xf, indices=(0, 1, 2, 3), intermediates_only=True)
             return {"s1": f1, "s2": f2, "s3": f3, "s4": f4}
         x_cl = x * self._in_scale.to(x.dtype) + self._in_shift.to(x.dtype)
+        if x_cl.is_cuda and x_cl.ndim == 4:
+            x_cl = x_cl.contiguous(memory_format=torch.channels_last)
         f1, f2, f3, f4 = self.body.forward_intermediates(x_cl, indices=(0, 1, 2, 3), intermediates_only=True)
         return {"s1": f1, "s2": f2, "s3": f3, "s4": f4}
 
@@ -431,6 +437,7 @@ class SAM3StudentModel(nn.Module):
         text_rank: int = 192,
         text_layers: int = 12,
         use_padding_mask: bool = False,
+        dynamic_multimask_stability: bool = False,
         repos_dir: str = AUTO_REPOS_DIR,
     ):
         super().__init__()
@@ -444,6 +451,7 @@ class SAM3StudentModel(nn.Module):
         self.grid_size = img_size // 16
         self.neck_variant = neck_variant
         self.use_padding_mask = use_padding_mask
+        self.dynamic_multimask_stability = bool(dynamic_multimask_stability)
 
         self.trunk = VisionTrunk(backbone_name=backbone_name, repos_dir=str(repos_dir))
         neck_cls = DualPyramidNeck if neck_variant == "dual" else SharedLitePyramidNeck
@@ -458,7 +466,7 @@ class SAM3StudentModel(nn.Module):
         self.prompt_encoder.image_embedding_size = (self.grid_size, self.grid_size)
         self.prompt_encoder.input_image_size = (img_size, img_size)
         self.prompt_encoder.mask_input_size = (4 * self.grid_size, 4 * self.grid_size)
-        self.mask_decoder.dynamic_multimask_via_stability = True
+        self.mask_decoder.dynamic_multimask_via_stability = self.dynamic_multimask_stability
 
     def encode_vision(self, x: torch.Tensor) -> tuple[list[torch.Tensor], torch.Tensor, list[torch.Tensor]]:
         return self.neck(self.trunk(x))
@@ -637,7 +645,7 @@ class SAM3StudentModel(nn.Module):
             sparse_prompt_embeddings=sparse,
             dense_prompt_embeddings=dense,
             multimask_output=multimask_output,
-            repeat_image=(sparse.shape[0] > 1),
+            repeat_image=(emb2.shape[0] == 1 and sparse.shape[0] > 1),
             high_res_features=hr_feats,
         )
         return low_res_masks, iou_preds
@@ -663,6 +671,7 @@ def load_student_model(
         text_rank=int(ck.get("text_rank", 192)),
         text_layers=int(ck.get("text_layers", 12)),
         use_padding_mask=bool(ck.get("use_padding_mask", False)),
+        dynamic_multimask_stability=bool(ck.get("dynamic_multimask_stability", False)),
         repos_dir=str(repos_dir),
     )
     model.load_state_dict(ck["state_dict"], strict=True)
@@ -803,6 +812,8 @@ class SAM3StudentPredictor:
         pts[:, 1] *= float(nh) / max(1, oh)
         pt_t = torch.from_numpy(pts).unsqueeze(0).to(self.device)
         lb_t = torch.as_tensor(np.asarray(point_labels, dtype=np.int64).reshape(-1), dtype=torch.int64, device=self.device).unsqueeze(0)
+        if mask_input is not None:
+            mask_input = mask_input.to(device=self.device)
         emb2, hr_feats = self._get_interactive_feats()
         with self._autocast():
             m, iou = self.model.decode_interactive(
@@ -871,7 +882,7 @@ class SAM3StudentPredictor:
                 "masks": masks_np,
                 "union_mask": masks_np.any(axis=0),
                 "boxes": boxes_lb_to_orig_xyxy(boxes_n[bi, k_idx], nh, nw, oh, ow, img_size=self.model.img_size),
-                "scores": probs[bi, k_idx].cpu().numpy(),
+                "scores": probs[bi, k_idx].float().cpu().numpy(),
             })
         return results
 
@@ -881,13 +892,14 @@ class SAM3StudentPredictor:
         phrases: list[str],
         threshold: float = 0.35,
         max_inst: int = 50,
-        chunk_size: int = 16,
+        chunk_size: int | None = None,
     ) -> dict[str, dict[str, Any]]:
         self._require_image()
         if not phrases:
             return {}
         results: dict[str, dict[str, Any]] = {}
-        step = max(1, int(chunk_size))
+        default_chunk = 40 if self._device.type == "cuda" else 16
+        step = max(1, int(default_chunk if chunk_size is None else chunk_size))
         for s in range(0, len(phrases), step):
             chunk = phrases[s : s + step]
             lf, lm = self._encode_tokens(chunk)
