@@ -2274,6 +2274,7 @@ class SAM3StudentPredictor:
         )
         self._state: dict[str, Any] = {}
         self._text_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._x_buf: torch.Tensor | None = None
 
     def _autocast(self):
         if self._device.type in ("cuda", "mps"):
@@ -2302,6 +2303,7 @@ class SAM3StudentPredictor:
         pe.input_image_size = (s, s)
         pe.mask_input_size = (4 * g, 4 * g)
         self._state.clear()
+        self._x_buf = None
 
     @classmethod
     def from_pretrained(
@@ -2355,11 +2357,18 @@ class SAM3StudentPredictor:
 
     @torch.inference_mode()
     def set_image(self, rgb: np.ndarray) -> None:
-        x, (nh, nw), orig_hw = preprocess_letterbox(rgb, img_size=self.model.img_size)
-        x = x.unsqueeze(0).to(self.device)
+        s = self.model.img_size
+        x, (nh, nw), orig_hw = preprocess_letterbox(rgb, img_size=s)
+        if self._device.type == "mps":
+            if self._x_buf is None or self._x_buf.shape[-2:] != (s, s) or self._x_buf.device != self._device:
+                self._x_buf = torch.empty((1, 3, s, s), dtype=torch.float32, device=self._device)
+            self._x_buf.copy_(x.unsqueeze(0))
+            x_in = self._x_buf
+        else:
+            x_in = x.unsqueeze(0).to(self.device)
         hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
         with self._autocast():
-            bb = self.model.trunk(x)
+            bb = self.model.trunk(x_in)
             p2_mid, fpn2 = self.model.neck.encode_p2(bb)
         self._state = {
             "bb": bb,

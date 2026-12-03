@@ -42,9 +42,11 @@ if str(SRC_DIR) not in sys.path:
 from model import (  # noqa: E402
     DEFAULT_RELEASE_CKPT_NAME,
     SAM3StudentPredictor,
+    _mps_roi_align_2d,
     _patch_sam3_device_portability,
     ensure_repo_paths,
     fuse_eval_conv_bn,
+    preprocess_letterbox,
 )
 
 EVIT_SAM_L1_URL = "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/efficientvit_sam_l1.pt"
@@ -369,6 +371,9 @@ def _prewarm_models(
         l1._pts_key = ()
         l1._low_res = None
         sync_device(l1.device)
+    for sc in SCENES:
+        _ = preprocess_letterbox(load_example_rgb(sc["file"]), img_size=ours.model.img_size)
+    rgb_zeb = load_example_rgb("crowded_siblings.jpg")
     for pred in (cnx, ours):
         if pred is None:
             continue
@@ -384,6 +389,27 @@ def _prewarm_models(
         _ = pred.predict_click_find_all(pts3[:1], threshold=DEFAULT_THRESHOLD)
         for k in (1, 2, 3, 4):
             _ = pred.predict_text(warm_prompts[:k], threshold=DEFAULT_THRESHOLD)
+        # Warm all query-bucket shapes (1, 8, 32, 64, 200) and RoIAlign (gh, gw) sub-grids on MPS
+        pred.set_image(rgb_zeb)
+        with torch.inference_mode(), pred._autocast():
+            cfpn_w = pred._get_concept_fpn()
+            lf_w, lm_w = pred._encode_tokens(["zebra"])
+            out_w, _ = pred.model.forward_grounding(
+                cfpn_w, lf_w, lm_w, valid_hw56=pred._state["hw56"], cached_dummy_geo=pred._state["dummy_geo"],
+            )
+            for bk in (1, 8, 32, 64, 200):
+                _ = pred.model.decode_concept_masks(
+                    cfpn_w, out_w, prompt_indices=[0], query_indices=[torch.arange(bk, device=pred.device)],
+                )
+            if pred.device == "mps":
+                fpn2_w = pred._state["fpn2"]
+                for gh in range(1, 6):
+                    for gw in range(1, 6):
+                        _ = _mps_roi_align_2d(
+                            fpn2_w,
+                            [torch.tensor([[1.0, 1.0, 7.0 * gw + 0.5, 7.0 * gh + 0.5]], device="mps", dtype=torch.float32)],
+                            7,
+                        )
         pred.clear_text_cache()
         if pred is not ours:
             pred._state.clear()
@@ -579,8 +605,11 @@ def launch_gradio(
     _p_ours = [p for p in ours.model.parameters() if p.numel() > 0] if is_mps else []
     _p_cnx = [p for p in cnx.model.parameters() if p.numel() > 0] if (cnx is not None and is_mps) else []
     _p_l1 = [p for p in l1.model.parameters() if p.numel() > 0] if (l1 is not None and is_mps) else []
+    _mps_wake_cpu_by_sz: dict[int, torch.Tensor] = {}
+    _scene_rgbs = [load_example_rgb(sc["file"]) for sc in SCENES]
     _last_active = [0.0]
     _last_base = [""]
+    _last_enc_model = [0]
 
     def _warm_sam3_on_thread(pred: SAM3StudentPredictor) -> None:
         """Warm `SAM3StudentPredictor` on the current AnyIO worker thread without clobbering user caches/state."""
@@ -589,6 +618,8 @@ def launch_gradio(
         saved_vis = pred.model._visual_text_cache
         try:
             pred._text_cache = {}
+            for sc_rgb in _scene_rgbs:
+                _ = preprocess_letterbox(sc_rgb, img_size=pred.model.img_size)
             pred.set_image(_warm_rgb)
             _, _, lr_w = pred.predict_points(_warm_pts[:1], _warm_lbls[:1], multimask_output=True, return_logits_only=True)
             _ = pred.predict_points(_warm_pts, _warm_lbls, mask_input=lr_w, multimask_output=False)
@@ -669,13 +700,40 @@ def launch_gradio(
             _last_active[0] = time.monotonic()
             _last_base[0] = baseline_choice
 
+    def _wake_sam3_encoder_mps(pred: SAM3StudentPredictor) -> None:
+        """Symmetrically wake Metal H2D staging + encoder pipeline for `pred` before uncached `set_image` timing."""
+        if pred.device != "mps":
+            return
+        s = pred.model.img_size
+        wake_cpu = _mps_wake_cpu_by_sz.get(s)
+        if wake_cpu is None:
+            wake_cpu = torch.zeros((1, 3, s, s), dtype=torch.float32)
+            _mps_wake_cpu_by_sz[s] = wake_cpu
+        if pred._x_buf is None or pred._x_buf.shape[-2:] != (s, s) or pred._x_buf.device != pred._device:
+            pred._x_buf = torch.empty((1, 3, s, s), dtype=torch.float32, device=pred._device)
+        pred._x_buf.copy_(wake_cpu)
+        ps = _p_ours if pred is ours else _p_cnx
+        if ps:
+            acc = torch.zeros((), device="mps", dtype=torch.float32)
+            for p in ps:
+                acc = acc + p.reshape(-1)[::4096].float().sum()
+            _ = float(acc.item())
+        with torch.inference_mode(), pred._autocast():
+            bb_w = pred.model.trunk(pred._x_buf)
+            _ = pred.model.neck.encode_p2(bb_w)
+        torch.mps.synchronize()
+
     def _ensure_pred(pred: SAM3StudentPredictor, cache: dict[str, Any], rgb: np.ndarray) -> float:
         sig = _img_sig(rgb)
         if cache["sig"] != sig:
+            now = time.monotonic()
+            if is_mps and ((now - _last_active[0]) > 1.0 or _last_enc_model[0] != id(pred)):
+                _wake_sam3_encoder_mps(pred)
             sync_device(pred.device)
             t0 = time.perf_counter()
             pred.set_image(rgb)
             sync_device(pred.device)
+            _last_enc_model[0] = id(pred)
             cache["sig"] = sig
             cache["pts_key"] = ()
             cache["lr"] = None
@@ -1057,7 +1115,7 @@ def launch_gradio(
         gr.Markdown(
             f"## EfficientViT-SAM3\n"
             f"Zero-label unified SAM 3 student (`{meta['tier']}` &middot; `{meta['mb']} MB` &middot; `{meta['res']}\u00d7{meta['res']}`) &middot; "
-            f"10&ndash;12x faster clicks &amp; 4.7&ndash;9.5x faster text than SAM 3"
+            f"Click, box, exemplar, find-all, or type concepts"
         )
 
         with gr.Row():
