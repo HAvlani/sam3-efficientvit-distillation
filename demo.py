@@ -626,6 +626,7 @@ def launch_gradio(
             _ = pred.predict_box(_warm_box)
             _ = pred.predict_exemplar(_warm_box, threshold=DEFAULT_THRESHOLD)
             _ = pred.predict_text(["bed"], threshold=DEFAULT_THRESHOLD)
+            _ = pred.predict_text(["bicycle", "car", "traffic light", "umbrella"], threshold=DEFAULT_THRESHOLD)
             sync_device(pred.device)
         finally:
             pred._state = saved_state
