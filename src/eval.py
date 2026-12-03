@@ -41,6 +41,7 @@ from model import (
     collate_text_cache,
     cuda_supports_hw_bf16,
     ensure_repo_paths,
+    fuse_eval_conv_bn,
     load_student_model,
     preprocess_letterbox,
     reset_leaked_cuda_autocast,
@@ -2192,6 +2193,7 @@ def main() -> None:
     prompt_chunk = resolve_prompt_chunk(device, args.prompt_chunk)
     tokenizer = build_sam3_tokenizer(args.repos_dir)
     model, ck = load_student_model(args.ckpt, repos_dir=args.repos_dir, device=device, eval_mode=True)
+    fuse_eval_conv_bn(model)
     if args.override_padding_mask != "auto":
         model.use_padding_mask = args.override_padding_mask == "on"
     apply_stability_override(model, ck, args.override_stability)

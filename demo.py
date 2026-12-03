@@ -47,7 +47,7 @@ DEFAULT_THRESHOLD = 0.40  # Matches SA-Co/Gold dev-calibrated tau=0.40
 
 OURS_136 = "EfficientViT-SAM3 (136M)"
 OURS_112 = "EfficientViT-SAM3-Fast (112M)"
-OURS_TURBO = "EfficientViT-SAM3-Turbo (96M)"
+OURS_TURBO = "EfficientViT-SAM3-Turbo (104M)"
 BASE_CNX = "ConvNeXt-SAM3 (186M)"
 BASE_L1 = "EfficientViT-SAM (SAM-1, 48M)"
 
@@ -505,7 +505,7 @@ def launch_gradio(
 
     def _get_ours(ours_choice: str) -> tuple[SAM3StudentPredictor, dict[str, Any], str]:
         if ours_choice == OURS_TURBO and ours_turbo is not None:
-            return ours_turbo, cache_turbo, "Ours (96M Turbo, 184 MB)"
+            return ours_turbo, cache_turbo, "Ours (104M Turbo, 199 MB)"
         if ours_choice == OURS_112 and ours_112 is not None:
             return ours_112, cache_112, "Ours (112M Fast, 214 MB)"
         return ours_136, cache_136, "Ours (136M, 260 MB)"

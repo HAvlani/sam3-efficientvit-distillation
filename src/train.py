@@ -2096,7 +2096,13 @@ def setup_detr_tuning(
 ) -> tuple[list[torch.nn.Parameter], list[torch.Tensor]]:
     """Unfreeze `grounding_head.transformer` (`0.0` dropout, `dac=False`, `use_act_checkpoint=True`) with L2 anchor snapshot."""
     gh = model.grounding_head
-    enable_frozen_detr_act_ckpt(gh)
+    for m in gh.transformer.modules():
+        if isinstance(m, torch.nn.Dropout):
+            m.p = 0.0
+        if hasattr(m, "dropout") and isinstance(getattr(m, "dropout"), float):
+            m.dropout = 0.0
+    gh.transformer.decoder.dac = False
+    gh.transformer.train()
     seen_ids: set[int] = {id(p) for p in (exclude_params or [])}
     detr_params: list[torch.nn.Parameter] = []
     for p in gh.transformer.parameters():
@@ -2104,6 +2110,8 @@ def setup_detr_tuning(
             seen_ids.add(id(p))
             p.requires_grad_(True)
             detr_params.append(p)
+    for p in (exclude_params or []):
+        p.requires_grad_(True)
     theta_init = [p.detach().float().clone() for p in detr_params]
     return detr_params, theta_init
 
@@ -2425,8 +2433,9 @@ def weighted_valid_mask_loss(
     weights: torch.Tensor,
     nh: int,
     nw: int,
+    bnd_weight: float = 0.4,
 ) -> torch.Tensor:
-    """Per-instance `w_m`-weighted `BCE + 0.5*soft_BCE + Dice + 0.4*boundary_BCE` inside `[:nh, :nw]`."""
+    """Per-instance `w_m`-weighted `BCE + 0.5*soft_BCE + Dice + bnd_weight*boundary_BCE` inside `[:nh, :nw]`."""
     k_n = int(logits.shape[0])
     lg = logits[:, :, :nh, :nw].float().reshape(k_n, nh * nw)
     tb = target_bin[:, :, :nh, :nw].float().reshape(k_n, nh * nw)
@@ -2454,7 +2463,7 @@ def weighted_valid_mask_loss(
         (px_bce * bnd).flatten(1).sum(dim=1) / bnd_cnt.clamp(min=1.0),
         torch.zeros_like(bnd_cnt),
     )
-    return ((bce_k + dice_k + 0.4 * bnd_bce_k) * w).sum()
+    return ((bce_k + dice_k + float(bnd_weight) * bnd_bce_k) * w).sum()
 
 
 def iou_gated_inst_seg_loss(
@@ -2465,6 +2474,7 @@ def iou_gated_inst_seg_loss(
     vw_m: int,
     iou_thr: float = 0.25,
     max_k: int = 8,
+    bnd_weight: float = 0.4,
 ) -> torch.Tensor:
     """Branchless GPU `w_m`-weighted instance mask KD gated on `pair_iou >= 0.25` (zero GPU-to-CPU syncs)."""
     if len(match_tuple) >= 4:
@@ -2502,7 +2512,9 @@ def iou_gated_inst_seg_loss(
     t_sel = t_orig_i[top_ord]
     tm_sub = tm_t_q[t_sel].unsqueeze(1)
     sm_sub = pm_s_q[s_sel].unsqueeze(1)
-    return scale * weighted_valid_mask_loss(sm_sub, tm_sub, (tm_sub > 0.0).float(), w_sel, vh_m, vw_m)
+    return scale * weighted_valid_mask_loss(
+        sm_sub, tm_sub, (tm_sub > 0.0).float(), w_sel, vh_m, vw_m, bnd_weight=bnd_weight
+    )
 
 
 def run_phase_pyramid(
@@ -2709,6 +2721,14 @@ def _configure_grounding_trainable(
     text_params: list[torch.nn.Parameter] = setup_text_encoder_tuning(model) if tune_txt else []
 
     freeze_trunk = bool(getattr(args, "freeze_trunk", False))
+    unused_cfpn0_ids: set[int] = set()
+    if int(getattr(model, "pixel_decoder_stages", 3)) == 1:
+        for attr in ("cfpn0_proj", "cfpn0_lat", "cfpn0_top", "cfpn0_norm", "cfpn0_out"):
+            sub_m = getattr(model.neck, attr, None)
+            if isinstance(sub_m, torch.nn.Module):
+                sub_m.eval()
+                for p in sub_m.parameters():
+                    unused_cfpn0_ids.add(id(p))
     if args.only_seg_head:
         model.trunk.eval()
         model.neck.eval()
@@ -2717,8 +2737,9 @@ def _configure_grounding_trainable(
         for m in cfpn_hr_mods:
             m.train()
             for p in m.parameters():
-                p.requires_grad_(True)
-                trunk_neck_params.append(p)
+                if id(p) not in unused_cfpn0_ids:
+                    p.requires_grad_(True)
+                    trunk_neck_params.append(p)
         if tune_readout or tune_detr or text_params:
             enable_frozen_detr_act_ckpt(model.grounding_head)
         if tune_readout:
@@ -2740,8 +2761,9 @@ def _configure_grounding_trainable(
         model.neck.train()
         neck_params = []
         for p in model.neck.parameters():
-            p.requires_grad_(True)
-            neck_params.append(p)
+            if id(p) not in unused_cfpn0_ids:
+                p.requires_grad_(True)
+                neck_params.append(p)
         trunk_neck_params = neck_params
         groups = [
             {"params": neck_params, "lr": args.lr, "weight_decay": 0.01},
@@ -2763,8 +2785,9 @@ def _configure_grounding_trainable(
             trunk_params.append(p)
         neck_params = []
         for p in model.neck.parameters():
-            p.requires_grad_(True)
-            neck_params.append(p)
+            if id(p) not in unused_cfpn0_ids:
+                p.requires_grad_(True)
+                neck_params.append(p)
         trunk_neck_params = trunk_params + neck_params
         groups = [
             {"params": trunk_params, "lr": args.lr * 0.4, "weight_decay": 0.01},
@@ -3215,7 +3238,8 @@ def run_phase_grounding(
                         if "pred_boxes_xyxy" in oe_t
                         else box_cxcywh_to_xyxy(oe_t["pred_boxes"][0, :num_o2o_t].float())
                     ).clamp(0.0, 1.0)
-                    tgt_q = (ex_z_pres_t, ex_z_cond_t, ex_bx_t, hse_o2o[-2:, 0].float())
+                    dec_ex_idx = _select_strided_layer_indices(int(model.num_dec_layers), int(hse_o2o.shape[0]))
+                    tgt_q = (ex_z_pres_t, ex_z_cond_t, ex_bx_t, hse_o2o[dec_ex_idx, 0].float())
                     ex_items.append((bi_q, seed_q, tgt_q))
                     if not only_box_geo and ex_seed is None:
                         ex_seed, ex_target = seed_q, tgt_q
@@ -3282,7 +3306,7 @@ def run_phase_grounding(
                 with _fp32_ctx(device):
                     eb_s = (oe_s["pred_boxes_xyxy"][0].float() if "pred_boxes_xyxy" in oe_s else box_cxcywh_to_xyxy(oe_s["pred_boxes"][0].float())).clamp(0.0, 1.0)
                     l_e, _, p_e, _ = smooth_grounding_loss(
-                        oe_s["presence_logit_dec"].float()[0, 0], oe_s["pred_logits"].float()[0, :, 0], eb_s, oe_s["_hs_all"][-2:, 0].float(),
+                        oe_s["presence_logit_dec"].float()[0, 0], oe_s["pred_logits"].float()[0, :, 0], eb_s, oe_s["_hs_all"][:, 0].float(),
                         *tgt_q,
                         return_tensor_score=True,
                     )
@@ -3336,17 +3360,30 @@ def run_phase_grounding(
                             box_labels=torch.ones((1, 1), dtype=torch.long, device=device),
                         )
                 with _student_ctx(device, amp_dtype, use_student_amp):
-                    cfpn_s = model.neck.encode_concept(bb_s, p2_mid_s, fpn2_s)
+                    cfpn_s = model.neck.encode_concept(bb_s, p2_mid_s, fpn2_s, need_p0=(not is_1stage_pix))
                 emb2_s, hr0_s, hr1_s = None, None, None
             else:
                 if freeze_trunk:
                     with torch.no_grad(), _student_ctx(device, amp_dtype, use_student_amp):
                         bb_s = model.trunk(x_in)
                     with _student_ctx(device, amp_dtype, use_student_amp):
-                        cfpn_s, emb2_s, (hr0_s, hr1_s) = model.neck(bb_s)
+                        if is_1stage_pix:
+                            p2_mid_s, fpn2_s = model.neck.encode_p2(bb_s)
+                            shr_s = model.neck.encode_shared_highres(bb_s, p2_mid_s, need_p0=True) if model.neck.shares_highres else None
+                            cfpn_s = model.neck.encode_concept(bb_s, p2_mid_s, fpn2_s, shared_hr=shr_s, need_p0=False)
+                            emb2_s, (hr0_s, hr1_s) = model.neck.encode_interactive(bb_s, p2_mid_s, fpn2_s, shared_hr=shr_s)
+                        else:
+                            cfpn_s, emb2_s, (hr0_s, hr1_s) = model.neck(bb_s)
                 else:
                     with _student_ctx(device, amp_dtype, use_student_amp):
-                        cfpn_s, emb2_s, (hr0_s, hr1_s) = model.encode_vision(x_in)
+                        if is_1stage_pix:
+                            bb_s = model.trunk(x_in)
+                            p2_mid_s, fpn2_s = model.neck.encode_p2(bb_s)
+                            shr_s = model.neck.encode_shared_highres(bb_s, p2_mid_s, need_p0=True) if model.neck.shares_highres else None
+                            cfpn_s = model.neck.encode_concept(bb_s, p2_mid_s, fpn2_s, shared_hr=shr_s, need_p0=False)
+                            emb2_s, (hr0_s, hr1_s) = model.neck.encode_interactive(bb_s, p2_mid_s, fpn2_s, shared_hr=shr_s)
+                        else:
+                            cfpn_s, emb2_s, (hr0_s, hr1_s) = model.encode_vision(x_in)
                 with _student_ctx(device, amp_dtype, use_student_amp):
                     out_s, _ = model.forward_grounding(cfpn_s, slf_in, slm_b, valid_hw56=hw56, img_ids=img_ids_t)
                     oe_s = None
@@ -3363,18 +3400,33 @@ def run_phase_grounding(
                 z_pres_s = out_s["presence_logit_dec"].float()[:, 0]
                 z_cond_s = out_s["pred_logits"].float().squeeze(-1)
                 bx_s = (out_s["pred_boxes_xyxy"].float() if "pred_boxes_xyxy" in out_s else box_cxcywh_to_xyxy(out_s["pred_boxes"].float())).clamp(0.0, 1.0)
-                hs_s_top2 = out_s["_hs_all"][-2:].float()
+                hs_s_kd = out_s["_hs_all"].float()
+                dec_kd_idx = _select_strided_layer_indices(int(hs_s_kd.shape[0]), int(hs_t_all.shape[0]))
+                hs_t_kd = hs_t_all[dec_kd_idx].float()
                 l_grd_raw, match_by_q, p_sc, n_sc = batch_smooth_grounding_loss(
-                    z_pres_s, z_cond_s, bx_s, hs_s_top2,
-                    z_pres_t, z_cond_t, bx_t, hs_t_top2,
+                    z_pres_s, z_cond_s, bx_s, hs_s_kd,
+                    z_pres_t, z_cond_t, bx_t, hs_t_kd,
                 )
+                # Within-image compositional presence margin loss (`D2`): contrast present vs absent modifiers on same image
+                same_im = img_ids_t.unsqueeze(1) == img_ids_t.unsqueeze(0)
+                pt_prob = z_pres_t.sigmoid()
+                margin_mask = same_im & ((pt_prob.unsqueeze(1) - pt_prob.unsqueeze(0)) > 0.35)
+                cnt_m = margin_mask.float().sum()
+                dz_t = (z_pres_t.unsqueeze(1) - z_pres_t.unsqueeze(0)).clamp(max=8.0)
+                dz_s = z_pres_s.unsqueeze(1) - z_pres_s.unsqueeze(0)
+                l_pm = torch.where(
+                    cnt_m > 0.5,
+                    (F.softplus(dz_t - dz_s) * margin_mask.float()).sum() / cnt_m.clamp(min=1.0),
+                    torch.zeros_like(cnt_m),
+                )
+                l_grd_raw = l_grd_raw + 0.30 * l_pm
                 pos_ps_t.extend(p_sc)
                 neg_ps_t.extend(n_sc)
                 l_ex_raw = torch.tensor(0.0, device=device)
                 if oe_s is not None and ex_target is not None:
                     eb_s = (oe_s["pred_boxes_xyxy"][0].float() if "pred_boxes_xyxy" in oe_s else box_cxcywh_to_xyxy(oe_s["pred_boxes"][0].float())).clamp(0.0, 1.0)
                     l_ex_raw, ex_match_tup, _, _ = smooth_grounding_loss(
-                        oe_s["presence_logit_dec"].float()[0, 0], oe_s["pred_logits"].float()[0, :, 0], eb_s, oe_s["_hs_all"][-2:, 0].float(),
+                        oe_s["presence_logit_dec"].float()[0, 0], oe_s["pred_logits"].float()[0, :, 0], eb_s, oe_s["_hs_all"][:, 0].float(),
                         *ex_target,
                         return_tensor_score=True,
                     )
@@ -3383,12 +3435,12 @@ def run_phase_grounding(
 
             with _fp32_ctx(device):
                 if args.only_seg_head:
-                    l_feat = 0.5 * (
-                        valid_feature_kd_loss(cfpn_s[1], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
-                        + (
-                            0.0
-                            if is_1stage_pix
-                            else valid_feature_kd_loss(cfpn_s[0], t_cfpn[0], hw224, raw_weight=1.0, pad_weight=0.10)
+                    l_feat = (
+                        0.5 * valid_feature_kd_loss(cfpn_s[-2], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
+                        if is_1stage_pix
+                        else 0.5 * (
+                            valid_feature_kd_loss(cfpn_s[1], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
+                            + valid_feature_kd_loss(cfpn_s[0], t_cfpn[0], hw224, raw_weight=1.0, pad_weight=0.10)
                         )
                     )
                     l_fus = torch.tensor(0.0, device=device)
@@ -3396,12 +3448,12 @@ def run_phase_grounding(
                     assert emb2_s is not None and hr0_s is not None and hr1_s is not None
                     l_cfpn0 = (
                         0.0
-                        if (is_1stage_pix and model.neck.shares_highres)
+                        if is_1stage_pix
                         else 0.4 * valid_feature_kd_loss(cfpn_s[0], t_cfpn[0], hw224, raw_weight=1.0, pad_weight=0.10)
                     )
                     l_feat = (
-                        valid_feature_kd_loss(cfpn_s[2], t_cfpn[2], hw56, pad_weight=0.25)
-                        + 0.4 * valid_feature_kd_loss(cfpn_s[1], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
+                        valid_feature_kd_loss(cfpn_s[-1], t_cfpn[2], hw56, pad_weight=0.25)
+                        + 0.4 * valid_feature_kd_loss(cfpn_s[-2], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
                         + l_cfpn0
                         + 0.3 * valid_feature_kd_loss(emb2_s, t_emb2, hw56, pad_weight=0.25)
                         + 0.15 * valid_feature_kd_loss(hr1_s, t_sam2[1], hw112, pad_weight=0.10)
@@ -3415,9 +3467,10 @@ def run_phase_grounding(
             n_seg = 0
             n_pix = 0
             hw_seg = hw112 if is_1stage_pix else hw224
+            bnd_w = 0.8 if is_1stage_pix else 0.4
             if pos_q_list and t_seg_masks is not None and t_sem_masks is not None and t_inst_emb is not None:
                 enc_s = out_s["_enc_out"]
-                seg_bb_s = [cfpn_s[1], cfpn_s[2].detach()] if is_1stage_pix else [cfpn_s[0], cfpn_s[1], cfpn_s[2].detach()]
+                seg_bb_s = [cfpn_s[-2], cfpn_s[-1].detach()] if is_1stage_pix else [cfpn_s[0], cfpn_s[1], cfpn_s[2].detach()]
                 # Detach 56x56 DETR memory & queries from pixel loss so fpn2 stays purely aligned to semantic grounding!
                 with _student_ctx(device, amp_dtype, use_student_amp):
                     seg_s = forward_seg_with_embeds(
@@ -3444,7 +3497,9 @@ def run_phase_grounding(
                         vh_m, vw_m = hw_seg[flat_img_ids[qi]]
                         sm_l = valid_mask_loss(sm_s_all[li : li + 1], t_sem_masks[li : li + 1], (t_sem_masks[li : li + 1] > 0.0).float(), vh_m, vw_m)
                         if qi in match_by_q:
-                            inst_l = iou_gated_inst_seg_loss(pm_s_all[li], t_seg_masks[li], match_by_q[qi], vh_m, vw_m)
+                            inst_l = iou_gated_inst_seg_loss(
+                                pm_s_all[li], t_seg_masks[li], match_by_q[qi], vh_m, vw_m, bnd_weight=bnd_w
+                            )
                             l_seg_sum = l_seg_sum + inst_l + 0.35 * sm_l
                         else:
                             l_seg_sum = l_seg_sum + 0.35 * sm_l
@@ -3453,7 +3508,7 @@ def run_phase_grounding(
             # Also supervise `UniversalSegmentationHead` (`l_seg` + `l_pix`) on the visual exemplar branch (`oe_s`)
             if oe_s is not None and ex_match_tup is not None and t_ex_seg_masks is not None and t_ex_sem_masks is not None and t_ex_inst_emb is not None:
                 enc_ex_s = oe_s["_enc_out"]
-                seg_ex_bb = [cfpn_s[1][:1], cfpn_s[2][:1].detach()] if is_1stage_pix else [cfpn_s[0][:1], cfpn_s[1][:1], cfpn_s[2][:1].detach()]
+                seg_ex_bb = [cfpn_s[-2][:1], cfpn_s[-1][:1].detach()] if is_1stage_pix else [cfpn_s[0][:1], cfpn_s[1][:1], cfpn_s[2][:1].detach()]
                 with _student_ctx(device, amp_dtype, use_student_amp):
                     seg_ex_s = forward_seg_with_embeds(
                         model.grounding_head.segmentation_head,
@@ -3470,7 +3525,9 @@ def run_phase_grounding(
                     l_pix_sum = l_pix_sum + l_pix_ex
                     n_pix += 1
                     sm_ex_l = valid_mask_loss(seg_ex_s["semantic_seg"].float(), t_ex_sem_masks, (t_ex_sem_masks > 0.0).float(), vh_e, vw_e)
-                    inst_ex_l = iou_gated_inst_seg_loss(seg_ex_s["pred_masks"].float()[0], t_ex_seg_masks[0], ex_match_tup, vh_e, vw_e)
+                    inst_ex_l = iou_gated_inst_seg_loss(
+                        seg_ex_s["pred_masks"].float()[0], t_ex_seg_masks[0], ex_match_tup, vh_e, vw_e, bnd_weight=bnd_w
+                    )
                     l_seg_sum = l_seg_sum + inst_ex_l + 0.35 * sm_ex_l
                     n_seg += 1
 

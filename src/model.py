@@ -152,6 +152,7 @@ def _patch_sam3_device_portability() -> None:
     from sam3.model.encoder import TransformerEncoderFusion, TransformerEncoderLayer, pool_text_feat
     from sam3.model.geometry_encoders import SequenceGeometryEncoder
     from sam3.model.model_misc import AttentionType, MultiheadAttention, gen_sineembed_for_position, inverse_sigmoid
+    from sam3.model.sam3_image import Sam3Image
     from sam3.sam.prompt_encoder import PositionEmbeddingRandom
 
     _HALF = (torch.float16, torch.bfloat16)
@@ -537,13 +538,13 @@ def _patch_sam3_device_portability() -> None:
                 )
 
                 normed_out = out_norm(output)
-                delta_unsig = box_head(normed_out if self.use_normed_output_consistently else output)
-                new_reference_points = (delta_unsig + inverse_sigmoid(reference_boxes)).sigmoid()
-                reference_boxes = new_reference_points.detach()
                 if layer_idx != n_layers - 1:
+                    delta_unsig = box_head(normed_out if self.use_normed_output_consistently else output)
+                    new_reference_points = (delta_unsig + inverse_sigmoid(reference_boxes)).sigmoid()
+                    reference_boxes = new_reference_points.detach()
                     intermediate_ref_boxes.append(new_reference_points)
                 intermediate.append(normed_out)
-                if has_pres:
+                if has_pres and (torch.is_grad_enabled() or layer_idx == n_layers - 1):
                     layer_pres = self.presence_token_head(self.presence_token_out_norm(presence_out)).squeeze(-1)
                     if self.clamp_presence_logits:
                         layer_pres.clamp(min=-self.clamp_presence_logit_max_val, max=self.clamp_presence_logit_max_val)
@@ -743,6 +744,40 @@ def _patch_sam3_device_portability() -> None:
         TransformerEncoderFusion.forward = _fast_encoder_fusion_forward
         TransformerEncoderFusion._fast_eval_patched = True
 
+    if not getattr(Sam3Image, "_eval_final_layer_patched", False):
+        Sam3Image._orig_update_scores_and_boxes = Sam3Image._update_scores_and_boxes
+
+        def _fast_update_scores_and_boxes(
+            self,
+            out: dict[str, Any],
+            hs: torch.Tensor,
+            reference_boxes: torch.Tensor,
+            prompt: torch.Tensor,
+            prompt_mask: torch.Tensor,
+            dec_presence_out: torch.Tensor | None = None,
+            is_instance_prompt: bool = False,
+            **kwargs: Any,
+        ):
+            if not self.training and not torch.is_grad_enabled():
+                hs = hs[-1:]
+                reference_boxes = reference_boxes[-1:]
+                if dec_presence_out is not None:
+                    dec_presence_out = dec_presence_out[-1:]
+            return Sam3Image._orig_update_scores_and_boxes(
+                self,
+                out=out,
+                hs=hs,
+                reference_boxes=reference_boxes,
+                prompt=prompt,
+                prompt_mask=prompt_mask,
+                dec_presence_out=dec_presence_out,
+                is_instance_prompt=is_instance_prompt,
+                **kwargs,
+            )
+
+        Sam3Image._update_scores_and_boxes = _fast_update_scores_and_boxes
+        Sam3Image._eval_final_layer_patched = True
+
 
 def _patch_decoder_layers_on_module(module: nn.Module) -> None:
     """Ensure every SAM 3 encoder/decoder/attention submodule on `module` dispatches to patched fast methods."""
@@ -750,6 +785,7 @@ def _patch_decoder_layers_on_module(module: nn.Module) -> None:
     from sam3.model.decoder import TransformerDecoder, TransformerDecoderLayer
     from sam3.model.encoder import TransformerEncoderFusion, TransformerEncoderLayer
     from sam3.model.model_misc import MultiheadAttention
+    from sam3.model.sam3_image import Sam3Image
 
     for sub in module.modules():
         if isinstance(sub, TransformerDecoderLayer):
@@ -758,6 +794,8 @@ def _patch_decoder_layers_on_module(module: nn.Module) -> None:
         elif isinstance(sub, TransformerDecoder):
             sub.__dict__.pop("forward", None)
             sub.__dict__.pop("_get_rpb_matrix", None)
+        elif isinstance(sub, Sam3Image):
+            sub.__dict__.pop("_update_scores_and_boxes", None)
         elif isinstance(sub, (TransformerEncoderFusion, TransformerEncoderLayer, MultiheadAttention)):
             sub.__dict__.pop("forward", None)
 
@@ -1562,6 +1600,7 @@ class SAM3StudentModel(nn.Module):
             else int(pixel_decoder_stages)
         )
         self._visual_text_cache: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._pos_enc_cache: dict[tuple[Any, ...], torch.Tensor] = {}
 
         self.trunk = VisionTrunk(backbone_name=backbone_name, repos_dir=str(repos_dir))
         self.neck = PyramidNeck(in_channels=self.trunk.in_channels, variant=neck_variant)
@@ -1584,6 +1623,8 @@ class SAM3StudentModel(nn.Module):
 
     def _clear_runtime_caches(self) -> None:
         self._visual_text_cache = None
+        if isinstance(getattr(self, "_pos_enc_cache", None), dict):
+            self._pos_enc_cache.clear()
         for m in self.modules():
             for attr in ("cache", "coord_cache", "_layer0_rpb_cache", "_enc_meta_cache"):
                 d = getattr(m, attr, None)
@@ -1688,7 +1729,16 @@ class SAM3StudentModel(nn.Module):
         enc.num_layers = self.num_enc_layers = len(enc.layers)
         dec.num_layers = self.num_dec_layers = len(dec.layers)
 
-        pos2 = [gh.backbone.vision_backbone.position_encoding(fpn2).to(fpn2.dtype)]
+        pe_key = (int(fpn2.shape[0]), int(fpn2.shape[-2]), int(fpn2.shape[-1]), dev, fpn2.dtype)
+        pe_cache = getattr(self, "_pos_enc_cache", None)
+        if not self.training and not torch.is_grad_enabled() and isinstance(pe_cache, dict):
+            pe_t = pe_cache.get(pe_key)
+            if pe_t is None:
+                pe_t = gh.backbone.vision_backbone.position_encoding(fpn2).to(fpn2.dtype).detach()
+                pe_cache[pe_key] = pe_t
+            pos2 = [pe_t]
+        else:
+            pos2 = [gh.backbone.vision_backbone.position_encoding(fpn2).to(fpn2.dtype)]
         has_boxes = boxes_cxcywh is not None and boxes_cxcywh.numel() > 0
         single_img = (not has_boxes) and n >= 1 and (
             img_ids_default or fpn2.shape[0] == 1 or int(img_ids.min().item()) == int(img_ids.max().item())
