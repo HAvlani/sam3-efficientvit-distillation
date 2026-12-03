@@ -31,6 +31,7 @@ import re
 import sys
 import time
 import zipfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -1602,10 +1603,15 @@ def _infer_text_ckpt_arch(text_ckpt: str | Path, fallback_student_ckpt: str | Pa
 
 
 def prepare_frozen_sam3_teacher(sam3: torch.nn.Module) -> torch.nn.Module:
-    """Freeze `sam3` teacher in eval mode and attach half-precision + eval-SDPA + Encoder fastpath patches."""
+    """Freeze `sam3` teacher in eval mode, disable teacher mask post-processing, and attach fastpath patches."""
     sam3.eval()
     for p in sam3.parameters():
         p.requires_grad_(False)
+    inst_pred = getattr(sam3, "inst_interactive_predictor", None)
+    transforms = getattr(inst_pred, "_transforms", None) if inst_pred is not None else None
+    if transforms is not None:
+        transforms.max_hole_area = 0.0
+        transforms.max_sprinkle_area = 0.0
     _patch_decoder_layers_on_module(sam3)
     return sam3
 
@@ -3647,7 +3653,7 @@ def run_batched_interactive_rollouts(
         )
 
     s_best1 = si1.detach().argmax(dim=1)
-    cur_s_logits = sm1[r_idx, s_best1].unsqueeze(1).detach()
+    cur_s_logits = sm1[r_idx, s_best1].unsqueeze(1).detach().clamp(-32.0, 32.0)
     tgt_err_np = (tgt_err[:, :nh224, :nw224] > 0.5).cpu().numpy()
 
     # Passes 2/5 & 3/5: Batched 2-click and 3-click DT corrective rollouts (`multimask_output=False`)
@@ -3702,7 +3708,7 @@ def run_batched_interactive_rollouts(
                 + 0.35 * valid_dice_only(smc, tc_bin, nh224, nw224)
                 + 0.25 * F.mse_loss(sic.float(), 0.5 * sc_iou + 0.5 * tic_t)
             )
-        cur_s_logits = smc.detach()
+        cur_s_logits = smc.detach().clamp(-32.0, 32.0)
 
     # Passes 4/5 & 5/5: Batched box single-mask (`slot 0`) + multimask (`slots 1..3`) across all `R` proposals
     boxes_np = tgt_boxes.detach().cpu().numpy().astype(np.float32)
@@ -4008,6 +4014,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_cli_overrides(args: argparse.Namespace, argv: list[str] | None = None) -> set[str]:
+    """Apply phase-specific CLI defaults/aliases and return explicitly passed `--flag` names."""
+    raw_argv = sys.argv[1:] if argv is None else argv
+    argv_flags = {a.split("=", 1)[0] for a in raw_argv if a.startswith("--")}
+    if args.phase == "text_align":
+        if "--steps" not in argv_flags:
+            args.steps = 300
+        if "--lr" not in argv_flags:
+            args.lr = 2.0e-4
+        if "--batch_size" not in argv_flags:
+            args.batch_size = 64
+    elif args.phase == "grounding":
+        if "--steps" in argv_flags and "--end_step" not in argv_flags:
+            args.end_step = int(args.start_step) + int(args.steps)
+            if "--total_schedule_steps" not in argv_flags:
+                args.total_schedule_steps = int(args.end_step)
+    return argv_flags
+
+
+def _resolve_init_padding_mask(
+    ck_init: Mapping[str, Any],
+    args: argparse.Namespace,
+    argv_flags: set[str],
+) -> bool:
+    """Preserve `ck_init['use_padding_mask']` unless `--enable_padding_mask` was explicitly passed on CLI."""
+    if "--enable_padding_mask" in argv_flags:
+        return bool(args.enable_padding_mask)
+    return bool(ck_init.get("use_padding_mask", False))
+
+
 def main() -> None:
     parser = build_arg_parser()
     args = parser.parse_args()
@@ -4020,14 +4056,7 @@ def main() -> None:
         if not args.out_ckpt:
             parser.error("the following arguments are required: --out_ckpt")
 
-    if args.phase == "text_align":
-        argv_flags = {a.split("=", 1)[0] for a in sys.argv[1:] if a.startswith("--")}
-        if "--steps" not in argv_flags:
-            args.steps = 300
-        if "--lr" not in argv_flags:
-            args.lr = 2.0e-4
-        if "--batch_size" not in argv_flags:
-            args.batch_size = 64
+    argv_flags = _resolve_cli_overrides(args)
 
     os.environ["HF_HUB_OFFLINE"] = "1"
     data_dir = Path(args.data_dir)
@@ -4060,7 +4089,7 @@ def main() -> None:
 
         if args.init_ckpt and Path(args.init_ckpt).exists():
             model, ck_init = load_student_model(args.init_ckpt, repos_dir=args.repos_dir, device=device, eval_mode=False)
-            model.use_padding_mask = bool(args.enable_padding_mask)
+            model.use_padding_mask = _resolve_init_padding_mask(ck_init, args, argv_flags)
             dms = bool(ck_init.get("dynamic_multimask_stability", getattr(model, "dynamic_multimask_stability", False)))
             model.dynamic_multimask_stability = dms
             model.mask_decoder.dynamic_multimask_via_stability = dms
