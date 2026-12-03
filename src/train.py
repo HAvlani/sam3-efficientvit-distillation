@@ -465,7 +465,11 @@ def load_zero_label_vocab(vocab_file: str | Path = "") -> dict[str, list[str]]:
     if vf:
         p = Path(vf)
         if not p.exists():
-            raise FileNotFoundError(f"Missing --vocab_file: {p}")
+            alt = Path(__file__).resolve().parent.parent / vf
+            if alt.exists():
+                p = alt
+            else:
+                raise FileNotFoundError(f"Missing --vocab_file: {p}")
         if p.suffix.lower() == ".json":
             raw = json.loads(p.read_text())
             if isinstance(raw, dict):
@@ -727,48 +731,288 @@ def select_prompts_from_teacher_scores(
     return chosen[:m_eff], [cand_phrases[i] for i in chosen[:m_eff]], strong_pos
 
 
-def list_unlabeled_zip_images(zip_path: str | Path) -> list[str]:
-    """List RGB image members directly from a `.zip` archive without opening any annotation files."""
+UNLABELED_ZIP_BLOCKLIST: tuple[str, ...] = (
+    "val2017",
+    "dis-vd",
+    "dis_vd",
+    "dis-te",
+    "dis_te",
+    "thinobject5k-te",
+    "thinobject5k_test",
+    "images_test",
+    "coift",
+    "hrsod_test",
+    "hrsod",
+    "saco",
+    "lvis_v1_val",
+    "duts-te",
+    "duts_te",
+    "ecssd",
+    "/gt/",
+    "/masks/",
+    "masks_train",
+    "masks_test",
+    "masks_max255",
+    "__macosx",
+)
+
+
+def is_blocked_unlabeled_path(path_or_member: str | Path, is_archive: bool = False) -> bool:
+    """Return True if an archive path or zip member matches any eval split, GT mask folder, or macOS resource entry."""
+    norm = str(path_or_member).replace("\\", "/").strip()
+    if not norm:
+        return False
+    if is_archive:
+        p = Path(norm)
+        tail = "/".join(p.parts[-2:]) if len(p.parts) >= 2 else p.name
+        probe = f"/{tail.lower()}/"
+        return any(b in probe for b in UNLABELED_ZIP_BLOCKLIST)
+    if Path(norm).name.startswith("._"):
+        return True
+    probe = f"/{norm.lstrip('/').lower()}"
+    return any(b in probe for b in UNLABELED_ZIP_BLOCKLIST)
+
+
+def list_unlabeled_zip_images(zip_path: str | Path, prefix_filter: str = "") -> list[str]:
+    """List unlabeled `.jpg`/`.jpeg` RGB members from a `.zip` archive with hard eval-split & GT-mask blocklist."""
+    if is_blocked_unlabeled_path(zip_path, is_archive=True):
+        return []
+    pref = prefix_filter.replace("\\", "/").lstrip("/") if prefix_filter else ""
+    if pref and is_blocked_unlabeled_path(pref, is_archive=False):
+        return []
     with zipfile.ZipFile(zip_path, "r") as zf:
-        return sorted(
-            n
-            for n in zf.namelist()
-            if not n.endswith("/")
-            and "__MACOSX" not in n
-            and not Path(n).name.startswith("._")
-            and n.lower().endswith((".jpg", ".jpeg", ".png"))
-        )
+        out: list[str] = []
+        for n in zf.namelist():
+            if n.endswith("/"):
+                continue
+            n_norm = n.replace("\\", "/").lstrip("/")
+            if pref and not n_norm.startswith(pref):
+                continue
+            if is_blocked_unlabeled_path(n_norm, is_archive=False):
+                continue
+            if n_norm.lower().endswith((".jpg", ".jpeg")):
+                out.append(n)
+        return sorted(out)
+
+
+def parse_extra_unlabeled_zips(
+    extra_zips: str | list[str | tuple[str | Path, str]] = "",
+    data_dir: str | Path | None = None,
+) -> list[tuple[Path, str]]:
+    """Parse `--extra_unlabeled_zips` (`'zip_path[:prefix_filter],...'`) into `(resolved_zip_path, prefix_filter)`."""
+    raw_specs: list[tuple[str, str]] = []
+    if isinstance(extra_zips, str):
+        for tok in extra_zips.split(","):
+            s = tok.strip()
+            if not s:
+                continue
+            colon_pos = s.find(":", 2 if (len(s) >= 2 and s[1] == ":") else 0)
+            if colon_pos >= 0:
+                raw_specs.append((s[:colon_pos].strip(), s[colon_pos + 1 :].strip()))
+            else:
+                raw_specs.append((s, ""))
+    else:
+        for item in extra_zips:
+            if isinstance(item, tuple | list) and len(item) == 2:
+                raw_specs.append((str(item[0]).strip(), str(item[1]).strip()))
+            elif str(item).strip():
+                s = str(item).strip()
+                colon_pos = s.find(":", 2 if (len(s) >= 2 and s[1] == ":") else 0)
+                if colon_pos >= 0:
+                    raw_specs.append((s[:colon_pos].strip(), s[colon_pos + 1 :].strip()))
+                else:
+                    raw_specs.append((s, ""))
+
+    resolved: list[tuple[Path, str]] = []
+    dd = Path(data_dir) if (data_dir is not None and str(data_dir).strip()) else None
+    for zp_s, pref in raw_specs:
+        if not zp_s:
+            continue
+        cand = Path(zp_s)
+        if not cand.exists() and dd is not None:
+            for alt in (dd / zp_s, dd / "datasets" / zp_s):
+                if alt.exists():
+                    cand = alt
+                    break
+        if is_blocked_unlabeled_path(cand, is_archive=True) or (pref and is_blocked_unlabeled_path(pref, is_archive=False)):
+            continue
+        if not cand.exists():
+            raise FileNotFoundError(f"Missing unlabeled zip archive in --extra_unlabeled_zips: {zp_s}")
+        resolved.append((cand, pref))
+    return resolved
+
+
+def resolve_primary_coco_zip(data_dir: Path) -> Path:
+    """Resolve `train2017.zip` under `data_dir / 'datasets'` or directly under `data_dir`."""
+    p1 = data_dir / "datasets" / "train2017.zip"
+    if p1.exists():
+        return p1
+    p2 = data_dir / "train2017.zip"
+    if p2.exists():
+        return p2
+    return p1
+
+
+class MultiZipUnlabeledPool:
+    """PID-safe multi-archive unlabeled RGB reader with hard eval-split blocklist and namespaced cache keys."""
+
+    def __init__(
+        self,
+        primary_zip: str | Path = "",
+        extra_zips: str | list[str | tuple[str | Path, str]] = "",
+        data_dir: str | Path | None = None,
+    ):
+        self.zip_paths: list[str] = []
+        self.zip_stems: list[str] = []
+        self.members_by_zip: list[list[str]] = []
+        self.items: list[tuple[int, str]] = []
+        self._readers: dict[tuple[int, int], LazyZipReader] = {}
+
+        idx_by_resolved: dict[str, int] = {}
+        seen_per_zip: dict[int, set[str]] = {}
+
+        def _register_spec(zp: Path, pref: str) -> None:
+            if is_blocked_unlabeled_path(zp, is_archive=True) or (pref and is_blocked_unlabeled_path(pref, is_archive=False)):
+                return
+            if not zp.exists():
+                return
+            imgs = list_unlabeled_zip_images(zp, prefix_filter=pref)
+            if not imgs:
+                return
+            rkey = str(zp.resolve())
+            z_idx = idx_by_resolved.get(rkey)
+            if z_idx is None:
+                z_idx = len(self.zip_paths)
+                idx_by_resolved[rkey] = z_idx
+                self.zip_paths.append(str(zp))
+                self.zip_stems.append(zp.stem)
+                self.members_by_zip.append([])
+                seen_per_zip[z_idx] = set()
+            seen_z = seen_per_zip[z_idx]
+            for m in imgs:
+                if m not in seen_z:
+                    seen_z.add(m)
+                    self.members_by_zip[z_idx].append(m)
+                    self.items.append((z_idx, m))
+
+        if str(primary_zip).strip():
+            pz = Path(primary_zip)
+            if not pz.exists() and not is_blocked_unlabeled_path(pz, is_archive=True):
+                raise FileNotFoundError(f"Missing primary unlabeled zip archive: {pz}")
+            _register_spec(pz, "")
+
+        for ez_p, ez_pref in parse_extra_unlabeled_zips(extra_zips, data_dir=data_dir):
+            _register_spec(ez_p, ez_pref)
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "zip_paths": self.zip_paths,
+            "zip_stems": self.zip_stems,
+            "members_by_zip": self.members_by_zip,
+            "items": self.items,
+            "_readers": {},
+        }
+
+    def _normalize_ref(self, ref: tuple[int, str] | str) -> tuple[int, str]:
+        if isinstance(ref, str):
+            return 0, ref
+        return int(ref[0]), str(ref[1])
+
+    def read_rgb(self, ref: tuple[int, str] | str) -> np.ndarray:
+        z_idx, rel_p = self._normalize_ref(ref)
+        rk = (os.getpid(), z_idx)
+        reader = self._readers.get(rk)
+        if reader is None:
+            reader = LazyZipReader(self.zip_paths[z_idx])
+            self._readers[rk] = reader
+        return reader.read_rgb(rel_p)
+
+    def cache_id(self, ref: tuple[int, str] | str) -> str:
+        """Return cache lookup ID: bare `rel_path` for single-zip / `train2017.zip` (`zip_idx=0`), else `'{stem}:{rel_path}'`."""
+        if isinstance(ref, str):
+            return ref
+        z_idx, rel_p = int(ref[0]), str(ref[1])
+        if z_idx == 0 and (len(self.zip_paths) == 1 or self.zip_stems[0] == "train2017"):
+            return rel_p
+        return f"{self.zip_stems[z_idx]}:{rel_p}"
+
+    def teacher_cache_key(self, ref: tuple[int, str] | str) -> str:
+        return teacher_cache_key(self.cache_id(ref))
+
+    def select_schedule(
+        self,
+        teacher_cache: TeacherTrunkCache | None = None,
+        seed: int = 42,
+        min_cached_pool: int = 128,
+    ) -> list[tuple[int, str]]:
+        """Deterministically shuffle per-archive pools (preserving cache hits per archive) and interleave extra zips."""
+        if not self.members_by_zip:
+            return []
+        per_zip: list[list[tuple[int, str]]] = []
+        for z_idx, members in enumerate(self.members_by_zip):
+            shuf = [(z_idx, m) for m in members]
+            random.Random(seed + z_idx * 1009).shuffle(shuf)
+            if teacher_cache is not None and teacher_cache.enabled:
+                cached = [r for r in shuf if teacher_cache.has(self.cache_id(r))]
+                if cached and (len(cached) >= min_cached_pool or len(cached) == len(shuf)):
+                    sel = cached
+                elif cached:
+                    cset = set(cached)
+                    sel = cached + [r for r in shuf if r not in cset]
+                else:
+                    sel = shuf
+            else:
+                sel = shuf
+            if sel:
+                per_zip.append(sel)
+
+        if not per_zip:
+            return []
+        if len(per_zip) == 1:
+            return per_zip[0]
+
+        primary = per_zip[0]
+        extras = per_zip[1:]
+        total_extra = sum(len(g) for g in extras)
+        n_slots = max(len(primary) + total_extra, 3 * max(1, len(extras)))
+        out: list[tuple[int, str]] = []
+        p_cur = 0
+        e_curs = [0] * len(extras)
+        e_group = 0
+        for slot in range(n_slots):
+            if slot % 3 == 2:
+                g = extras[e_group % len(extras)]
+                out.append(g[e_curs[e_group % len(extras)] % len(g)])
+                e_curs[e_group % len(extras)] += 1
+                e_group += 1
+            else:
+                out.append(primary[p_cur % len(primary)])
+                p_cur += 1
+        return out
 
 
 def list_unlabeled_hqseg_train_images(
     dis_zip_path: str | Path,
     thin_zip_path: str | Path,
 ) -> list[tuple[str, str]]:
-    """Index raw train-split RGB image members `(zip_path, img_member)` from HQSeg archives (zero mask files)."""
+    """Index raw train-split `.jpg`/`.jpeg` RGB members `(zip_path, img_member)` from HQSeg archives (zero GT masks)."""
     items: list[tuple[str, str]] = []
-    if os.path.exists(dis_zip_path):
+    if os.path.exists(dis_zip_path) and not is_blocked_unlabeled_path(dis_zip_path, is_archive=True):
         zp = str(dis_zip_path)
-        with zipfile.ZipFile(zp, "r") as zf:
-            for n in sorted(zf.namelist()):
-                low = n.lower()
-                if (
-                    not n.endswith("/")
-                    and "__MACOSX" not in n
-                    and "DIS-TR/" in n
-                    and "/im/" in low
-                    and low.endswith((".jpg", ".jpeg", ".png"))
-                ):
-                    items.append((zp, n))
+        for n in list_unlabeled_zip_images(zp):
+            low = n.lower()
+            if "dis-tr/" in low and "/im/" in low:
+                items.append((zp, n))
 
-    if os.path.exists(thin_zip_path):
+    if os.path.exists(thin_zip_path) and not is_blocked_unlabeled_path(thin_zip_path, is_archive=True):
         zp = str(thin_zip_path)
-        with zipfile.ZipFile(zp, "r") as zf:
-            for n in sorted(zf.namelist()):
-                low = n.lower()
-                if n.endswith("/") or "__MACOSX" in n or not low.endswith((".jpg", ".jpeg", ".png")):
-                    continue
-                if ("HRSOD/" in n and "/images/" in low) or ("ThinObject5K/" in n and "/images_train/" in low):
-                    items.append((zp, n))
+        for n in list_unlabeled_zip_images(zp):
+            low = n.lower()
+            if "thinobject5k/" in low and "/images_train/" in low:
+                items.append((zp, n))
     return items
 
 
@@ -1200,17 +1444,24 @@ def build_teacher_cache(
     cache_dir.mkdir(parents=True, exist_ok=True)
     existing = TeacherTrunkCache(cache_dir)
 
-    coco_zip = data_dir / "datasets" / "train2017.zip"
+    coco_zip = resolve_primary_coco_zip(data_dir)
     rel_imgs = list_unlabeled_zip_images(coco_zip) if coco_zip.exists() else []
     random.Random(42).shuffle(rel_imgs)
 
     include_hqseg = bool(getattr(args, "include_hqseg_cache", True))
     hq_pairs: list[tuple[str, str]] = []
     if include_hqseg:
-        hq_pairs = list_unlabeled_hqseg_train_images(
-            data_dir / "datasets" / "DIS5K.zip",
-            data_dir / "datasets" / "thin_object_detection.zip",
+        hq_pairs.extend(
+            list_unlabeled_hqseg_train_images(
+                data_dir / "datasets" / "DIS5K.zip",
+                data_dir / "datasets" / "thin_object_detection.zip",
+            )
         )
+    for ez_p, ez_pref in parse_extra_unlabeled_zips(getattr(args, "extra_unlabeled_zips", ""), data_dir=data_dir):
+        for m in list_unlabeled_zip_images(ez_p, prefix_filter=ez_pref):
+            hq_pairs.append((str(ez_p), m))
+    if hq_pairs:
+        hq_pairs = list(dict.fromkeys(hq_pairs))
         random.Random(99).shuffle(hq_pairs)
 
     max_imgs = int(getattr(args, "cache_max_images", 0))
@@ -1327,13 +1578,31 @@ def build_teacher_cache(
 
 
 class _PIDSafeZipDataset(Dataset):
-    """Base Dataset wrapping `LazyZipReader` (which maintains an isolated handle per worker PID)."""
+    """Base Dataset wrapping `LazyZipReader` or `MultiZipUnlabeledPool` (isolated ZipFile handle per worker PID)."""
 
-    def __init__(self, zip_path: str | Path):
-        self._reader = LazyZipReader(zip_path)
+    def __init__(self, zip_path: str | Path | MultiZipUnlabeledPool):
+        if isinstance(zip_path, MultiZipUnlabeledPool):
+            self._pool: MultiZipUnlabeledPool | None = zip_path
+            self._reader: LazyZipReader | None = None
+        else:
+            self._pool = None
+            self._reader = LazyZipReader(zip_path)
 
     def _get_reader(self) -> LazyZipReader:
+        assert self._reader is not None
         return self._reader
+
+    def _read_rgb(self, ref: tuple[int, str] | str) -> np.ndarray:
+        if self._pool is not None:
+            return self._pool.read_rgb(ref)
+        assert self._reader is not None
+        rel_p = ref[1] if isinstance(ref, tuple) else ref
+        return self._reader.read_rgb(rel_p)
+
+    def _cache_id(self, ref: tuple[int, str] | str) -> str:
+        if self._pool is not None:
+            return self._pool.cache_id(ref)
+        return ref[1] if isinstance(ref, tuple) else str(ref)
 
 
 class PyramidZipDataset(_PIDSafeZipDataset):
@@ -1341,8 +1610,8 @@ class PyramidZipDataset(_PIDSafeZipDataset):
 
     def __init__(
         self,
-        zip_path: str | Path,
-        imgs: list[str],
+        zip_path: str | Path | MultiZipUnlabeledPool,
+        imgs: list[Any],
         steps: int,
         batch_size: int,
         img_size: int = 896,
@@ -1368,9 +1637,9 @@ class PyramidZipDataset(_PIDSafeZipDataset):
         step_idx, bi = divmod(idx, self.batch_size)
         global_idx = ((step_idx * self.world_size + self.rank) * self.batch_size + bi) % len(self.imgs)
         rel_p = self.imgs[global_idx]
-        rgb = self._get_reader().read_rgb(rel_p)
+        rgb = self._read_rgb(rel_p)
         x_s, (nh, nw), _ = preprocess_letterbox(rgb, img_size=self.img_size)
-        xs_cached = self.teacher_cache.get(rel_p)
+        xs_cached = self.teacher_cache.get(self._cache_id(rel_p))
         if xs_cached is None:
             lb_rgb, _, _ = letterbox_rgb(rgb, img_size=self.img_size)
             x_teach: torch.Tensor | None = preprocess_teacher_letterbox(lb_rgb, resolution=self.teacher_resolution)
@@ -1419,8 +1688,8 @@ class GroundingZipDataset(_PIDSafeZipDataset):
 
     def __init__(
         self,
-        zip_path: str | Path,
-        items: list[tuple[str, list[str]]],
+        zip_path: str | Path | MultiZipUnlabeledPool,
+        items: list[tuple[Any, list[str]]],
         img_size: int = 896,
         teacher_resolution: int = 1008,
         teacher_cache_dir: str | Path = "",
@@ -1440,14 +1709,14 @@ class GroundingZipDataset(_PIDSafeZipDataset):
 
     def __getitem__(self, idx: int):
         rel_p, cand_p = self.items[idx]
-        rgb = self._get_reader().read_rgb(rel_p)
+        rgb = self._read_rgb(rel_p)
         item_rng = random.Random((self.seed * 1000003) + int(idx) * 9176 + 17)
         is_cropped = (self.multiscale_crop_prob > 0.0) and (item_rng.random() < self.multiscale_crop_prob)
         if is_cropped:
             rgb = apply_multiscale_crop(rgb, item_rng, scale_range=(0.55, 0.85))
             xs_cached = None
         else:
-            xs_cached = self.teacher_cache.get(rel_p)
+            xs_cached = self.teacher_cache.get(self._cache_id(rel_p))
         x_s, (nh, nw), _ = preprocess_letterbox(rgb, img_size=self.img_size)
         if xs_cached is None:
             lb_rgb, _, _ = letterbox_rgb(rgb, img_size=self.img_size)
@@ -1849,7 +2118,7 @@ def init_vision_trunk(model: SAM3StudentModel, data_dir: Path, warmstart_v2_ckpt
 class _BNCalibZipDataset(_PIDSafeZipDataset):
     """Lightweight student-only `(x_s)` dataset for post-training exact cumulative `BatchNorm` recalibration."""
 
-    def __init__(self, zip_path: str | Path, imgs: list[str], img_size: int = 896):
+    def __init__(self, zip_path: str | Path | MultiZipUnlabeledPool, imgs: list[Any], img_size: int = 896):
         super().__init__(zip_path)
         self.imgs = imgs
         self.img_size = int(img_size)
@@ -1858,7 +2127,7 @@ class _BNCalibZipDataset(_PIDSafeZipDataset):
         return len(self.imgs)
 
     def __getitem__(self, idx: int) -> torch.Tensor:
-        rgb = self._get_reader().read_rgb(self.imgs[idx % len(self.imgs)])
+        rgb = self._read_rgb(self.imgs[idx % len(self.imgs)])
         x_s, _, _ = preprocess_letterbox(rgb, img_size=self.img_size)
         return x_s
 
@@ -2342,6 +2611,9 @@ def batch_smooth_grounding_loss(
     z_cond_t: torch.Tensor,
     bx_t: torch.Tensor,
     hs_t_top2: torch.Tensor,
+    aux_dec_s: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    aux_dec_t: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    aux_dec_weight: float = 0.0,
 ) -> tuple[
     torch.Tensor,
     dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
@@ -2423,7 +2695,24 @@ def batch_smooth_grounding_loss(
             pos_scores.append(mp_t)
         elif tag == "neg" and isinstance(mp_t, torch.Tensor):
             neg_scores.append(mp_t)
-    return l_grd / float(max(1, n_tot)), match_by_q, pos_scores, neg_scores
+    l_out = l_grd / float(max(1, n_tot))
+    if aux_dec_weight > 0.0 and aux_dec_s is not None and aux_dec_t is not None:
+        zp_s_aux, zc_s_aux, bx_s_aux = aux_dec_s
+        zp_t_aux, zc_t_aux, bx_t_aux = aux_dec_t
+        n_aux = min(int(zp_s_aux.shape[0]), int(zp_t_aux.shape[0]))
+        if n_aux > 0:
+            l_aux = torch.tensor(0.0, device=bx_s.device)
+            for li in range(n_aux):
+                for qi in range(n_tot):
+                    lq_aux, _, _, _ = smooth_grounding_loss(
+                        zp_s_aux[li, qi], zc_s_aux[li, qi], bx_s_aux[li, qi], hs_s_top2[li, qi],
+                        zp_t_aux[li, qi], zc_t_aux[li, qi], bx_t_aux[li, qi], hs_t_top2[li, qi],
+                        precomputed=pre_list[qi],
+                        return_tensor_score=True,
+                    )
+                    l_aux = l_aux + lq_aux
+            l_out = l_out + float(aux_dec_weight) * (l_aux / float(max(1, n_aux * n_tot)))
+    return l_out, match_by_q, pos_scores, neg_scores
 
 
 def weighted_valid_mask_loss(
@@ -2561,15 +2850,18 @@ def run_phase_pyramid(
 
     bs = args.batch_size
     teacher_res = int(getattr(proc, "resolution", 1008))
-    zip_path = data_dir / "datasets" / "train2017.zip"
+    zip_path = resolve_primary_coco_zip(data_dir)
     tcache_dir = getattr(args, "teacher_cache_dir", "")
-    imgs = select_unlabeled_images_with_cache(
-        list_unlabeled_zip_images(zip_path),
-        TeacherTrunkCache(tcache_dir),
-        seed=42,
+    pool = MultiZipUnlabeledPool(
+        primary_zip=(zip_path if zip_path.exists() else ""),
+        extra_zips=getattr(args, "extra_unlabeled_zips", ""),
+        data_dir=data_dir,
     )
+    if len(pool) == 0:
+        raise ValueError("No valid unlabeled RGB images found in MultiZipUnlabeledPool for pyramid phase.")
+    imgs = pool.select_schedule(TeacherTrunkCache(tcache_dir), seed=42)
     ds = PyramidZipDataset(
-        zip_path=zip_path,
+        zip_path=pool,
         imgs=imgs,
         steps=args.steps,
         batch_size=bs,
@@ -2581,7 +2873,7 @@ def run_phase_pyramid(
     )
     loader = _make_dataloader(ds, batch_size=bs, num_workers=args.num_workers, device=device, collate_fn=_collate_pyramid)
     bn_cal_loader = (
-        DataLoader(_BNCalibZipDataset(zip_path, imgs[:512], img_size=model.img_size), batch_size=max(4, min(8, bs * 2)), shuffle=False, num_workers=0)
+        DataLoader(_BNCalibZipDataset(pool, imgs[:512], img_size=model.img_size), batch_size=max(4, min(8, bs * 2)), shuffle=False, num_workers=0)
         if trunk_bn_trained
         else None
     )
@@ -2590,7 +2882,7 @@ def run_phase_pyramid(
     if rank == 0:
         print(
             f"[Phase: pyramid] backbone={model.backbone_name} only_cfpn_hr={args.only_concept_highres} "
-            f"student_amp={use_student_amp} cache={bool(ds.teacher_cache.enabled)} "
+            f"pool={len(pool)} ({len(pool.zip_paths)} zips) student_amp={use_student_amp} cache={bool(ds.teacher_cache.enabled)} "
             f"bs={bs}x{world_size} workers={args.num_workers} steps={args.steps}...",
             flush=True,
         )
@@ -2809,6 +3101,47 @@ def _configure_grounding_trainable(
     return opt, all_trainable, readout_params, readout_init, text_params, detr_params, detr_init
 
 
+class _EncoderLayerHookCapture:
+    """Zero-leak forward-hook capture for intermediate `TransformerEncoderFusion` spatial token outputs."""
+
+    def __init__(self, layers: torch.nn.ModuleList | list[torch.nn.Module], target_indices: list[int]):
+        self.outputs: dict[int, torch.Tensor] = {}
+        self._active: bool = False
+        self._handles: list[Any] = []
+        target_set = {int(i) for i in target_indices}
+        for idx, layer in enumerate(layers):
+            if idx in target_set:
+                self._handles.append(layer.register_forward_hook(self._make_hook(idx)))
+
+    def _make_hook(self, idx: int):
+        def _hook(_mod: torch.nn.Module, _inp: Any, out: Any) -> None:
+            if self._active and idx not in self.outputs:
+                tensor_out = out[0] if isinstance(out, tuple | list) else out
+                if isinstance(tensor_out, torch.Tensor):
+                    self.outputs[idx] = tensor_out
+
+        return _hook
+
+    @contextlib.contextmanager
+    def capture(self):
+        self.outputs.clear()
+        self._active = True
+        try:
+            yield self.outputs
+        finally:
+            self._active = False
+
+    def clear(self) -> None:
+        self.outputs.clear()
+
+    def close(self) -> None:
+        self._active = False
+        self.outputs.clear()
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+
+
 def score_and_select_teacher_grounding(
     sam3: Any,
     bb_out: dict[str, Any],
@@ -2820,6 +3153,9 @@ def score_and_select_teacher_grounding(
     img_keys: list[str] | None = None,
     is_cropped: list[bool] | None = None,
     max_chunk_prompts: int = 32,
+    num_student_dec_layers: int | None = None,
+    teacher_enc_capture: _EncoderLayerHookCapture | None = None,
+    teacher_enc_indices: list[int] | None = None,
 ) -> dict[str, Any]:
     """Score candidate zero-label phrases per image with `sam3` and slice down to `m_per_img` selected prompts."""
     from sam3.model.box_ops import box_cxcywh_to_xyxy
@@ -2849,7 +3185,12 @@ def score_and_select_teacher_grounding(
     slm_parts: list[torch.Tensor] = []
     has_slf = True
     z_pres_parts, z_cond_parts, bx_parts, pb_parts = [], [], [], []
+    z_pres_all_parts, z_cond_all_parts, bx_all_parts = [], [], []
+    dec_kd_idx: list[int] | None = None
+    enc_idx_list = list(teacher_enc_indices) if teacher_enc_indices else []
+    enc_aux_parts: list[list[torch.Tensor]] = [[] for _ in enc_idx_list]
     hs_parts, enc_hs_parts, pae_parts, pm_parts = [], [], [], []
+    t_h, t_w = bb_out["backbone_fpn"][-1].shape[-2:]
 
     for chunk_b in img_chunks:
         c_phrases: list[str] = []
@@ -2880,7 +3221,12 @@ def score_and_select_teacher_grounding(
         )
         bb_c = {**bb_out, "language_features": tlf_c, "language_mask": tlm_c}
         pt_c, pm_c, bb_c = sam3._encode_prompt(bb_c, find_c, sam3._get_dummy_prompt(num_prompts=n_c))
-        bb_c, enc_c, _ = sam3._run_encoder(bb_c, find_c, pt_c, pm_c)
+        if teacher_enc_capture is not None and enc_idx_list:
+            with teacher_enc_capture.capture() as t_enc_map:
+                bb_c, enc_c, _ = sam3._run_encoder(bb_c, find_c, pt_c, pm_c)
+        else:
+            t_enc_map = None
+            bb_c, enc_c, _ = sam3._run_encoder(bb_c, find_c, pt_c, pm_c)
         out_c = {"encoder_hidden_states": enc_c["encoder_hidden_states"]}
         out_c, hs_c_all = sam3._run_decoder(
             memory=enc_c["encoder_hidden_states"], pos_embed=enc_c["pos_embed"], src_mask=enc_c["padding_mask"],
@@ -2933,12 +3279,34 @@ def score_and_select_teacher_grounding(
         pae_parts.append(enc_c["prompt_after_enc"][:, idx_t])
         pm_parts.append(pm_c[idx_t])
 
+        if (
+            "_all_pred_logits" in out_c
+            and "_all_pred_boxes_xyxy" in out_c
+            and "_all_presence_logit_dec" in out_c
+        ):
+            l_t_tot = int(out_c["_all_pred_logits"].shape[0])
+            dec_kd_idx = (
+                _select_strided_layer_indices(int(num_student_dec_layers), l_t_tot)
+                if num_student_dec_layers is not None
+                else list(range(l_t_tot))
+            )
+            z_pres_all_parts.append(out_c["_all_presence_logit_dec"][dec_kd_idx][:, idx_t, 0].float())
+            z_cond_all_parts.append(out_c["_all_pred_logits"][dec_kd_idx][:, idx_t, :, 0].float())
+            bx_all_parts.append(out_c["_all_pred_boxes_xyxy"][dec_kd_idx][:, idx_t].float().clamp(0.0, 1.0))
+
+        if t_enc_map is not None and teacher_enc_capture is not None:
+            n_sub = len(sel_c_idx)
+            for li_pos, t_lid in enumerate(enc_idx_list):
+                if t_lid in t_enc_map:
+                    e_seq = t_enc_map[t_lid][idx_t, : t_h * t_w]
+                    enc_aux_parts[li_pos].append(e_seq.permute(0, 2, 1).reshape(n_sub, -1, t_h, t_w).detach())
+            teacher_enc_capture.clear()
+
     def _cat(parts: list[torch.Tensor], dim: int) -> torch.Tensor:
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=dim)
 
     hs_t_all = _cat(hs_parts, dim=1)
     enc_hs_t = _cat(enc_hs_parts, dim=1)
-    t_h, t_w = bb_out["backbone_fpn"][-1].shape[-2:]
     n_sel = len(sel_phrases_all)
     t_fused = enc_hs_t[: t_h * t_w].permute(1, 2, 0).reshape(n_sel, -1, t_h, t_w)
 
@@ -2948,7 +3316,7 @@ def score_and_select_teacher_grounding(
         else (None, None)
     )
 
-    return {
+    res: dict[str, Any] = {
         "flat_phrases": sel_phrases_all,
         "flat_img_ids": sel_img_ids_all,
         "joint_t_max_list": sel_jmax_all,
@@ -2967,6 +3335,14 @@ def score_and_select_teacher_grounding(
         "pm_t": _cat(pm_parts, dim=0),
         "t_fused": t_fused,
     }
+    if dec_kd_idx is not None and z_pres_all_parts and z_cond_all_parts and bx_all_parts:
+        res["dec_kd_idx"] = dec_kd_idx
+        res["z_pres_t_all"] = _cat(z_pres_all_parts, dim=1)
+        res["z_cond_t_all"] = _cat(z_cond_all_parts, dim=1)
+        res["bx_t_all"] = _cat(bx_all_parts, dim=1)
+    if enc_aux_parts and all(len(p) > 0 for p in enc_aux_parts):
+        res["t_enc_aux"] = [_cat(p, dim=0) for p in enc_aux_parts]
+    return res
 
 
 def run_phase_grounding(
@@ -3015,13 +3391,16 @@ def run_phase_grounding(
         if rank == 0:
             print(f"Resumed grounding phase from {args.resume_state} at step {args.start_step}", flush=True)
 
-    zip_path = data_dir / "datasets" / "train2017.zip"
+    zip_path = resolve_primary_coco_zip(data_dir)
     tcache_dir = getattr(args, "teacher_cache_dir", "")
-    imgs = select_unlabeled_images_with_cache(
-        list_unlabeled_zip_images(zip_path),
-        TeacherTrunkCache(tcache_dir),
-        seed=303,
+    pool = MultiZipUnlabeledPool(
+        primary_zip=(zip_path if zip_path.exists() else ""),
+        extra_zips=getattr(args, "extra_unlabeled_zips", ""),
+        data_dir=data_dir,
     )
+    if len(pool) == 0:
+        raise ValueError("No valid unlabeled RGB images found in MultiZipUnlabeledPool for grounding phase.")
+    imgs = pool.select_schedule(TeacherTrunkCache(tcache_dir), seed=303)
     calib_imgs = imgs[:512]
     vocab = load_zero_label_vocab(getattr(args, "vocab_file", ""))
     v_emb, phrase_to_idx = build_vocab_embeddings(vocab["all"], sam3, device=device, amp_dtype=amp_dtype)
@@ -3030,9 +3409,9 @@ def run_phase_grounding(
     m_per_img = args.prompts_per_image
     k_pool = max(m_per_img, int(getattr(args, "vocab_pool_size", 8)))
     crop_prob = float(getattr(args, "multiscale_crop_prob", 0.25))
-    rank_items: list[tuple[str, list[str]]] = []
+    rank_items: list[tuple[Any, list[str]]] = []
     for step in range(args.start_step + 1, args.end_step + 1):
-        step_items: list[tuple[str, list[str]]] = []
+        step_items: list[tuple[Any, list[str]]] = []
         for gbi in range(bs * world_size):
             rel_p = imgs[((step - 1) * bs * world_size + gbi) % len(imgs)]
             cand_p = sample_zero_label_candidates(vocab, rng, k_pool=k_pool)
@@ -3041,7 +3420,7 @@ def run_phase_grounding(
 
     teacher_res = int(getattr(proc, "resolution", 1008))
     ds = GroundingZipDataset(
-        zip_path=zip_path,
+        zip_path=pool,
         items=rank_items,
         img_size=model.img_size,
         teacher_resolution=teacher_res,
@@ -3051,7 +3430,7 @@ def run_phase_grounding(
     )
     loader = _make_dataloader(ds, batch_size=bs, num_workers=args.num_workers, device=device, collate_fn=_collate_grounding)
     bn_cal_loader = (
-        DataLoader(_BNCalibZipDataset(zip_path, calib_imgs, img_size=model.img_size), batch_size=8, shuffle=False, num_workers=0)
+        DataLoader(_BNCalibZipDataset(pool, calib_imgs, img_size=model.img_size), batch_size=8, shuffle=False, num_workers=0)
         if trunk_bn_trained
         else None
     )
@@ -3100,11 +3479,24 @@ def run_phase_grounding(
         with torch.no_grad(), _amp_ctx(device, amp_dtype):
             sv_frozen_f, sv_frozen_m = model.text_encoder.forward_tokens(tokenizer(["visual"], context_length=32).to(device))
 
+    n_s_dec = int(len(model.grounding_head.transformer.decoder.layers))
+    n_s_enc = int(len(model.grounding_head.transformer.encoder.layers))
+    n_t_enc = int(len(sam3.transformer.encoder.layers))
+    raw_aux_dec_w = float(getattr(args, "aux_dec_weight", 0.4))
+    aux_dec_w = raw_aux_dec_w if (n_s_dec > 1 and raw_aux_dec_w > 0.0 and not only_box_geo) else 0.0
+    raw_aux_enc_w = float(getattr(args, "aux_enc_weight", 0.3))
+    aux_enc_w = raw_aux_enc_w if (n_s_enc > 1 and raw_aux_enc_w > 0.0 and not only_box_geo) else 0.0
+    enc_kd_idx_aux = _select_strided_layer_indices(n_s_enc, n_t_enc)[:-1] if aux_enc_w > 0.0 else []
+    s_enc_idx_aux = list(range(n_s_enc - 1)) if aux_enc_w > 0.0 else []
+
     if rank == 0:
         print(
-            f"[Phase: grounding] zero-label vocab={len(vocab['all'])} pool={k_pool}->{m_per_img} pos_mem={len(pos_memory)} "
-            f"crop_prob={crop_prob:.2f} backbone={model.backbone_name} neck={getattr(model, 'neck_variant', 'dual')} "
-            f"tune_txt={tune_txt} tune_readout={bool(readout_params)} student_amp={use_student_amp} cache={bool(ds.teacher_cache.enabled)} "
+            f"[Phase: grounding] zero-label vocab={len(vocab['all'])} pool_imgs={len(pool)} ({len(pool.zip_paths)} zips) "
+            f"cands={k_pool}->{m_per_img} pos_mem={len(pos_memory)} crop_prob={crop_prob:.2f} "
+            f"backbone={model.backbone_name} neck={getattr(model, 'neck_variant', 'dual')} "
+            f"aux_dec_w={aux_dec_w:.2f} aux_enc_w={aux_enc_w:.2f} "
+            f"tune_txt={tune_txt} tune_readout={bool(readout_params)} tune_detr={bool(detr_params)} "
+            f"student_amp={use_student_amp} cache={bool(ds.teacher_cache.enabled)} "
             f"bs={bs}x{world_size}x{m_per_img} prompts workers={args.num_workers} | steps {args.start_step + 1}..{args.end_step}...",
             flush=True,
         )
@@ -3114,491 +3506,557 @@ def run_phase_grounding(
     pos_ps_t: list[torch.Tensor] = []
     neg_ps_t: list[torch.Tensor] = []
 
-    for step, batch in enumerate(loader, start=args.start_step + 1):
-        x_t = batch["x_s"].to(device, non_blocking=non_block)
-        hw56, hw112, hw224 = batch["hw56"], batch["hw112"], batch["hw224"]
-        is_cropped = batch.get("is_cropped", [False] * len(hw56))
-        step_off = (step - args.start_step - 1) * bs
-        step_img_keys = [teacher_cache_key(rank_items[step_off + bi][0]) for bi in range(len(hw56))]
-        cand_ps = resolve_step_candidates(
-            batch["cand_ps"], step_img_keys, pos_memory, vocab, online_rng,
-            m_per_img=m_per_img, vocab_pool_size=k_pool,
-            v_emb=v_emb, phrase_to_idx=phrase_to_idx, is_cropped=is_cropped,
-        )
+    t_enc_cap = _EncoderLayerHookCapture(sam3.transformer.encoder.layers, enc_kd_idx_aux)
+    s_enc_cap = _EncoderLayerHookCapture(model.grounding_head.transformer.encoder.layers, s_enc_idx_aux)
+    if aux_dec_w > 0.0:
+        sam3._capture_aux_layers = True
+        sam3.transformer.decoder._capture_aux_layers = True
+        model.grounding_head._capture_aux_layers = True
+        model.grounding_head.transformer.decoder._capture_aux_layers = True
 
-        # Vectorized teacher forward + zero-label candidate scoring & selection
-        with torch.no_grad(), _amp_ctx(device, amp_dtype):
-            bb_out = forward_or_cached_teacher_batch(sam3, batch, device, non_block=non_block)
-            t_cfpn = bb_out["backbone_fpn"]
-            t_sam2 = bb_out["sam2_backbone_out"]["backbone_fpn"]
-            t_emb2 = t_sam2[2] + no_mem.to(t_sam2[2].dtype)
-
-            sel_t = score_and_select_teacher_grounding(
-                sam3=sam3,
-                bb_out=bb_out,
-                cand_ps=cand_ps,
-                encode_phrases_fn=_encode_batch_phrases,
-                m_per_img=m_per_img,
-                device=device,
-                pos_memory=pos_memory,
-                img_keys=step_img_keys,
-                is_cropped=is_cropped,
+    try:
+        for step, batch in enumerate(loader, start=args.start_step + 1):
+            x_t = batch["x_s"].to(device, non_blocking=non_block)
+            hw56, hw112, hw224 = batch["hw56"], batch["hw112"], batch["hw224"]
+            is_cropped = batch.get("is_cropped", [False] * len(hw56))
+            step_off = (step - args.start_step - 1) * bs
+            step_img_keys = [pool.teacher_cache_key(rank_items[step_off + bi][0]) for bi in range(len(hw56))]
+            cand_ps = resolve_step_candidates(
+                batch["cand_ps"], step_img_keys, pos_memory, vocab, online_rng,
+                m_per_img=m_per_img, vocab_pool_size=k_pool,
+                v_emb=v_emb, phrase_to_idx=phrase_to_idx, is_cropped=is_cropped,
             )
-            flat_phrases = sel_t["flat_phrases"]
-            flat_img_ids = sel_t["flat_img_ids"]
-            jmax_list = sel_t["joint_t_max_list"]
-            jarg_list = sel_t["joint_t_arg_list"]
-            n_tot = len(flat_phrases)
-            img_ids_t = sel_t["img_ids_t"]
-            slf_b, slm_b = sel_t["slf_b"], sel_t["slm_b"]
-            z_pres_t, z_cond_t, bx_t = sel_t["z_pres_t"], sel_t["z_cond_t"], sel_t["bx_t"]
-            hs_t_all, hs_t_top2 = sel_t["hs_t_all"], sel_t["hs_t_top2"]
-            t_fused = sel_t["t_fused"]
 
-            pos_q_cands = [qi for qi, jm in enumerate(jmax_list) if jm > 0.12]
-            if len(pos_q_cands) > 8:
-                pos_q_cands.sort(key=lambda qi: jmax_list[qi], reverse=True)
-                pos_q_cands = pos_q_cands[:8]
-            pos_q_list = pos_q_cands
-            pos_q_idx = torch.tensor(pos_q_list, dtype=torch.long, device=device)
+            # Vectorized teacher forward + zero-label candidate scoring & selection
+            with torch.no_grad(), _amp_ctx(device, amp_dtype):
+                bb_out = forward_or_cached_teacher_batch(sam3, batch, device, non_block=non_block)
+                t_cfpn = bb_out["backbone_fpn"]
+                t_sam2 = bb_out["sam2_backbone_out"]["backbone_fpn"]
+                t_emb2 = t_sam2[2] + no_mem.to(t_sam2[2].dtype)
 
-            g_sz = model.grid_size
-            is_1stage_pix = int(getattr(model, "pixel_decoder_stages", 3)) == 1
-            m_sz = (2 if is_1stage_pix else 4) * g_sz
-            t_seg_masks, t_sem_masks, t_inst_emb = None, None, None
-            if pos_q_list:
-                seg_t = forward_seg_with_embeds(
-                    sam3.segmentation_head,
-                    backbone_feats=t_cfpn,
-                    obj_queries=hs_t_all[:, pos_q_idx],
-                    image_ids=img_ids_t[pos_q_idx],
-                    encoder_hidden_states=sel_t["enc_hs_t"][:, pos_q_idx],
-                    prompt=sel_t["prompt_after_enc_t"][:, pos_q_idx],
-                    prompt_mask=sel_t["pm_t"][pos_q_idx],
+                sel_t = score_and_select_teacher_grounding(
+                    sam3=sam3,
+                    bb_out=bb_out,
+                    cand_ps=cand_ps,
+                    encode_phrases_fn=_encode_batch_phrases,
+                    m_per_img=m_per_img,
+                    device=device,
+                    pos_memory=pos_memory,
+                    img_keys=step_img_keys,
+                    is_cropped=is_cropped,
+                    num_student_dec_layers=(n_s_dec if aux_dec_w > 0.0 else None),
+                    teacher_enc_capture=(t_enc_cap if aux_enc_w > 0.0 else None),
+                    teacher_enc_indices=(enc_kd_idx_aux if aux_enc_w > 0.0 else None),
                 )
-                t_seg_masks = F.interpolate(seg_t["pred_masks"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
-                t_sem_masks = F.interpolate(seg_t["semantic_seg"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
-                t_inst_emb = F.interpolate(seg_t["instance_embeds"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
+                flat_phrases = sel_t["flat_phrases"]
+                flat_img_ids = sel_t["flat_img_ids"]
+                jmax_list = sel_t["joint_t_max_list"]
+                jarg_list = sel_t["joint_t_arg_list"]
+                n_tot = len(flat_phrases)
+                img_ids_t = sel_t["img_ids_t"]
+                slf_b, slm_b = sel_t["slf_b"], sel_t["slm_b"]
+                z_pres_t, z_cond_t, bx_t = sel_t["z_pres_t"], sel_t["z_cond_t"], sel_t["bx_t"]
+                hs_t_all, hs_t_top2 = sel_t["hs_t_all"], sel_t["hs_t_top2"]
+                t_fused = sel_t["t_fused"]
 
-            # 1-box visual exemplar on image 0 (or up to 4 batch images under `--only_box_geometry`)
-            ex_items: list[tuple[int, torch.Tensor, tuple[torch.Tensor, ...]]] = []
-            ex_seed = None
-            ex_target = None
-            t_ex_seg_masks, t_ex_sem_masks, t_ex_inst_emb = None, None, None
-            if only_box_geo or (args.exemplar_every > 0 and (step % args.exemplar_every == 0)):
-                if only_box_geo:
-                    seen_bi: set[int] = set()
-                    cand_hits = sorted(
-                        [qi for qi in range(n_tot) if jmax_list[qi] > 0.35],
-                        key=lambda qi: jmax_list[qi],
-                        reverse=True,
-                    )
-                    sel_ex_qs: list[int] = []
-                    for qi in cand_hits:
-                        bi_q = flat_img_ids[qi]
-                        if bi_q not in seen_bi:
-                            seen_bi.add(bi_q)
-                            sel_ex_qs.append(qi)
-                        if len(sel_ex_qs) >= 4:
-                            break
-                else:
-                    im0_hits = [qi for qi in range(n_tot) if flat_img_ids[qi] == 0 and jmax_list[qi] > 0.40]
-                    sel_ex_qs = im0_hits[:1]
+                pos_q_cands = [qi for qi, jm in enumerate(jmax_list) if jm > 0.12]
+                if len(pos_q_cands) > 8:
+                    pos_q_cands.sort(key=lambda qi: jmax_list[qi], reverse=True)
+                    pos_q_cands = pos_q_cands[:8]
+                pos_q_list = pos_q_cands
+                pos_q_idx = torch.tensor(pos_q_list, dtype=torch.long, device=device)
 
-                for q0 in sel_ex_qs:
-                    bi_q = flat_img_ids[q0]
-                    top_k0 = jarg_list[q0]
-                    cxcy = sel_t["pred_boxes_t"][q0, top_k0].float().clone()
-                    cxcy[0] = (cxcy[0] + rng.uniform(-0.02, 0.02)).clamp(0.02, 0.98)
-                    cxcy[1] = (cxcy[1] + rng.uniform(-0.02, 0.02)).clamp(0.02, 0.98)
-                    cxcy[2] = (cxcy[2] * rng.uniform(0.95, 1.05)).clamp(0.02, 1.0)
-                    cxcy[3] = (cxcy[3] * rng.uniform(0.95, 1.05)).clamp(0.02, 1.0)
-                    seed_q = cxcy.view(1, 1, 4)
-                    find_e = FindStage(
-                        img_ids=torch.tensor([bi_q], dtype=torch.long, device=device),
-                        text_ids=torch.zeros(1, dtype=torch.long, device=device),
-                        input_boxes=None, input_boxes_mask=None, input_boxes_label=None,
-                        input_points=None, input_points_mask=None,
+                g_sz = model.grid_size
+                is_1stage_pix = int(getattr(model, "pixel_decoder_stages", 3)) == 1
+                m_sz = (2 if is_1stage_pix else 4) * g_sz
+                t_seg_masks, t_sem_masks, t_inst_emb = None, None, None
+                if pos_q_list:
+                    seg_t = forward_seg_with_embeds(
+                        sam3.segmentation_head,
+                        backbone_feats=t_cfpn,
+                        obj_queries=hs_t_all[:, pos_q_idx],
+                        image_ids=img_ids_t[pos_q_idx],
+                        encoder_hidden_states=sel_t["enc_hs_t"][:, pos_q_idx],
+                        prompt=sel_t["prompt_after_enc_t"][:, pos_q_idx],
+                        prompt_mask=sel_t["pm_t"][pos_q_idx],
                     )
-                    bb_e = {**bb_out, "language_features": t_vis_lf, "language_mask": t_vis_lm}
-                    geo_e = sam3._get_dummy_prompt(num_prompts=1)
-                    geo_e.append_boxes(seed_q, torch.ones((1, 1), dtype=torch.long, device=device))
-                    pe_t, pme_t, bb_e = sam3._encode_prompt(bb_e, find_e, geo_e)
-                    bb_e, ence_t, _ = sam3._run_encoder(bb_e, find_e, pe_t, pme_t)
-                    oe_t, hse_t = sam3._run_decoder(
-                        memory=ence_t["encoder_hidden_states"], pos_embed=ence_t["pos_embed"], src_mask=ence_t["padding_mask"],
-                        out={"encoder_hidden_states": ence_t["encoder_hidden_states"]}, prompt=pe_t, prompt_mask=pme_t, encoder_out=ence_t,
-                    )
-                    num_o2o_t = int(sam3.transformer.decoder.num_queries)
-                    hse_o2o = hse_t[:, :, :num_o2o_t]
-                    ex_z_pres_t = oe_t["presence_logit_dec"].float()[0, 0]
-                    ex_z_cond_t = oe_t["pred_logits"].float()[0, :num_o2o_t, 0]
-                    ex_bx_t = (
-                        oe_t["pred_boxes_xyxy"][0, :num_o2o_t].float()
-                        if "pred_boxes_xyxy" in oe_t
-                        else box_cxcywh_to_xyxy(oe_t["pred_boxes"][0, :num_o2o_t].float())
-                    ).clamp(0.0, 1.0)
-                    dec_ex_idx = _select_strided_layer_indices(int(model.num_dec_layers), int(hse_o2o.shape[0]))
-                    tgt_q = (ex_z_pres_t, ex_z_cond_t, ex_bx_t, hse_o2o[dec_ex_idx, 0].float())
-                    ex_items.append((bi_q, seed_q, tgt_q))
-                    if not only_box_geo and ex_seed is None:
-                        ex_seed, ex_target = seed_q, tgt_q
-                        seg_ex_t = forward_seg_with_embeds(
-                            sam3.segmentation_head,
-                            backbone_feats=[f[:1] for f in t_cfpn],
-                            obj_queries=hse_o2o,
-                            image_ids=torch.zeros(1, dtype=torch.long, device=device),
-                            encoder_hidden_states=ence_t["encoder_hidden_states"],
-                            prompt=ence_t["prompt_after_enc"],
-                            prompt_mask=pme_t,
+                    t_seg_masks = F.interpolate(seg_t["pred_masks"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
+                    t_sem_masks = F.interpolate(seg_t["semantic_seg"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
+                    t_inst_emb = F.interpolate(seg_t["instance_embeds"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
+
+                # 1-box visual exemplar on image 0 (or up to 4 batch images under `--only_box_geometry`)
+                ex_items: list[tuple[int, torch.Tensor, tuple[torch.Tensor, ...]]] = []
+                ex_seed = None
+                ex_target = None
+                t_ex_seg_masks, t_ex_sem_masks, t_ex_inst_emb = None, None, None
+                if only_box_geo or (args.exemplar_every > 0 and (step % args.exemplar_every == 0)):
+                    if only_box_geo:
+                        seen_bi: set[int] = set()
+                        cand_hits = sorted(
+                            [qi for qi in range(n_tot) if jmax_list[qi] > 0.35],
+                            key=lambda qi: jmax_list[qi],
+                            reverse=True,
                         )
-                        t_ex_seg_masks = F.interpolate(seg_ex_t["pred_masks"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
-                        t_ex_sem_masks = F.interpolate(seg_ex_t["semantic_seg"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
-                        t_ex_inst_emb = F.interpolate(seg_ex_t["instance_embeds"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
+                        sel_ex_qs: list[int] = []
+                        for qi in cand_hits:
+                            bi_q = flat_img_ids[qi]
+                            if bi_q not in seen_bi:
+                                seen_bi.add(bi_q)
+                                sel_ex_qs.append(qi)
+                            if len(sel_ex_qs) >= 4:
+                                break
+                    else:
+                        im0_hits = [qi for qi in range(n_tot) if flat_img_ids[qi] == 0 and jmax_list[qi] > 0.40]
+                        sel_ex_qs = im0_hits[:1]
 
-        if tcache_dir and step % 100 == 0:
-            _sync_and_save_pos_concepts(tcache_dir, pos_memory, rank=rank, world_size=world_size)
+                    for q0 in sel_ex_qs:
+                        bi_q = flat_img_ids[q0]
+                        top_k0 = jarg_list[q0]
+                        cxcy = sel_t["pred_boxes_t"][q0, top_k0].float().clone()
+                        cxcy[0] = (cxcy[0] + rng.uniform(-0.02, 0.02)).clamp(0.02, 0.98)
+                        cxcy[1] = (cxcy[1] + rng.uniform(-0.02, 0.02)).clamp(0.02, 0.98)
+                        cxcy[2] = (cxcy[2] * rng.uniform(0.95, 1.05)).clamp(0.02, 1.0)
+                        cxcy[3] = (cxcy[3] * rng.uniform(0.95, 1.05)).clamp(0.02, 1.0)
+                        seed_q = cxcy.view(1, 1, 4)
+                        find_e = FindStage(
+                            img_ids=torch.tensor([bi_q], dtype=torch.long, device=device),
+                            text_ids=torch.zeros(1, dtype=torch.long, device=device),
+                            input_boxes=None, input_boxes_mask=None, input_boxes_label=None,
+                            input_points=None, input_points_mask=None,
+                        )
+                        bb_e = {**bb_out, "language_features": t_vis_lf, "language_mask": t_vis_lm}
+                        geo_e = sam3._get_dummy_prompt(num_prompts=1)
+                        geo_e.append_boxes(seed_q, torch.ones((1, 1), dtype=torch.long, device=device))
+                        pe_t, pme_t, bb_e = sam3._encode_prompt(bb_e, find_e, geo_e)
+                        bb_e, ence_t, _ = sam3._run_encoder(bb_e, find_e, pe_t, pme_t)
+                        oe_t, hse_t = sam3._run_decoder(
+                            memory=ence_t["encoder_hidden_states"], pos_embed=ence_t["pos_embed"], src_mask=ence_t["padding_mask"],
+                            out={"encoder_hidden_states": ence_t["encoder_hidden_states"]}, prompt=pe_t, prompt_mask=pme_t, encoder_out=ence_t,
+                        )
+                        num_o2o_t = int(sam3.transformer.decoder.num_queries)
+                        hse_o2o = hse_t[:, :, :num_o2o_t]
+                        ex_z_pres_t = oe_t["presence_logit_dec"].float()[0, 0]
+                        ex_z_cond_t = oe_t["pred_logits"].float()[0, :num_o2o_t, 0]
+                        ex_bx_t = (
+                            oe_t["pred_boxes_xyxy"][0, :num_o2o_t].float()
+                            if "pred_boxes_xyxy" in oe_t
+                            else box_cxcywh_to_xyxy(oe_t["pred_boxes"][0, :num_o2o_t].float())
+                        ).clamp(0.0, 1.0)
+                        dec_ex_idx = _select_strided_layer_indices(int(model.num_dec_layers), int(hse_o2o.shape[0]))
+                        tgt_q = (ex_z_pres_t, ex_z_cond_t, ex_bx_t, hse_o2o[dec_ex_idx, 0].float())
+                        ex_items.append((bi_q, seed_q, tgt_q))
+                        if not only_box_geo and ex_seed is None:
+                            ex_seed, ex_target = seed_q, tgt_q
+                            seg_ex_t = forward_seg_with_embeds(
+                                sam3.segmentation_head,
+                                backbone_feats=[f[:1] for f in t_cfpn],
+                                obj_queries=hse_o2o,
+                                image_ids=torch.zeros(1, dtype=torch.long, device=device),
+                                encoder_hidden_states=ence_t["encoder_hidden_states"],
+                                prompt=ence_t["prompt_after_enc"],
+                                prompt_mask=pme_t,
+                            )
+                            t_ex_seg_masks = F.interpolate(seg_ex_t["pred_masks"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
+                            t_ex_sem_masks = F.interpolate(seg_ex_t["semantic_seg"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
+                            t_ex_inst_emb = F.interpolate(seg_ex_t["instance_embeds"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
 
-        skip_local_backward = False
-        if only_box_geo:
-            local_has_pos = 1 if len(ex_items) > 0 else 0
-            if world_size > 1 and dist.is_available() and dist.is_initialized():
-                any_pos = torch.tensor([local_has_pos], dtype=torch.int32, device=device)
-                dist.all_reduce(any_pos, op=dist.ReduceOp.SUM)
-                if int(any_pos.item()) == 0:
+            if tcache_dir and step % 100 == 0:
+                _sync_and_save_pos_concepts(tcache_dir, pos_memory, rank=rank, world_size=world_size)
+
+            skip_local_backward = False
+            if only_box_geo:
+                local_has_pos = 1 if len(ex_items) > 0 else 0
+                if world_size > 1 and dist.is_available() and dist.is_initialized():
+                    any_pos = torch.tensor([local_has_pos], dtype=torch.int32, device=device)
+                    dist.all_reduce(any_pos, op=dist.ReduceOp.SUM)
+                    if int(any_pos.item()) == 0:
+                        sched.step()
+                        continue
+                    skip_local_backward = local_has_pos == 0
+                elif local_has_pos == 0:
                     sched.step()
                     continue
-                skip_local_backward = local_has_pos == 0
-            elif local_has_pos == 0:
-                sched.step()
-                continue
-        elif args.only_seg_head and not readout_params and not detr_params and not tune_txt:
-            local_has_pos = 1 if (len(pos_q_list) > 0 or t_ex_seg_masks is not None) else 0
-            if world_size > 1 and dist.is_available() and dist.is_initialized():
-                any_pos = torch.tensor([local_has_pos], dtype=torch.int32, device=device)
-                dist.all_reduce(any_pos, op=dist.ReduceOp.SUM)
-                if int(any_pos.item()) == 0:
+            elif args.only_seg_head and not readout_params and not detr_params and not tune_txt:
+                local_has_pos = 1 if (len(pos_q_list) > 0 or t_ex_seg_masks is not None) else 0
+                if world_size > 1 and dist.is_available() and dist.is_initialized():
+                    any_pos = torch.tensor([local_has_pos], dtype=torch.int32, device=device)
+                    dist.all_reduce(any_pos, op=dist.ReduceOp.SUM)
+                    if int(any_pos.item()) == 0:
+                        sched.step()
+                        continue
+                    skip_local_backward = local_has_pos == 0
+                elif local_has_pos == 0:
                     sched.step()
                     continue
-                skip_local_backward = local_has_pos == 0
-            elif local_has_pos == 0:
-                sched.step()
-                continue
 
-        # Student forward under AMP (when enabled) + loss math strictly in FP32
-        loss = torch.tensor(0.0, device=device)
-        if not skip_local_backward and only_box_geo:
-            x_in = x_t if use_student_amp else x_t.float()
-            assert sv_frozen_f is not None and sv_frozen_m is not None
-            sv_in = sv_frozen_f if use_student_amp else sv_frozen_f.float()
-            with torch.no_grad(), _student_ctx(device, amp_dtype, use_student_amp):
-                bb_s = model.trunk(x_in)
-                _, fpn2_s = model.neck.encode_p2(bb_s)
-            ex_losses: list[torch.Tensor] = []
-            for bi_q, seed_q, tgt_q in ex_items:
-                with _student_ctx(device, amp_dtype, use_student_amp):
-                    oe_s, _ = model.forward_grounding(
-                        [fpn2_s[bi_q : bi_q + 1]], sv_in, sv_frozen_m,
-                        valid_hw56=[hw56[bi_q]],
-                        boxes_cxcywh=seed_q.float(),
-                        box_labels=torch.ones((1, 1), dtype=torch.long, device=device),
-                    )
-                with _fp32_ctx(device):
-                    eb_s = (oe_s["pred_boxes_xyxy"][0].float() if "pred_boxes_xyxy" in oe_s else box_cxcywh_to_xyxy(oe_s["pred_boxes"][0].float())).clamp(0.0, 1.0)
-                    l_e, _, p_e, _ = smooth_grounding_loss(
-                        oe_s["presence_logit_dec"].float()[0, 0], oe_s["pred_logits"].float()[0, :, 0], eb_s, oe_s["_hs_all"][:, 0].float(),
-                        *tgt_q,
-                        return_tensor_score=True,
-                    )
-                    ex_losses.append(l_e)
-                    if p_e is not None:
-                        pos_ps_t.append(p_e)
-            with _fp32_ctx(device):
-                l_anc = compute_readout_anchor_loss(readout_params, readout_init, anchor_w) if readout_params else torch.tensor(0.0, device=device)
-                loss = torch.stack(ex_losses).mean() + l_anc
-        elif not skip_local_backward:
-            x_in = x_t if use_student_amp else x_t.float()
-            l_txt = torch.tensor(0.0, device=device)
-            if tune_txt:
-                uniq_phrases = list(dict.fromkeys([*flat_phrases, "visual"]))
-                u_lf_t, u_lm_t = _encode_teacher_only(uniq_phrases)
-                u_tok = tokenizer(uniq_phrases, context_length=32).to(device)
-                with _student_ctx(device, amp_dtype, use_student_amp):
-                    u_lf_s, u_lm_s = model.text_encoder.forward_tokens(u_tok)
-                with _fp32_ctx(device):
-                    l_txt = compute_text_align_loss(u_lf_s, u_lm_s, u_lf_t, u_lm_t)
-                u_map = {p: i for i, p in enumerate(uniq_phrases)}
-                g_idx = torch.tensor([u_map[p] for p in flat_phrases], dtype=torch.long, device=device)
-                vis_i = u_map["visual"]
-                slf_live = u_lf_s[:, g_idx]
-                slm_b = u_lm_s[g_idx]
-                sv_live = u_lf_s[:, vis_i : vis_i + 1]
-                sv_m = u_lm_s[vis_i : vis_i + 1]
-                slf_in = slf_live if use_student_amp else slf_live.float()
-                sv_in = sv_live if use_student_amp else sv_live.float()
-            else:
-                assert slf_b is not None and slm_b is not None and sv_frozen_f is not None and sv_frozen_m is not None
-                slf_in = slf_b if use_student_amp else slf_b.float()
+            # Student forward under AMP (when enabled) + loss math strictly in FP32
+            loss = torch.tensor(0.0, device=device)
+            if not skip_local_backward and only_box_geo:
+                x_in = x_t if use_student_amp else x_t.float()
+                assert sv_frozen_f is not None and sv_frozen_m is not None
                 sv_in = sv_frozen_f if use_student_amp else sv_frozen_f.float()
-                sv_m = sv_frozen_m
-
-            need_grd_grad = (not args.only_seg_head) or bool(readout_params) or bool(detr_params) or tune_txt
-            grd_ctx = contextlib.nullcontext() if need_grd_grad else torch.no_grad()
-
-            if args.only_seg_head:
                 with torch.no_grad(), _student_ctx(device, amp_dtype, use_student_amp):
                     bb_s = model.trunk(x_in)
-                    p2_mid_s, fpn2_s = model.neck.encode_p2(bb_s)
-                with grd_ctx, _student_ctx(device, amp_dtype, use_student_amp):
-                    out_s, _ = model.forward_grounding([fpn2_s], slf_in, slm_b, valid_hw56=hw56, img_ids=img_ids_t)
-                    oe_s = None
-                    if ex_seed is not None and ex_target is not None:
+                    _, fpn2_s = model.neck.encode_p2(bb_s)
+                ex_losses: list[torch.Tensor] = []
+                for bi_q, seed_q, tgt_q in ex_items:
+                    with _student_ctx(device, amp_dtype, use_student_amp):
                         oe_s, _ = model.forward_grounding(
-                            [fpn2_s[:1]], sv_in, sv_m,
-                            valid_hw56=hw56[:1],
-                            boxes_cxcywh=ex_seed.float(),
+                            [fpn2_s[bi_q : bi_q + 1]], sv_in, sv_frozen_m,
+                            valid_hw56=[hw56[bi_q]],
+                            boxes_cxcywh=seed_q.float(),
                             box_labels=torch.ones((1, 1), dtype=torch.long, device=device),
                         )
-                with _student_ctx(device, amp_dtype, use_student_amp):
-                    cfpn_s = model.neck.encode_concept(bb_s, p2_mid_s, fpn2_s, need_p0=(not is_1stage_pix))
-                emb2_s, hr0_s, hr1_s = None, None, None
-            else:
-                if freeze_trunk:
+                    with _fp32_ctx(device):
+                        eb_s = (oe_s["pred_boxes_xyxy"][0].float() if "pred_boxes_xyxy" in oe_s else box_cxcywh_to_xyxy(oe_s["pred_boxes"][0].float())).clamp(0.0, 1.0)
+                        l_e, _, p_e, _ = smooth_grounding_loss(
+                            oe_s["presence_logit_dec"].float()[0, 0], oe_s["pred_logits"].float()[0, :, 0], eb_s, oe_s["_hs_all"][:, 0].float(),
+                            *tgt_q,
+                            return_tensor_score=True,
+                        )
+                        ex_losses.append(l_e)
+                        if p_e is not None:
+                            pos_ps_t.append(p_e)
+                with _fp32_ctx(device):
+                    l_anc = compute_readout_anchor_loss(readout_params, readout_init, anchor_w) if readout_params else torch.tensor(0.0, device=device)
+                    loss = torch.stack(ex_losses).mean() + l_anc
+            elif not skip_local_backward:
+                x_in = x_t if use_student_amp else x_t.float()
+                l_txt = torch.tensor(0.0, device=device)
+                if tune_txt:
+                    uniq_phrases = list(dict.fromkeys([*flat_phrases, "visual"]))
+                    u_lf_t, u_lm_t = _encode_teacher_only(uniq_phrases)
+                    u_tok = tokenizer(uniq_phrases, context_length=32).to(device)
+                    with _student_ctx(device, amp_dtype, use_student_amp):
+                        u_lf_s, u_lm_s = model.text_encoder.forward_tokens(u_tok)
+                    with _fp32_ctx(device):
+                        l_txt = compute_text_align_loss(u_lf_s, u_lm_s, u_lf_t, u_lm_t)
+                    u_map = {p: i for i, p in enumerate(uniq_phrases)}
+                    g_idx = torch.tensor([u_map[p] for p in flat_phrases], dtype=torch.long, device=device)
+                    vis_i = u_map["visual"]
+                    slf_live = u_lf_s[:, g_idx]
+                    slm_b = u_lm_s[g_idx]
+                    sv_live = u_lf_s[:, vis_i : vis_i + 1]
+                    sv_m = u_lm_s[vis_i : vis_i + 1]
+                    slf_in = slf_live if use_student_amp else slf_live.float()
+                    sv_in = sv_live if use_student_amp else sv_live.float()
+                else:
+                    assert slf_b is not None and slm_b is not None and sv_frozen_f is not None and sv_frozen_m is not None
+                    slf_in = slf_b if use_student_amp else slf_b.float()
+                    sv_in = sv_frozen_f if use_student_amp else sv_frozen_f.float()
+                    sv_m = sv_frozen_m
+
+                need_grd_grad = (not args.only_seg_head) or bool(readout_params) or bool(detr_params) or tune_txt
+                grd_ctx = contextlib.nullcontext() if need_grd_grad else torch.no_grad()
+                s_cap_ctx = s_enc_cap.capture() if (aux_enc_w > 0.0 and need_grd_grad) else contextlib.nullcontext()
+
+                if args.only_seg_head:
                     with torch.no_grad(), _student_ctx(device, amp_dtype, use_student_amp):
                         bb_s = model.trunk(x_in)
-                    with _student_ctx(device, amp_dtype, use_student_amp):
-                        if is_1stage_pix:
-                            p2_mid_s, fpn2_s = model.neck.encode_p2(bb_s)
-                            shr_s = model.neck.encode_shared_highres(bb_s, p2_mid_s, need_p0=True) if model.neck.shares_highres else None
-                            cfpn_s = model.neck.encode_concept(bb_s, p2_mid_s, fpn2_s, shared_hr=shr_s, need_p0=False)
-                            emb2_s, (hr0_s, hr1_s) = model.neck.encode_interactive(bb_s, p2_mid_s, fpn2_s, shared_hr=shr_s)
-                        else:
-                            cfpn_s, emb2_s, (hr0_s, hr1_s) = model.neck(bb_s)
-                else:
-                    with _student_ctx(device, amp_dtype, use_student_amp):
-                        if is_1stage_pix:
-                            bb_s = model.trunk(x_in)
-                            p2_mid_s, fpn2_s = model.neck.encode_p2(bb_s)
-                            shr_s = model.neck.encode_shared_highres(bb_s, p2_mid_s, need_p0=True) if model.neck.shares_highres else None
-                            cfpn_s = model.neck.encode_concept(bb_s, p2_mid_s, fpn2_s, shared_hr=shr_s, need_p0=False)
-                            emb2_s, (hr0_s, hr1_s) = model.neck.encode_interactive(bb_s, p2_mid_s, fpn2_s, shared_hr=shr_s)
-                        else:
-                            cfpn_s, emb2_s, (hr0_s, hr1_s) = model.encode_vision(x_in)
-                with _student_ctx(device, amp_dtype, use_student_amp):
-                    out_s, _ = model.forward_grounding(cfpn_s, slf_in, slm_b, valid_hw56=hw56, img_ids=img_ids_t)
-                    oe_s = None
-                    if ex_seed is not None and ex_target is not None:
-                        oe_s, _ = model.forward_grounding(
-                            [f[:1] for f in cfpn_s], sv_in, sv_m,
-                            valid_hw56=hw56[:1],
-                            boxes_cxcywh=ex_seed.float(),
-                            box_labels=torch.ones((1, 1), dtype=torch.long, device=device),
-                        )
-
-            ex_match_tup = None
-            with grd_ctx, _fp32_ctx(device):
-                z_pres_s = out_s["presence_logit_dec"].float()[:, 0]
-                z_cond_s = out_s["pred_logits"].float().squeeze(-1)
-                bx_s = (out_s["pred_boxes_xyxy"].float() if "pred_boxes_xyxy" in out_s else box_cxcywh_to_xyxy(out_s["pred_boxes"].float())).clamp(0.0, 1.0)
-                hs_s_kd = out_s["_hs_all"].float()
-                dec_kd_idx = _select_strided_layer_indices(int(hs_s_kd.shape[0]), int(hs_t_all.shape[0]))
-                hs_t_kd = hs_t_all[dec_kd_idx].float()
-                l_grd_raw, match_by_q, p_sc, n_sc = batch_smooth_grounding_loss(
-                    z_pres_s, z_cond_s, bx_s, hs_s_kd,
-                    z_pres_t, z_cond_t, bx_t, hs_t_kd,
-                )
-                # Within-image compositional presence margin loss (`D2`): contrast present vs absent modifiers on same image
-                same_im = img_ids_t.unsqueeze(1) == img_ids_t.unsqueeze(0)
-                pt_prob = z_pres_t.sigmoid()
-                margin_mask = same_im & ((pt_prob.unsqueeze(1) - pt_prob.unsqueeze(0)) > 0.35)
-                cnt_m = margin_mask.float().sum()
-                dz_t = (z_pres_t.unsqueeze(1) - z_pres_t.unsqueeze(0)).clamp(max=8.0)
-                dz_s = z_pres_s.unsqueeze(1) - z_pres_s.unsqueeze(0)
-                l_pm = torch.where(
-                    cnt_m > 0.5,
-                    (F.softplus(dz_t - dz_s) * margin_mask.float()).sum() / cnt_m.clamp(min=1.0),
-                    torch.zeros_like(cnt_m),
-                )
-                l_grd_raw = l_grd_raw + 0.30 * l_pm
-                pos_ps_t.extend(p_sc)
-                neg_ps_t.extend(n_sc)
-                l_ex_raw = torch.tensor(0.0, device=device)
-                if oe_s is not None and ex_target is not None:
-                    eb_s = (oe_s["pred_boxes_xyxy"][0].float() if "pred_boxes_xyxy" in oe_s else box_cxcywh_to_xyxy(oe_s["pred_boxes"][0].float())).clamp(0.0, 1.0)
-                    l_ex_raw, ex_match_tup, _, _ = smooth_grounding_loss(
-                        oe_s["presence_logit_dec"].float()[0, 0], oe_s["pred_logits"].float()[0, :, 0], eb_s, oe_s["_hs_all"][:, 0].float(),
-                        *ex_target,
-                        return_tensor_score=True,
-                    )
-            l_grd = l_grd_raw if need_grd_grad else torch.tensor(0.0, device=device)
-            l_ex = l_ex_raw if need_grd_grad else torch.tensor(0.0, device=device)
-
-            with _fp32_ctx(device):
-                if args.only_seg_head:
-                    l_feat = (
-                        0.5 * valid_feature_kd_loss(cfpn_s[-2], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
-                        if is_1stage_pix
-                        else 0.5 * (
-                            valid_feature_kd_loss(cfpn_s[1], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
-                            + valid_feature_kd_loss(cfpn_s[0], t_cfpn[0], hw224, raw_weight=1.0, pad_weight=0.10)
-                        )
-                    )
-                    l_fus = torch.tensor(0.0, device=device)
-                else:
-                    assert emb2_s is not None and hr0_s is not None and hr1_s is not None
-                    l_cfpn0 = (
-                        0.0
-                        if is_1stage_pix
-                        else 0.4 * valid_feature_kd_loss(cfpn_s[0], t_cfpn[0], hw224, raw_weight=1.0, pad_weight=0.10)
-                    )
-                    l_feat = (
-                        valid_feature_kd_loss(cfpn_s[-1], t_cfpn[2], hw56, pad_weight=0.25)
-                        + 0.4 * valid_feature_kd_loss(cfpn_s[-2], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
-                        + l_cfpn0
-                        + 0.3 * valid_feature_kd_loss(emb2_s, t_emb2, hw56, pad_weight=0.25)
-                        + 0.15 * valid_feature_kd_loss(hr1_s, t_sam2[1], hw112, pad_weight=0.10)
-                        + 0.15 * valid_feature_kd_loss(hr0_s, t_sam2[0], hw224, pad_weight=0.10)
-                    )
-                    s_fused = out_s["encoder_hidden_states"][: g_sz * g_sz].permute(1, 2, 0).reshape(n_tot, 256, g_sz, g_sz)
-                    l_fus = valid_feature_kd_loss(s_fused, t_fused, [hw56[i] for i in flat_img_ids], pad_weight=0.25)
-
-            l_seg_sum = torch.tensor(0.0, device=device)
-            l_pix_sum = torch.tensor(0.0, device=device)
-            n_seg = 0
-            n_pix = 0
-            hw_seg = hw112 if is_1stage_pix else hw224
-            bnd_w = 0.8 if is_1stage_pix else 0.4
-            if pos_q_list and t_seg_masks is not None and t_sem_masks is not None and t_inst_emb is not None:
-                enc_s = out_s["_enc_out"]
-                seg_bb_s = [cfpn_s[-2], cfpn_s[-1].detach()] if is_1stage_pix else [cfpn_s[0], cfpn_s[1], cfpn_s[2].detach()]
-                # Detach 56x56 DETR memory & queries from pixel loss so fpn2 stays purely aligned to semantic grounding!
-                with _student_ctx(device, amp_dtype, use_student_amp):
-                    seg_s = forward_seg_with_embeds(
-                        model.grounding_head.segmentation_head,
-                        backbone_feats=seg_bb_s,
-                        obj_queries=out_s["_hs_all"][:, pos_q_idx].detach(),
-                        image_ids=enc_s["img_ids"][pos_q_idx],
-                        encoder_hidden_states=enc_s["encoder_hidden_states"][:, pos_q_idx].detach(),
-                        prompt=enc_s["prompt_after_enc"][:, pos_q_idx].detach(),
-                        prompt_mask=enc_s["prompt_mask"][pos_q_idx],
-                    )
-                with _fp32_ctx(device):
-                    k_txt = len(pos_q_list)
-                    l_pix_txt = valid_raw_embed_loss(
-                        seg_s["instance_embeds"].float(),
-                        t_inst_emb,
-                        [hw_seg[flat_img_ids[qi]] for qi in pos_q_list],
-                    )
-                    l_pix_sum = l_pix_sum + float(k_txt) * l_pix_txt
-                    n_pix += k_txt
-                    pm_s_all = seg_s["pred_masks"].float()
-                    sm_s_all = seg_s["semantic_seg"].float()
-                    for li, qi in enumerate(pos_q_list):
-                        vh_m, vw_m = hw_seg[flat_img_ids[qi]]
-                        sm_l = valid_mask_loss(sm_s_all[li : li + 1], t_sem_masks[li : li + 1], (t_sem_masks[li : li + 1] > 0.0).float(), vh_m, vw_m)
-                        if qi in match_by_q:
-                            inst_l = iou_gated_inst_seg_loss(
-                                pm_s_all[li], t_seg_masks[li], match_by_q[qi], vh_m, vw_m, bnd_weight=bnd_w
+                        p2_mid_s, fpn2_s = model.neck.encode_p2(bb_s)
+                    with s_cap_ctx, grd_ctx, _student_ctx(device, amp_dtype, use_student_amp):
+                        out_s, _ = model.forward_grounding([fpn2_s], slf_in, slm_b, valid_hw56=hw56, img_ids=img_ids_t)
+                    with grd_ctx, _student_ctx(device, amp_dtype, use_student_amp):
+                        oe_s = None
+                        if ex_seed is not None and ex_target is not None:
+                            oe_s, _ = model.forward_grounding(
+                                [fpn2_s[:1]], sv_in, sv_m,
+                                valid_hw56=hw56[:1],
+                                boxes_cxcywh=ex_seed.float(),
+                                box_labels=torch.ones((1, 1), dtype=torch.long, device=device),
                             )
-                            l_seg_sum = l_seg_sum + inst_l + 0.35 * sm_l
-                        else:
-                            l_seg_sum = l_seg_sum + 0.35 * sm_l
+                    with _student_ctx(device, amp_dtype, use_student_amp):
+                        cfpn_s = model.neck.encode_concept(bb_s, p2_mid_s, fpn2_s, need_p0=(not is_1stage_pix))
+                    emb2_s, hr0_s, hr1_s = None, None, None
+                else:
+                    if freeze_trunk:
+                        with torch.no_grad(), _student_ctx(device, amp_dtype, use_student_amp):
+                            bb_s = model.trunk(x_in)
+                        with _student_ctx(device, amp_dtype, use_student_amp):
+                            if is_1stage_pix:
+                                p2_mid_s, fpn2_s = model.neck.encode_p2(bb_s)
+                                shr_s = model.neck.encode_shared_highres(bb_s, p2_mid_s, need_p0=True) if model.neck.shares_highres else None
+                                cfpn_s = model.neck.encode_concept(bb_s, p2_mid_s, fpn2_s, shared_hr=shr_s, need_p0=False)
+                                emb2_s, (hr0_s, hr1_s) = model.neck.encode_interactive(bb_s, p2_mid_s, fpn2_s, shared_hr=shr_s)
+                            else:
+                                cfpn_s, emb2_s, (hr0_s, hr1_s) = model.neck(bb_s)
+                    else:
+                        with _student_ctx(device, amp_dtype, use_student_amp):
+                            if is_1stage_pix:
+                                bb_s = model.trunk(x_in)
+                                p2_mid_s, fpn2_s = model.neck.encode_p2(bb_s)
+                                shr_s = model.neck.encode_shared_highres(bb_s, p2_mid_s, need_p0=True) if model.neck.shares_highres else None
+                                cfpn_s = model.neck.encode_concept(bb_s, p2_mid_s, fpn2_s, shared_hr=shr_s, need_p0=False)
+                                emb2_s, (hr0_s, hr1_s) = model.neck.encode_interactive(bb_s, p2_mid_s, fpn2_s, shared_hr=shr_s)
+                            else:
+                                cfpn_s, emb2_s, (hr0_s, hr1_s) = model.encode_vision(x_in)
+                    with s_cap_ctx, _student_ctx(device, amp_dtype, use_student_amp):
+                        out_s, _ = model.forward_grounding(cfpn_s, slf_in, slm_b, valid_hw56=hw56, img_ids=img_ids_t)
+                    with _student_ctx(device, amp_dtype, use_student_amp):
+                        oe_s = None
+                        if ex_seed is not None and ex_target is not None:
+                            oe_s, _ = model.forward_grounding(
+                                [f[:1] for f in cfpn_s], sv_in, sv_m,
+                                valid_hw56=hw56[:1],
+                                boxes_cxcywh=ex_seed.float(),
+                                box_labels=torch.ones((1, 1), dtype=torch.long, device=device),
+                            )
+
+                ex_match_tup = None
+                with grd_ctx, _fp32_ctx(device):
+                    z_pres_s = out_s["presence_logit_dec"].float()[:, 0]
+                    z_cond_s = out_s["pred_logits"].float().squeeze(-1)
+                    bx_s = (out_s["pred_boxes_xyxy"].float() if "pred_boxes_xyxy" in out_s else box_cxcywh_to_xyxy(out_s["pred_boxes"].float())).clamp(0.0, 1.0)
+                    hs_s_kd = out_s["_hs_all"].float()
+                    dec_kd_idx = _select_strided_layer_indices(int(hs_s_kd.shape[0]), int(hs_t_all.shape[0]))
+                    hs_t_kd = hs_t_all[dec_kd_idx].float()
+
+                    aux_dec_s_tup: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+                    aux_dec_t_tup: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+                    if (
+                        aux_dec_w > 0.0
+                        and need_grd_grad
+                        and int(hs_s_kd.shape[0]) > 1
+                        and "_all_presence_logit_dec" in out_s
+                        and "_all_pred_logits" in out_s
+                        and "_all_pred_boxes_xyxy" in out_s
+                        and "z_pres_t_all" in sel_t
+                        and "z_cond_t_all" in sel_t
+                        and "bx_t_all" in sel_t
+                    ):
+                        aux_dec_s_tup = (
+                            out_s["_all_presence_logit_dec"][:-1, :, 0].float(),
+                            out_s["_all_pred_logits"][:-1, :, :, 0].float(),
+                            out_s["_all_pred_boxes_xyxy"][:-1].float().clamp(0.0, 1.0),
+                        )
+                        aux_dec_t_tup = (
+                            sel_t["z_pres_t_all"][:-1],
+                            sel_t["z_cond_t_all"][:-1],
+                            sel_t["bx_t_all"][:-1],
+                        )
+
+                    l_grd_raw, match_by_q, p_sc, n_sc = batch_smooth_grounding_loss(
+                        z_pres_s, z_cond_s, bx_s, hs_s_kd,
+                        z_pres_t, z_cond_t, bx_t, hs_t_kd,
+                        aux_dec_s=aux_dec_s_tup,
+                        aux_dec_t=aux_dec_t_tup,
+                        aux_dec_weight=aux_dec_w,
+                    )
+                    # Within-image compositional presence margin loss (`D2`): contrast present vs absent modifiers on same image
+                    same_im = img_ids_t.unsqueeze(1) == img_ids_t.unsqueeze(0)
+                    pt_prob = z_pres_t.sigmoid()
+                    margin_mask = same_im & ((pt_prob.unsqueeze(1) - pt_prob.unsqueeze(0)) > 0.35)
+                    cnt_m = margin_mask.float().sum()
+                    dz_t = (z_pres_t.unsqueeze(1) - z_pres_t.unsqueeze(0)).clamp(max=8.0)
+                    dz_s = z_pres_s.unsqueeze(1) - z_pres_s.unsqueeze(0)
+                    l_pm = torch.where(
+                        cnt_m > 0.5,
+                        (F.softplus(dz_t - dz_s) * margin_mask.float()).sum() / cnt_m.clamp(min=1.0),
+                        torch.zeros_like(cnt_m),
+                    )
+                    l_grd_raw = l_grd_raw + 0.30 * l_pm
+                    pos_ps_t.extend(p_sc)
+                    neg_ps_t.extend(n_sc)
+                    l_ex_raw = torch.tensor(0.0, device=device)
+                    if oe_s is not None and ex_target is not None:
+                        eb_s = (oe_s["pred_boxes_xyxy"][0].float() if "pred_boxes_xyxy" in oe_s else box_cxcywh_to_xyxy(oe_s["pred_boxes"][0].float())).clamp(0.0, 1.0)
+                        l_ex_raw, ex_match_tup, _, _ = smooth_grounding_loss(
+                            oe_s["presence_logit_dec"].float()[0, 0], oe_s["pred_logits"].float()[0, :, 0], eb_s, oe_s["_hs_all"][:, 0].float(),
+                            *ex_target,
+                            return_tensor_score=True,
+                        )
+                l_grd = l_grd_raw if need_grd_grad else torch.tensor(0.0, device=device)
+                l_ex = l_ex_raw if need_grd_grad else torch.tensor(0.0, device=device)
+
+                with _fp32_ctx(device):
+                    val_hw_flat = [hw56[i] for i in flat_img_ids]
+                    l_aux_enc = torch.tensor(0.0, device=device)
+                    t_enc_aux_list = sel_t.get("t_enc_aux")
+                    if aux_enc_w > 0.0 and need_grd_grad and t_enc_aux_list and len(s_enc_cap.outputs) == len(t_enc_aux_list):
+                        enc_loss_sum = torch.tensor(0.0, device=device)
+                        n_enc_sup = 0
+                        for si, t_map_i in enumerate(t_enc_aux_list):
+                            s_seq_i = s_enc_cap.outputs.get(si)
+                            if s_seq_i is not None and s_seq_i.requires_grad:
+                                s_map_i = s_seq_i[:, : g_sz * g_sz].permute(0, 2, 1).reshape(n_tot, 256, g_sz, g_sz)
+                                enc_loss_sum = enc_loss_sum + valid_feature_kd_loss(s_map_i, t_map_i, val_hw_flat, pad_weight=0.25)
+                                n_enc_sup += 1
+                        if n_enc_sup > 0:
+                            l_aux_enc = enc_loss_sum / float(n_enc_sup)
+                    s_enc_cap.clear()
+
+                    if args.only_seg_head:
+                        l_feat = (
+                            0.5 * valid_feature_kd_loss(cfpn_s[-2], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
+                            if is_1stage_pix
+                            else 0.5 * (
+                                valid_feature_kd_loss(cfpn_s[1], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
+                                + valid_feature_kd_loss(cfpn_s[0], t_cfpn[0], hw224, raw_weight=1.0, pad_weight=0.10)
+                            )
+                        )
+                        l_fus = torch.tensor(0.0, device=device)
+                    else:
+                        assert emb2_s is not None and hr0_s is not None and hr1_s is not None
+                        l_cfpn0 = (
+                            0.0
+                            if is_1stage_pix
+                            else 0.4 * valid_feature_kd_loss(cfpn_s[0], t_cfpn[0], hw224, raw_weight=1.0, pad_weight=0.10)
+                        )
+                        l_feat = (
+                            valid_feature_kd_loss(cfpn_s[-1], t_cfpn[2], hw56, pad_weight=0.25)
+                            + 0.4 * valid_feature_kd_loss(cfpn_s[-2], t_cfpn[1], hw112, raw_weight=1.0, pad_weight=0.10)
+                            + l_cfpn0
+                            + 0.3 * valid_feature_kd_loss(emb2_s, t_emb2, hw56, pad_weight=0.25)
+                            + 0.15 * valid_feature_kd_loss(hr1_s, t_sam2[1], hw112, pad_weight=0.10)
+                            + 0.15 * valid_feature_kd_loss(hr0_s, t_sam2[0], hw224, pad_weight=0.10)
+                        )
+                        s_fused = out_s["encoder_hidden_states"][: g_sz * g_sz].permute(1, 2, 0).reshape(n_tot, 256, g_sz, g_sz)
+                        l_fus = valid_feature_kd_loss(s_fused, t_fused, val_hw_flat, pad_weight=0.25)
+
+                l_seg_sum = torch.tensor(0.0, device=device)
+                l_pix_sum = torch.tensor(0.0, device=device)
+                n_seg = 0
+                n_pix = 0
+                hw_seg = hw112 if is_1stage_pix else hw224
+                bnd_w = 0.8 if is_1stage_pix else 0.4
+                if pos_q_list and t_seg_masks is not None and t_sem_masks is not None and t_inst_emb is not None:
+                    enc_s = out_s["_enc_out"]
+                    seg_bb_s = [cfpn_s[-2], cfpn_s[-1].detach()] if is_1stage_pix else [cfpn_s[0], cfpn_s[1], cfpn_s[2].detach()]
+                    # Detach 56x56 DETR memory & queries from pixel loss so fpn2 stays purely aligned to semantic grounding!
+                    with _student_ctx(device, amp_dtype, use_student_amp):
+                        seg_s = forward_seg_with_embeds(
+                            model.grounding_head.segmentation_head,
+                            backbone_feats=seg_bb_s,
+                            obj_queries=out_s["_hs_all"][:, pos_q_idx].detach(),
+                            image_ids=enc_s["img_ids"][pos_q_idx],
+                            encoder_hidden_states=enc_s["encoder_hidden_states"][:, pos_q_idx].detach(),
+                            prompt=enc_s["prompt_after_enc"][:, pos_q_idx].detach(),
+                            prompt_mask=enc_s["prompt_mask"][pos_q_idx],
+                        )
+                    with _fp32_ctx(device):
+                        k_txt = len(pos_q_list)
+                        l_pix_txt = valid_raw_embed_loss(
+                            seg_s["instance_embeds"].float(),
+                            t_inst_emb,
+                            [hw_seg[flat_img_ids[qi]] for qi in pos_q_list],
+                        )
+                        l_pix_sum = l_pix_sum + float(k_txt) * l_pix_txt
+                        n_pix += k_txt
+                        pm_s_all = seg_s["pred_masks"].float()
+                        sm_s_all = seg_s["semantic_seg"].float()
+                        for li, qi in enumerate(pos_q_list):
+                            vh_m, vw_m = hw_seg[flat_img_ids[qi]]
+                            sm_l = valid_mask_loss(sm_s_all[li : li + 1], t_sem_masks[li : li + 1], (t_sem_masks[li : li + 1] > 0.0).float(), vh_m, vw_m)
+                            if qi in match_by_q:
+                                inst_l = iou_gated_inst_seg_loss(
+                                    pm_s_all[li], t_seg_masks[li], match_by_q[qi], vh_m, vw_m, bnd_weight=bnd_w
+                                )
+                                l_seg_sum = l_seg_sum + inst_l + 0.35 * sm_l
+                            else:
+                                l_seg_sum = l_seg_sum + 0.35 * sm_l
+                            n_seg += 1
+
+                # Also supervise `UniversalSegmentationHead` (`l_seg` + `l_pix`) on the visual exemplar branch (`oe_s`)
+                if oe_s is not None and ex_match_tup is not None and t_ex_seg_masks is not None and t_ex_sem_masks is not None and t_ex_inst_emb is not None:
+                    enc_ex_s = oe_s["_enc_out"]
+                    seg_ex_bb = [cfpn_s[-2][:1], cfpn_s[-1][:1].detach()] if is_1stage_pix else [cfpn_s[0][:1], cfpn_s[1][:1], cfpn_s[2][:1].detach()]
+                    with _student_ctx(device, amp_dtype, use_student_amp):
+                        seg_ex_s = forward_seg_with_embeds(
+                            model.grounding_head.segmentation_head,
+                            backbone_feats=seg_ex_bb,
+                            obj_queries=oe_s["_hs_all"].detach(),
+                            image_ids=enc_ex_s["img_ids"],
+                            encoder_hidden_states=enc_ex_s["encoder_hidden_states"].detach(),
+                            prompt=enc_ex_s["prompt_after_enc"].detach(),
+                            prompt_mask=enc_ex_s["prompt_mask"],
+                        )
+                    with _fp32_ctx(device):
+                        vh_e, vw_e = hw_seg[0]
+                        l_pix_ex = valid_raw_embed_loss(seg_ex_s["instance_embeds"].float(), t_ex_inst_emb, [(vh_e, vw_e)])
+                        l_pix_sum = l_pix_sum + l_pix_ex
+                        n_pix += 1
+                        sm_ex_l = valid_mask_loss(seg_ex_s["semantic_seg"].float(), t_ex_sem_masks, (t_ex_sem_masks > 0.0).float(), vh_e, vw_e)
+                        inst_ex_l = iou_gated_inst_seg_loss(
+                            seg_ex_s["pred_masks"].float()[0], t_ex_seg_masks[0], ex_match_tup, vh_e, vw_e, bnd_weight=bnd_w
+                        )
+                        l_seg_sum = l_seg_sum + inst_ex_l + 0.35 * sm_ex_l
                         n_seg += 1
 
-            # Also supervise `UniversalSegmentationHead` (`l_seg` + `l_pix`) on the visual exemplar branch (`oe_s`)
-            if oe_s is not None and ex_match_tup is not None and t_ex_seg_masks is not None and t_ex_sem_masks is not None and t_ex_inst_emb is not None:
-                enc_ex_s = oe_s["_enc_out"]
-                seg_ex_bb = [cfpn_s[-2][:1], cfpn_s[-1][:1].detach()] if is_1stage_pix else [cfpn_s[0][:1], cfpn_s[1][:1], cfpn_s[2][:1].detach()]
-                with _student_ctx(device, amp_dtype, use_student_amp):
-                    seg_ex_s = forward_seg_with_embeds(
-                        model.grounding_head.segmentation_head,
-                        backbone_feats=seg_ex_bb,
-                        obj_queries=oe_s["_hs_all"].detach(),
-                        image_ids=enc_ex_s["img_ids"],
-                        encoder_hidden_states=enc_ex_s["encoder_hidden_states"].detach(),
-                        prompt=enc_ex_s["prompt_after_enc"].detach(),
-                        prompt_mask=enc_ex_s["prompt_mask"],
-                    )
+                l_pix = l_pix_sum / float(n_pix) if n_pix > 0 else torch.tensor(0.0, device=device)
+                l_seg = l_seg_sum / float(n_seg) if n_seg > 0 else torch.tensor(0.0, device=device)
+
                 with _fp32_ctx(device):
-                    vh_e, vw_e = hw_seg[0]
-                    l_pix_ex = valid_raw_embed_loss(seg_ex_s["instance_embeds"].float(), t_ex_inst_emb, [(vh_e, vw_e)])
-                    l_pix_sum = l_pix_sum + l_pix_ex
-                    n_pix += 1
-                    sm_ex_l = valid_mask_loss(seg_ex_s["semantic_seg"].float(), t_ex_sem_masks, (t_ex_sem_masks > 0.0).float(), vh_e, vw_e)
-                    inst_ex_l = iou_gated_inst_seg_loss(
-                        seg_ex_s["pred_masks"].float()[0], t_ex_seg_masks[0], ex_match_tup, vh_e, vw_e, bnd_weight=bnd_w
-                    )
-                    l_seg_sum = l_seg_sum + inst_ex_l + 0.35 * sm_ex_l
-                    n_seg += 1
+                    l_anc = compute_readout_anchor_loss(readout_params, readout_init, anchor_w) if readout_params else torch.tensor(0.0, device=device)
+                    l_txt_anc = compute_readout_anchor_loss(text_params, text_init, text_anchor_w) if (text_params and text_anchor_w > 0.0) else torch.tensor(0.0, device=device)
+                    l_detr_anc = compute_readout_anchor_loss(detr_params, detr_init, detr_anchor_w) if (detr_params and detr_anchor_w > 0.0) else torch.tensor(0.0, device=device)
+                    if args.only_seg_head:
+                        loss = l_feat + l_grd + aux_enc_w * l_aux_enc + 1.5 * l_pix + 1.5 * l_seg + 0.5 * l_ex + l_txt + l_anc + l_txt_anc + l_detr_anc
+                    else:
+                        loss = 0.55 * l_feat + l_grd + args.fusion_kd_weight * l_fus + aux_enc_w * l_aux_enc + 1.0 * l_pix + 1.25 * l_seg + 0.5 * l_ex + l_txt + l_anc + l_txt_anc + l_detr_anc
 
-            l_pix = l_pix_sum / float(n_pix) if n_pix > 0 else torch.tensor(0.0, device=device)
-            l_seg = l_seg_sum / float(n_seg) if n_seg > 0 else torch.tensor(0.0, device=device)
+            _backward_and_step(loss, opt, scaler, all_trainable, device, world_size, skip_backward=skip_local_backward)
+            sched.step()
+            run_loss_t = run_loss_t + loss.detach()
+            n_acc += 1
 
-            with _fp32_ctx(device):
-                l_anc = compute_readout_anchor_loss(readout_params, readout_init, anchor_w) if readout_params else torch.tensor(0.0, device=device)
-                l_txt_anc = compute_readout_anchor_loss(text_params, text_init, text_anchor_w) if (text_params and text_anchor_w > 0.0) else torch.tensor(0.0, device=device)
-                l_detr_anc = compute_readout_anchor_loss(detr_params, detr_init, detr_anchor_w) if (detr_params and detr_anchor_w > 0.0) else torch.tensor(0.0, device=device)
-                if args.only_seg_head:
-                    loss = l_feat + l_grd + 1.5 * l_pix + 1.5 * l_seg + 0.5 * l_ex + l_txt + l_anc + l_txt_anc + l_detr_anc
-                else:
-                    loss = 0.55 * l_feat + l_grd + args.fusion_kd_weight * l_fus + 1.0 * l_pix + 1.25 * l_seg + 0.5 * l_ex + l_txt + l_anc + l_txt_anc + l_detr_anc
+            if rank == 0 and (step == args.start_step + 1 or step % 150 == 0 or step == args.end_step):
+                dt = (time.perf_counter() - t_last) / float(max(1, n_acc))
+                pp = float(torch.stack(pos_ps_t).mean().item()) if pos_ps_t else 0.0
+                np_ = float(torch.stack(neg_ps_t).mean().item()) if neg_ps_t else 0.0
+                print(
+                    f"[grounding] Step {step}/{args.end_step} | lr={sched.get_last_lr()[0]:.2e} | "
+                    f"loss={float(run_loss_t.item()) / n_acc:.4f} | pos_p={pp:.3f} neg_p={np_:.3f} | {dt:.2f}s/step",
+                    flush=True,
+                )
+                run_loss_t.zero_()
+                n_acc = 0
+                t_last = time.perf_counter()
+                pos_ps_t.clear()
+                neg_ps_t.clear()
+            elif rank != 0 and (step % 150 == 0):
+                # Prevent unbounded tensor list growth on non-zero ranks
+                pos_ps_t.clear()
+                neg_ps_t.clear()
 
-        _backward_and_step(loss, opt, scaler, all_trainable, device, world_size, skip_backward=skip_local_backward)
-        sched.step()
-        run_loss_t = run_loss_t + loss.detach()
-        n_acc += 1
+            if args.save_every > 0 and step % args.save_every == 0 and step < args.end_step:
+                if trunk_bn_trained and bn_cal_loader is not None:
+                    recalibrate_bn_stats(model, bn_cal_loader, device, max_batches=32)
+                model._visual_text_cache = None
+                if rank == 0:
+                    save_student_ckpt(model, _step_ckpt_path(args.out_ckpt, step), {"phase": "grounding", "step": step})
 
-        if rank == 0 and (step == args.start_step + 1 or step % 150 == 0 or step == args.end_step):
-            dt = (time.perf_counter() - t_last) / float(max(1, n_acc))
-            pp = float(torch.stack(pos_ps_t).mean().item()) if pos_ps_t else 0.0
-            np_ = float(torch.stack(neg_ps_t).mean().item()) if neg_ps_t else 0.0
-            print(
-                f"[grounding] Step {step}/{args.end_step} | lr={sched.get_last_lr()[0]:.2e} | "
-                f"loss={float(run_loss_t.item()) / n_acc:.4f} | pos_p={pp:.3f} neg_p={np_:.3f} | {dt:.2f}s/step",
-                flush=True,
-            )
-            run_loss_t.zero_()
-            n_acc = 0
-            t_last = time.perf_counter()
-            pos_ps_t.clear()
-            neg_ps_t.clear()
-        elif rank != 0 and (step % 150 == 0):
-            # Prevent unbounded tensor list growth on non-zero ranks
-            pos_ps_t.clear()
-            neg_ps_t.clear()
+        if tcache_dir:
+            _sync_and_save_pos_concepts(tcache_dir, pos_memory, rank=rank, world_size=world_size)
 
-        if args.save_every > 0 and step % args.save_every == 0 and step < args.end_step:
-            if trunk_bn_trained and bn_cal_loader is not None:
-                recalibrate_bn_stats(model, bn_cal_loader, device, max_batches=32)
-            model._visual_text_cache = None
-            if rank == 0:
-                save_student_ckpt(model, _step_ckpt_path(args.out_ckpt, step), {"phase": "grounding", "step": step})
+        if trunk_bn_trained and bn_cal_loader is not None:
+            n_bn = recalibrate_bn_stats(model, bn_cal_loader, device, max_batches=32)
+            if rank == 0 and n_bn > 0:
+                print(f"[grounding] Recalibrated BatchNorm running stats over {n_bn} exact cumulative batches", flush=True)
 
-    if tcache_dir:
-        _sync_and_save_pos_concepts(tcache_dir, pos_memory, rank=rank, world_size=world_size)
-
-    if trunk_bn_trained and bn_cal_loader is not None:
-        n_bn = recalibrate_bn_stats(model, bn_cal_loader, device, max_batches=32)
-        if rank == 0 and n_bn > 0:
-            print(f"[grounding] Recalibrated BatchNorm running stats over {n_bn} exact cumulative batches", flush=True)
-
-    model._visual_text_cache = None
-    if rank == 0:
-        if args.save_state:
-            sp = Path(args.save_state)
-            sp.parent.mkdir(parents=True, exist_ok=True)
-            torch.save(
-                {
-                    "model_raw": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                    "optimizer": opt.state_dict(),
-                    "scheduler": sched.state_dict(),
-                    "scaler": scaler.state_dict(),
-                    "rng_state": rng.getstate(),
-                    "step": args.end_step,
-                },
-                sp,
-            )
-        save_student_ckpt(model, args.out_ckpt, {"phase": "grounding", "step": args.end_step})
+        model._visual_text_cache = None
+        if rank == 0:
+            if args.save_state:
+                sp = Path(args.save_state)
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(
+                    {
+                        "model_raw": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                        "optimizer": opt.state_dict(),
+                        "scheduler": sched.state_dict(),
+                        "scaler": scaler.state_dict(),
+                        "rng_state": rng.getstate(),
+                        "step": args.end_step,
+                    },
+                    sp,
+                )
+            save_student_ckpt(model, args.out_ckpt, {"phase": "grounding", "step": args.end_step})
+    finally:
+        t_enc_cap.close()
+        s_enc_cap.close()
+        sam3._capture_aux_layers = False
+        sam3.transformer.decoder._capture_aux_layers = False
+        model.grounding_head._capture_aux_layers = False
+        model.grounding_head.transformer.decoder._capture_aux_layers = False
 
 
 def run_phase_text_align(
@@ -3805,38 +4263,49 @@ def sample_teacher_interactive_proposals(
 
 
 class InteractiveZipDataset(Dataset):
-    """Multi-worker CPU prefetch dataset for Phase 3 (`interactive`) over interleaved COCO + HQSeg RGBs + cached `xs[-1]`."""
+    """Multi-worker CPU prefetch dataset for Phase 3 (`interactive`) over `MultiZipUnlabeledPool` + cached `xs[-1]`."""
 
     def __init__(
         self,
-        schedule_items: list[tuple[str, str, str, bool]],
+        schedule_items: list[tuple[int | str, str, str, bool]],
         img_size: int = 896,
         teacher_resolution: int = 1008,
         teacher_cache_dir: str | Path = "",
         multiscale_crop_prob: float = 0.25,
         seed: int = 42,
         rank: int = 0,
+        pool: MultiZipUnlabeledPool | None = None,
     ):
-        self.schedule_items = schedule_items  # (zip_path, member, cache_id, use_hq)
+        self.schedule_items = schedule_items  # (zip_idx_or_path, member, cache_id, use_hq)
         self.img_size = int(img_size)
         self.teacher_resolution = int(teacher_resolution)
         self.teacher_cache = TeacherTrunkCache(teacher_cache_dir)
         self.multiscale_crop_prob = max(0.0, min(1.0, float(multiscale_crop_prob)))
         self.seed = int(seed)
         self.rank = int(rank)
+        self.pool = pool
         self._readers: dict[tuple[int, str], LazyZipReader] = {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        st = dict(self.__dict__)
+        st["_readers"] = {}
+        return st
 
     def __len__(self) -> int:
         return len(self.schedule_items)
 
     def __getitem__(self, idx: int):
         zp, member, cache_id, use_hq = self.schedule_items[idx]
-        rk = (os.getpid(), zp)
-        reader = self._readers.get(rk)
-        if reader is None:
-            reader = LazyZipReader(zp)
-            self._readers[rk] = reader
-        rgb = reader.read_rgb(member)
+        if self.pool is not None and isinstance(zp, int):
+            rgb = self.pool.read_rgb((zp, member))
+        else:
+            zp_s = str(zp)
+            rk = (os.getpid(), zp_s)
+            reader = self._readers.get(rk)
+            if reader is None:
+                reader = LazyZipReader(zp_s)
+                self._readers[rk] = reader
+            rgb = reader.read_rgb(member)
         base_seed = (self.seed * 1000003) + int(idx) * 9176 + 17
         coin_rng = random.Random(base_seed)
         is_cropped = (self.multiscale_crop_prob > 0.0) and (coin_rng.random() < self.multiscale_crop_prob)
@@ -3907,6 +4376,7 @@ def run_batched_interactive_rollouts(
     proposal_seeds: list[int] | None = None,
     min_area_224: int = 4,
     num_rollout_clicks: int = 4,
+    unlabeled_pool: MultiZipUnlabeledPool | None = None,
 ) -> tuple[torch.Tensor, int]:
     """Batch all `R` valid proposals (`R=1..max_proposals`) into `5` batched passes (`1-click`, `2-click`, `3-click`, `box`x2)."""
     min_a = max(1, int(min_area_224))
@@ -4131,40 +4601,68 @@ def run_phase_interactive(
     sched = torch.optim.lr_scheduler.LambdaLR(opt, build_lr_lambda(warmup_steps=200, total_steps=args.steps))
     rng = random.Random(2030 + rank * 100003)
 
-    coco_zip = data_dir / "datasets" / "train2017.zip"
-    imgs = select_unlabeled_images_with_cache(
-        list_unlabeled_zip_images(coco_zip),
-        teacher_cache,
-        seed=42,
+    coco_zip = resolve_primary_coco_zip(data_dir)
+    default_hq_specs: list[tuple[Path, str]] = []
+    for cand_zp, cand_pref in (
+        (data_dir / "datasets" / "DIS5K.zip", "DIS5K/DIS-TR/im/"),
+        (data_dir / "DIS5K.zip", "DIS5K/DIS-TR/im/"),
+        (data_dir / "datasets" / "thin_object_detection.zip", "ThinObject5K/images_train/"),
+        (data_dir / "thin_object_detection.zip", "ThinObject5K/images_train/"),
+    ):
+        if cand_zp.exists():
+            default_hq_specs.append((cand_zp, cand_pref))
+    extra_specs = [*default_hq_specs, *parse_extra_unlabeled_zips(getattr(args, "extra_unlabeled_zips", ""), data_dir=data_dir)]
+    pool = MultiZipUnlabeledPool(
+        primary_zip=(coco_zip if coco_zip.exists() else ""),
+        extra_zips=extra_specs,
+        data_dir=data_dir,
     )
-    if world_size > 1:
-        imgs = imgs[rank::world_size]
+    if len(pool) == 0:
+        raise ValueError("No valid unlabeled RGB images found in MultiZipUnlabeledPool for interactive phase.")
 
-    hq_items = select_unlabeled_hqseg_with_cache(
-        list_unlabeled_hqseg_train_images(
-            data_dir / "datasets" / "DIS5K.zip",
-            data_dir / "datasets" / "thin_object_detection.zip",
-        ),
-        teacher_cache,
-        seed=99,
-    )
-    if world_size > 1 and hq_items:
-        hq_items = hq_items[rank::world_size]
-
-    n_sched = max(args.steps * 3, args.steps + 64)
-    schedule_items: list[tuple[str, str, str, bool]] = []
-    im_cur = 0
-    hq_cur = 0
-    for si in range(n_sched):
-        use_hq_i = bool(hq_items) and (si % 3 == 2)
-        if use_hq_i:
-            zp, img_m = hq_items[hq_cur % len(hq_items)]
-            hq_cur += 1
-            schedule_items.append((zp, img_m, f"{Path(zp).stem}:{img_m}", True))
+    has_primary_coco = coco_zip.exists() and len(pool.zip_paths) > 0 and Path(pool.zip_paths[0]).resolve() == coco_zip.resolve()
+    primary_refs: list[tuple[int, str]] = []
+    extra_groups: list[list[tuple[int, str]]] = []
+    for z_idx, members in enumerate(pool.members_by_zip):
+        shuf_z = [(z_idx, m) for m in members]
+        random.Random(42 + z_idx * 57).shuffle(shuf_z)
+        if teacher_cache.enabled:
+            min_c = 128 if (has_primary_coco and z_idx == 0) else 64
+            cached_z = [r for r in shuf_z if teacher_cache.has(pool.cache_id(r))]
+            if cached_z and (len(cached_z) >= min_c or len(cached_z) == len(shuf_z)):
+                sel_z = cached_z
+            elif cached_z:
+                cset = set(cached_z)
+                sel_z = cached_z + [r for r in shuf_z if r not in cset]
+            else:
+                sel_z = shuf_z
         else:
-            rel_p = imgs[im_cur % len(imgs)]
+            sel_z = shuf_z
+        if world_size > 1 and len(sel_z) >= world_size:
+            sel_z = sel_z[rank::world_size]
+        if has_primary_coco and z_idx == 0:
+            primary_refs = sel_z
+        elif sel_z:
+            extra_groups.append(sel_z)
+
+    n_extra_total = sum(len(g) for g in extra_groups)
+    n_sched = max(args.steps * 3, args.steps + 64)
+    schedule_items: list[tuple[int | str, str, str, bool]] = []
+    im_cur = 0
+    hq_curs = [0] * len(extra_groups)
+    hq_group = 0
+    for si in range(n_sched):
+        use_hq_i = bool(extra_groups) and (not primary_refs or si % 3 == 2)
+        if use_hq_i:
+            g = extra_groups[hq_group % len(extra_groups)]
+            z_idx, img_m = g[hq_curs[hq_group % len(extra_groups)] % len(g)]
+            hq_curs[hq_group % len(extra_groups)] += 1
+            hq_group += 1
+            schedule_items.append((z_idx, img_m, pool.cache_id((z_idx, img_m)), True))
+        else:
+            z_idx, rel_p = primary_refs[im_cur % len(primary_refs)]
             im_cur += 1
-            schedule_items.append((str(coco_zip), rel_p, rel_p, False))
+            schedule_items.append((z_idx, rel_p, pool.cache_id((z_idx, rel_p)), False))
 
     teacher_res = int(getattr(proc, "resolution", 1008))
     crop_prob = float(getattr(args, "multiscale_crop_prob", 0.25))
@@ -4176,6 +4674,7 @@ def run_phase_interactive(
         multiscale_crop_prob=crop_prob,
         seed=2030,
         rank=rank,
+        pool=pool,
     )
     loader = _make_dataloader(int_ds, batch_size=1, num_workers=args.num_workers, device=device, collate_fn=_collate_interactive)
 
@@ -4189,7 +4688,7 @@ def run_phase_interactive(
             f"[Phase: interactive] Zero-Label Batched MaskDecoder KD ({args.steps} steps, max_proposals={max_props}, "
             f"world_size={world_size}, workers={args.num_workers}, student_amp={use_student_amp}, cache={bool(teacher_cache.enabled)}, "
             f"crop_prob={crop_prob:.2f}, grid={prop_grid_side}x{prop_grid_side} min_area={prop_min_area} iou>{prop_iou_thr:.2f}, "
-            f"unlabeled_hq={len(hq_items)})...",
+            f"pool={len(pool)} [{len(pool.zip_paths)} zips, extra_imgs={n_extra_total}])...",
             flush=True,
         )
     run_loss_t = torch.tensor(0.0, device=device)
@@ -4282,6 +4781,7 @@ def run_phase_interactive(
                 use_student_amp=use_student_amp,
                 min_area_224=prop_min_area,
                 num_rollout_clicks=int(getattr(args, "num_rollout_clicks", 4)),
+                unlabeled_pool=pool,
             )
             if n_r > 0:
                 with _fp32_ctx(device):
@@ -4341,6 +4841,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--prompts_per_image", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1.0e-4)
     parser.add_argument("--fusion_kd_weight", type=float, default=0.35)
+    parser.add_argument("--aux_dec_weight", type=float, default=0.4, help="Strided intermediate DETR decoder box+logit+presence KD weight in grounding phase (default 0.4 when num_dec_layers > 1, 0.0 to disable)")
+    parser.add_argument("--aux_enc_weight", type=float, default=0.3, help="Strided intermediate TransformerEncoderFusion spatial token KD weight in grounding phase (default 0.3, 0.0 to disable)")
+    parser.add_argument("--extra_unlabeled_zips", type=str, default="", help="Comma-separated 'zip_path[:prefix_filter],...' unlabeled RGB archives (eval splits & GT masks strictly blocked)")
     parser.add_argument("--exemplar_every", type=int, default=2)
     parser.add_argument("--multiscale_crop_prob", type=float, default=0.25, help="Probability of random multi-scale crop (scale in [0.55, 0.85]) in grounding and interactive phases")
     parser.add_argument("--only_concept_highres", action="store_true")
