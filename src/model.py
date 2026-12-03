@@ -225,6 +225,13 @@ def _patch_sam3_device_portability() -> None:
         PositionEmbeddingRandom._dtype_safe_patched = True
 
     if not getattr(SequenceGeometryEncoder, "_portable_patched", False):
+        SequenceGeometryEncoder._orig_encode_points = SequenceGeometryEncoder._encode_points
+
+        def _portable_encode_points(self, points, points_mask, points_labels, img_feats):
+            if points.numel() > 0 and img_feats is not None and img_feats.dtype != points.dtype:
+                points = points.to(dtype=img_feats.dtype)
+            return SequenceGeometryEncoder._orig_encode_points(self, points, points_mask, points_labels, img_feats)
+
         def _portable_encode_boxes(self, boxes, boxes_mask, boxes_labels, img_feats):
             boxes_embed = None
             n_boxes, bs = boxes.shape[:2]
@@ -252,6 +259,7 @@ def _patch_sam3_device_portability() -> None:
                 boxes_embed = proj if boxes_embed is None else (boxes_embed + proj)
             return self.label_embed(boxes_labels.long()) + boxes_embed, boxes_mask
 
+        SequenceGeometryEncoder._encode_points = _portable_encode_points
         SequenceGeometryEncoder._encode_boxes = _portable_encode_boxes
         SequenceGeometryEncoder._portable_patched = True
 
@@ -524,6 +532,46 @@ def _patch_sam3_device_portability() -> None:
                 presence_feats,
             )
 
+        TransformerDecoder._orig_get_rpb_matrix = TransformerDecoder._get_rpb_matrix
+        _INV_LOG2_8 = 1.0 / 3.0
+
+        def _fast_get_rpb_matrix(self, reference_boxes: torch.Tensor, feat_size: tuple[int, int]) -> torch.Tensor:
+            if self.training:
+                return TransformerDecoder._orig_get_rpb_matrix(self, reference_boxes, feat_size)
+            H, W = int(feat_size[0]), int(feat_size[1])
+            dev = reference_boxes.device
+            dt = (
+                torch.get_autocast_dtype(dev.type)
+                if torch.is_autocast_enabled(dev.type) and torch.get_autocast_dtype(dev.type) in _HALF
+                else reference_boxes.dtype
+            )
+            boxes_xyxy = box_cxcywh_to_xyxy(reference_boxes).transpose(0, 1).to(dt)
+            bs, num_queries, _ = boxes_xyxy.shape
+            rc = getattr(self, "_fast_rpb_coord_cache", None)
+            if rc is None:
+                rc = {}
+                self._fast_rpb_coord_cache = rc
+            ck = (H, W, dev, dt)
+            coords = rc.get(ck)
+            if coords is None:
+                coords = (
+                    (torch.arange(0, H, device=dev, dtype=torch.float32) / float(H)).to(dt).view(1, 1, H, 1),
+                    (torch.arange(0, W, device=dev, dtype=torch.float32) / float(W)).to(dt).view(1, 1, W, 1),
+                )
+                rc[ck] = coords
+            ch, cw = coords
+            dy = ch - boxes_xyxy[:, :, None, 1:4:2]
+            dx = cw - boxes_xyxy[:, :, None, 0:3:2]
+            if self.boxRPB in ("log", "both"):
+                dx_l = torch.sign(dx) * torch.log2(torch.abs(dx * 8.0) + 1.0) * _INV_LOG2_8
+                dy_l = torch.sign(dy) * torch.log2(torch.abs(dy * 8.0) + 1.0) * _INV_LOG2_8
+                dx = dx_l if self.boxRPB == "log" else torch.cat([dx, dx_l], dim=-1)
+                dy = dy_l if self.boxRPB == "log" else torch.cat([dy, dy_l], dim=-1)
+            ex = self.boxRPB_embed_x(dx).permute(0, 3, 1, 2)
+            ey = self.boxRPB_embed_y(dy).permute(0, 3, 1, 2)
+            return (ey.unsqueeze(-1) + ex.unsqueeze(-2)).reshape(bs, ex.shape[1], num_queries, H * W)
+
+        TransformerDecoder._get_rpb_matrix = _fast_get_rpb_matrix
         TransformerDecoder.forward = _fast_decoder_forward
         TransformerDecoder._layer0_rpb_patched = True
 
@@ -667,7 +715,10 @@ def _patch_decoder_layers_on_module(module: nn.Module) -> None:
         if isinstance(sub, TransformerDecoderLayer):
             sub.__dict__.pop("forward", None)
             sub.__dict__.pop("forward_ffn", None)
-        elif isinstance(sub, (TransformerDecoder, TransformerEncoderFusion, TransformerEncoderLayer, MultiheadAttention)):
+        elif isinstance(sub, TransformerDecoder):
+            sub.__dict__.pop("forward", None)
+            sub.__dict__.pop("_get_rpb_matrix", None)
+        elif isinstance(sub, (TransformerEncoderFusion, TransformerEncoderLayer, MultiheadAttention)):
             sub.__dict__.pop("forward", None)
 
 
@@ -881,6 +932,12 @@ class StandaloneCompactTextEncoder(nn.Module):
         return inst
 
     def forward_tokens(self, tok_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.training and tok_ids.shape[1] > 2:
+            nz = (tok_ids != 0).any(dim=0).nonzero(as_tuple=False)
+            if nz.numel() > 0:
+                active_len = min(int(tok_ids.shape[1]), max(2, int(nz[-1].item()) + 1))
+                if active_len < tok_ids.shape[1]:
+                    tok_ids = tok_ids[:, :active_len]
         seq_len = tok_ids.shape[1]
         attn_mask_pad = tok_ids == 0
         x = self.emb_v(self.emb_u(tok_ids)) + self.positional_embedding[:seq_len]
@@ -972,7 +1029,11 @@ class VisionTrunk(nn.Module):
         if x.is_cuda and x.ndim == 4:
             x = x.contiguous(memory_format=torch.channels_last)
         if self.backbone_name == "efficientvit_l1":
-            bb = self.body(x)
+            if x.device.type == "mps":
+                with torch.autocast(device_type="mps", enabled=False):
+                    bb = self.body(x.float())
+            else:
+                bb = self.body(x)
             return {
                 "s0": bb["stage0"],
                 "s1": bb["stage1"],
@@ -1555,6 +1616,7 @@ class SAM3StudentModel(nn.Module):
         img_ids: torch.Tensor | None = None,
         boxes_cxcywh: torch.Tensor | None = None,
         box_labels: torch.Tensor | None = None,
+        cached_dummy_geo: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[dict[str, Any], torch.Tensor]:
         from sam3.model.data_misc import FindStage
 
@@ -1575,7 +1637,7 @@ class SAM3StudentModel(nn.Module):
 
         pos2 = [gh.backbone.vision_backbone.position_encoding(fpn2).to(fpn2.dtype)]
         has_boxes = boxes_cxcywh is not None and boxes_cxcywh.numel() > 0
-        single_img = (not has_boxes) and n > 1 and (
+        single_img = (not has_boxes) and n >= 1 and (
             img_ids_default or fpn2.shape[0] == 1 or int(img_ids.min().item()) == int(img_ids.max().item())
         )
         h56, w56 = pos2[0].shape[-2:]
@@ -1585,17 +1647,22 @@ class SAM3StudentModel(nn.Module):
             else None
         )
 
+        dummy_geo_out: tuple[torch.Tensor, torch.Tensor] | None = None
         if single_img:
             i0 = 0 if (img_ids_default or fpn2.shape[0] == 1) else int(img_ids[0].item())
             f1_seq = fpn2[i0 : i0 + 1].flatten(2).permute(2, 0, 1)
             p1_seq = pos2[0][i0 : i0 + 1].flatten(2).permute(2, 0, 1)
             vis_feat_sizes = [(h56, w56)]
-            geo_1, geo_m1 = gh.geometry_encoder(
-                geo_prompt=gh._get_dummy_prompt(num_prompts=1),
-                img_feats=[f1_seq],
-                img_sizes=vis_feat_sizes,
-                img_pos_embeds=[p1_seq],
-            )
+            if cached_dummy_geo is not None:
+                geo_1, geo_m1 = cached_dummy_geo
+            else:
+                geo_1, geo_m1 = gh.geometry_encoder(
+                    geo_prompt=gh._get_dummy_prompt(num_prompts=1),
+                    img_feats=[f1_seq],
+                    img_sizes=vis_feat_sizes,
+                    img_pos_embeds=[p1_seq],
+                )
+            dummy_geo_out = (geo_1, geo_m1)
             prompt = torch.cat([lf, geo_1.expand(-1, n, -1)], dim=0)
             prompt_mask = torch.cat([lm, geo_m1.expand(n, -1)], dim=1)
             if not enc.training and src_kpm is None:
@@ -1665,6 +1732,8 @@ class SAM3StudentModel(nn.Module):
         )
         num_o2o = dec.num_queries
         out["_hs_all"] = hs[:, :, :num_o2o]
+        if dummy_geo_out is not None:
+            out["_dummy_geo"] = dummy_geo_out
         return out, hs[-1, :, :num_o2o]
 
     def decode_concept_masks(
@@ -1672,8 +1741,9 @@ class SAM3StudentModel(nn.Module):
         concept_fpn: list[torch.Tensor],
         out: dict[str, Any],
         prompt_indices: torch.Tensor | list[int] | None = None,
-    ) -> dict[str, torch.Tensor]:
-        """Run pretrained `UniversalSegmentationHead` (`O(1)` dot-product masks for all 200 queries per selected prompt)."""
+        query_indices: list[torch.Tensor] | None = None,
+    ) -> dict[str, Any]:
+        """Run pretrained `UniversalSegmentationHead` (`O(1)` dot-product masks; active-query-only when `query_indices` is set)."""
         enc = out["_enc_out"]
         hs_all, ehs = out["_hs_all"], enc["encoder_hidden_states"]
         pa, pm, im_ids = enc["prompt_after_enc"], enc["prompt_mask"], enc["img_ids"]
@@ -1693,6 +1763,24 @@ class SAM3StudentModel(nn.Module):
             )[0]
         pixel_embed = seg_head._embed_pixels(backbone_feats=concept_fpn, image_ids=im_ids, encoder_hidden_states=ehs)
         inst_emb = seg_head.instance_seg_head(pixel_embed)
+        if query_indices is not None and not seg_head.aux_masks:
+            hs_last = hs_all[-1]
+            max_k = max(max(1, int(q.numel())) for q in query_indices)
+            gathered = []
+            for li, q_idx in enumerate(query_indices):
+                q_t = q_idx.to(device=hs_last.device, dtype=torch.long)
+                n_q = int(q_t.numel())
+                if n_q == 0:
+                    gathered.append(hs_last[li, :1].expand(max_k, -1))
+                elif n_q < max_k:
+                    gathered.append(torch.cat([hs_last[li, q_t], hs_last[li, q_t[:1]].expand(max_k - n_q, -1)], dim=0))
+                else:
+                    gathered.append(hs_last[li, q_t])
+            mp = seg_head.mask_predictor(torch.stack(gathered, dim=0), inst_emb)
+            return {
+                "pred_masks": mp,
+                "pred_masks_list": [mp[li, : int(q.numel())] for li, q in enumerate(query_indices)],
+            }
         mask_pred = seg_head.mask_predictor(hs_all, inst_emb) if seg_head.aux_masks else seg_head.mask_predictor(hs_all[-1], inst_emb)
         return {"pred_masks": mask_pred}
 
@@ -1813,6 +1901,7 @@ class SAM3StudentPredictor:
         self._device = torch.device(device)
         self.device = str(device)
         is_cuda = self._device.type == "cuda"
+        is_mps = self._device.type == "mps"
         if not is_cuda:
             model = model.float()
         self.model = model.to(self._device).eval()
@@ -1820,14 +1909,14 @@ class SAM3StudentPredictor:
         self._amp_dtype = (
             torch.bfloat16
             if (is_cuda and cuda_supports_hw_bf16())
-            else (torch.float16 if is_cuda else torch.float32)
+            else (torch.float16 if (is_cuda or is_mps) else torch.float32)
         )
         self._state: dict[str, Any] = {}
         self._text_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def _autocast(self):
-        if self._device.type == "cuda":
-            return torch.autocast(device_type="cuda", dtype=self._amp_dtype, enabled=True)
+        if self._device.type in ("cuda", "mps"):
+            return torch.autocast(device_type=self._device.type, dtype=self._amp_dtype, enabled=True)
         return contextlib.nullcontext()
 
     def _require_image(self) -> None:
@@ -1902,6 +1991,7 @@ class SAM3StudentPredictor:
             "shared_hr": None,
             "concept_fpn": None,
             "interactive_feats": None,
+            "dummy_geo": None,
             "lb_hw": (nh, nw),
             "hw56": hw56,
             "orig_hw": orig_hw,
@@ -2001,14 +2091,22 @@ class SAM3StudentPredictor:
         pres, _, probs, boxes_n = unpack_grounding_outputs(out)
         nh, nw = self._state["lb_hw"]
         oh, ow = self._state["orig_hw"]
-        pos_p = [bi for bi in range(probs.shape[0]) if bool((probs[bi] > threshold).any().item())]
+        pos_p: list[int] = []
+        k_idx_by_bi: dict[int, torch.Tensor] = {}
+        for bi in range(probs.shape[0]):
+            k_raw = torch.nonzero(probs[bi] > threshold, as_tuple=False).squeeze(-1)
+            if k_raw.numel() > 0:
+                pos_p.append(bi)
+                k_idx_by_bi[bi] = k_raw[torch.argsort(probs[bi, k_raw], descending=True)[:max_inst]]
         seg_by_bi: dict[int, torch.Tensor] = {}
         if pos_p:
             cfpn = self._get_concept_fpn()
             with self._autocast():
-                seg_out = self.model.decode_concept_masks(cfpn, out, prompt_indices=pos_p)
+                seg_out = self.model.decode_concept_masks(
+                    cfpn, out, prompt_indices=pos_p, query_indices=[k_idx_by_bi[bi] for bi in pos_p]
+                )
             for local_i, bi in enumerate(pos_p):
-                seg_by_bi[bi] = seg_out["pred_masks"][local_i]
+                seg_by_bi[bi] = seg_out["pred_masks_list"][local_i]
 
         results = []
         for bi in range(probs.shape[0]):
@@ -2022,9 +2120,8 @@ class SAM3StudentPredictor:
                     "scores": np.zeros((0,), dtype=np.float32),
                 })
                 continue
-            k_idx = torch.nonzero(probs[bi] > threshold, as_tuple=False).squeeze(-1)
-            k_idx = k_idx[torch.argsort(probs[bi, k_idx], descending=True)[:max_inst]]
-            masks_np = unpad_mask_logits(seg_by_bi[bi][k_idx], nh, nw, oh, ow, img_size=self.model.img_size)
+            k_idx = k_idx_by_bi[bi]
+            masks_np = unpad_mask_logits(seg_by_bi[bi], nh, nw, oh, ow, img_size=self.model.img_size)
             results.append({
                 "present": True,
                 "presence_score": float(pres[bi].item()),
@@ -2053,7 +2150,13 @@ class SAM3StudentPredictor:
             chunk = phrases[s : s + step]
             lf, lm = self._encode_tokens(chunk)
             with self._autocast():
-                out, _ = self.model.forward_grounding([self._state["fpn2"]], lf, lm, valid_hw56=self._state["hw56"])
+                out, _ = self.model.forward_grounding(
+                    [self._state["fpn2"]], lf, lm,
+                    valid_hw56=self._state["hw56"],
+                    cached_dummy_geo=self._state.get("dummy_geo"),
+                )
+            if self._state.get("dummy_geo") is None and "_dummy_geo" in out:
+                self._state["dummy_geo"] = out["_dummy_geo"]
             for phrase, res in zip(chunk, self._decode_grounding(out, threshold=threshold, max_inst=max_inst)):
                 results[phrase] = res
         return results

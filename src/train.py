@@ -2008,6 +2008,39 @@ def setup_readout_tuning(model: SAM3StudentModel) -> tuple[list[torch.nn.Paramet
     return readout_params, theta_init
 
 
+def setup_box_geometry_tuning(model: SAM3StudentModel) -> tuple[list[torch.nn.Parameter], list[torch.Tensor]]:
+    """Unfreeze ONLY box/point submodules of `geometry_encoder` (never called on text prompts -> 0.00% text drift)."""
+    geo = model.grounding_head.geometry_encoder
+    box_mods = [
+        getattr(geo, name, None)
+        for name in (
+            "boxes_pool_project",
+            "boxes_direct_project",
+            "boxes_pos_enc_project",
+            "points_pool_project",
+            "points_direct_project",
+            "points_pos_enc_project",
+            "label_embed",
+        )
+    ]
+    params: list[torch.nn.Parameter] = []
+    seen_ids: set[int] = set()
+    for mod in box_mods:
+        if mod is None:
+            continue
+        mod.train()
+        for sub in mod.modules():
+            if isinstance(sub, torch.nn.Dropout):
+                sub.p = 0.0
+        for p in mod.parameters():
+            if id(p) not in seen_ids:
+                seen_ids.add(id(p))
+                p.requires_grad_(True)
+                params.append(p)
+    theta_init = [p.detach().float().clone() for p in params]
+    return params, theta_init
+
+
 def compute_readout_anchor_loss(
     readout_params: list[torch.nn.Parameter],
     theta_init: list[torch.Tensor],
@@ -2540,6 +2573,14 @@ def _configure_grounding_trainable(
     for mod in (model.text_encoder, model.grounding_head, model.prompt_encoder, model.mask_decoder):
         mod.eval()
 
+    if bool(getattr(args, "only_box_geometry", False)):
+        model.trunk.eval()
+        model.neck.eval()
+        enable_frozen_detr_act_ckpt(model.grounding_head)
+        box_geo_params, box_geo_init = setup_box_geometry_tuning(model)
+        opt = torch.optim.AdamW([{"params": box_geo_params, "lr": args.lr, "weight_decay": 0.0}])
+        return opt, box_geo_params, box_geo_params, box_geo_init, []
+
     # Adapt ALL `2.30M` parameters of `UniversalSegmentationHead` (`PixelDecoder` + `MaskPredictor` + `cross_attend_prompt` + heads)
     seg_head = model.grounding_head.segmentation_head
     seg_head.act_ckpt = False
@@ -2786,9 +2827,10 @@ def run_phase_grounding(
     no_mem = sam3.inst_interactive_predictor.model.no_mem_embed.detach().view(1, 256, 1, 1)
     tokenizer = build_sam3_tokenizer(args.repos_dir)
 
+    only_box_geo = bool(getattr(args, "only_box_geometry", False))
     use_student_amp = _use_student_amp(args, device)
     scaler = _make_grad_scaler(device, amp_dtype, use_student_amp)
-    trunk_bn_trained = (not args.only_seg_head) and (not args.freeze_bn)
+    trunk_bn_trained = (not args.only_seg_head) and (not only_box_geo) and (not args.freeze_bn)
 
     opt, all_trainable, readout_params, readout_init, text_params = _configure_grounding_trainable(args, model)
     tune_txt = bool(text_params)
@@ -2977,30 +3019,49 @@ def run_phase_grounding(
                 t_sem_masks = F.interpolate(seg_t["semantic_seg"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
                 t_inst_emb = F.interpolate(seg_t["instance_embeds"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
 
-            # 1-box visual exemplar on image 0 from highest-confidence positive query (+ UniversalSegmentationHead KD)
+            # 1-box visual exemplar on image 0 (or up to 4 batch images under `--only_box_geometry`)
+            ex_items: list[tuple[int, torch.Tensor, tuple[torch.Tensor, ...]]] = []
             ex_seed = None
             ex_target = None
             t_ex_seg_masks, t_ex_sem_masks, t_ex_inst_emb = None, None, None
-            if args.exemplar_every > 0 and (step % args.exemplar_every == 0):
-                im0_hits = [qi for qi in range(n_tot) if flat_img_ids[qi] == 0 and jmax_list[qi] > 0.40]
-                if im0_hits:
-                    q0 = im0_hits[0]
+            if only_box_geo or (args.exemplar_every > 0 and (step % args.exemplar_every == 0)):
+                if only_box_geo:
+                    seen_bi: set[int] = set()
+                    cand_hits = sorted(
+                        [qi for qi in range(n_tot) if jmax_list[qi] > 0.35],
+                        key=lambda qi: jmax_list[qi],
+                        reverse=True,
+                    )
+                    sel_ex_qs: list[int] = []
+                    for qi in cand_hits:
+                        bi_q = flat_img_ids[qi]
+                        if bi_q not in seen_bi:
+                            seen_bi.add(bi_q)
+                            sel_ex_qs.append(qi)
+                        if len(sel_ex_qs) >= 4:
+                            break
+                else:
+                    im0_hits = [qi for qi in range(n_tot) if flat_img_ids[qi] == 0 and jmax_list[qi] > 0.40]
+                    sel_ex_qs = im0_hits[:1]
+
+                for q0 in sel_ex_qs:
+                    bi_q = flat_img_ids[q0]
                     top_k0 = jarg_list[q0]
                     cxcy = sel_t["pred_boxes_t"][q0, top_k0].float().clone()
                     cxcy[0] = (cxcy[0] + rng.uniform(-0.02, 0.02)).clamp(0.02, 0.98)
                     cxcy[1] = (cxcy[1] + rng.uniform(-0.02, 0.02)).clamp(0.02, 0.98)
                     cxcy[2] = (cxcy[2] * rng.uniform(0.95, 1.05)).clamp(0.02, 1.0)
                     cxcy[3] = (cxcy[3] * rng.uniform(0.95, 1.05)).clamp(0.02, 1.0)
-                    ex_seed = cxcy.view(1, 1, 4)
+                    seed_q = cxcy.view(1, 1, 4)
                     find_e = FindStage(
-                        img_ids=torch.zeros(1, dtype=torch.long, device=device),
+                        img_ids=torch.tensor([bi_q], dtype=torch.long, device=device),
                         text_ids=torch.zeros(1, dtype=torch.long, device=device),
                         input_boxes=None, input_boxes_mask=None, input_boxes_label=None,
                         input_points=None, input_points_mask=None,
                     )
                     bb_e = {**bb_out, "language_features": t_vis_lf, "language_mask": t_vis_lm}
                     geo_e = sam3._get_dummy_prompt(num_prompts=1)
-                    geo_e.append_boxes(ex_seed, torch.ones((1, 1), dtype=torch.long, device=device))
+                    geo_e.append_boxes(seed_q, torch.ones((1, 1), dtype=torch.long, device=device))
                     pe_t, pme_t, bb_e = sam3._encode_prompt(bb_e, find_e, geo_e)
                     bb_e, ence_t, _ = sam3._run_encoder(bb_e, find_e, pe_t, pme_t)
                     oe_t, hse_t = sam3._run_decoder(
@@ -3016,25 +3077,40 @@ def run_phase_grounding(
                         if "pred_boxes_xyxy" in oe_t
                         else box_cxcywh_to_xyxy(oe_t["pred_boxes"][0, :num_o2o_t].float())
                     ).clamp(0.0, 1.0)
-                    ex_target = (ex_z_pres_t, ex_z_cond_t, ex_bx_t, hse_o2o[-2:, 0].float())
-                    seg_ex_t = forward_seg_with_embeds(
-                        sam3.segmentation_head,
-                        backbone_feats=[f[:1] for f in t_cfpn],
-                        obj_queries=hse_o2o,
-                        image_ids=torch.zeros(1, dtype=torch.long, device=device),
-                        encoder_hidden_states=ence_t["encoder_hidden_states"],
-                        prompt=ence_t["prompt_after_enc"],
-                        prompt_mask=pme_t,
-                    )
-                    t_ex_seg_masks = F.interpolate(seg_ex_t["pred_masks"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
-                    t_ex_sem_masks = F.interpolate(seg_ex_t["semantic_seg"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
-                    t_ex_inst_emb = F.interpolate(seg_ex_t["instance_embeds"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
+                    tgt_q = (ex_z_pres_t, ex_z_cond_t, ex_bx_t, hse_o2o[-2:, 0].float())
+                    ex_items.append((bi_q, seed_q, tgt_q))
+                    if not only_box_geo and ex_seed is None:
+                        ex_seed, ex_target = seed_q, tgt_q
+                        seg_ex_t = forward_seg_with_embeds(
+                            sam3.segmentation_head,
+                            backbone_feats=[f[:1] for f in t_cfpn],
+                            obj_queries=hse_o2o,
+                            image_ids=torch.zeros(1, dtype=torch.long, device=device),
+                            encoder_hidden_states=ence_t["encoder_hidden_states"],
+                            prompt=ence_t["prompt_after_enc"],
+                            prompt_mask=pme_t,
+                        )
+                        t_ex_seg_masks = F.interpolate(seg_ex_t["pred_masks"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
+                        t_ex_sem_masks = F.interpolate(seg_ex_t["semantic_seg"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
+                        t_ex_inst_emb = F.interpolate(seg_ex_t["instance_embeds"].float(), size=(m_sz, m_sz), mode="bilinear", align_corners=False)
 
         if tcache_dir and step % 100 == 0:
             _sync_and_save_pos_concepts(tcache_dir, pos_memory, rank=rank, world_size=world_size)
 
         skip_local_backward = False
-        if args.only_seg_head and not readout_params and not tune_txt:
+        if only_box_geo:
+            local_has_pos = 1 if len(ex_items) > 0 else 0
+            if world_size > 1 and dist.is_available() and dist.is_initialized():
+                any_pos = torch.tensor([local_has_pos], dtype=torch.int32, device=device)
+                dist.all_reduce(any_pos, op=dist.ReduceOp.SUM)
+                if int(any_pos.item()) == 0:
+                    sched.step()
+                    continue
+                skip_local_backward = local_has_pos == 0
+            elif local_has_pos == 0:
+                sched.step()
+                continue
+        elif args.only_seg_head and not readout_params and not tune_txt:
             local_has_pos = 1 if (len(pos_q_list) > 0 or t_ex_seg_masks is not None) else 0
             if world_size > 1 and dist.is_available() and dist.is_initialized():
                 any_pos = torch.tensor([local_has_pos], dtype=torch.int32, device=device)
@@ -3049,7 +3125,36 @@ def run_phase_grounding(
 
         # Student forward under AMP (when enabled) + loss math strictly in FP32
         loss = torch.tensor(0.0, device=device)
-        if not skip_local_backward:
+        if not skip_local_backward and only_box_geo:
+            x_in = x_t if use_student_amp else x_t.float()
+            assert sv_frozen_f is not None and sv_frozen_m is not None
+            sv_in = sv_frozen_f if use_student_amp else sv_frozen_f.float()
+            with torch.no_grad(), _student_ctx(device, amp_dtype, use_student_amp):
+                bb_s = model.trunk(x_in)
+                _, fpn2_s = model.neck.encode_p2(bb_s)
+            ex_losses: list[torch.Tensor] = []
+            for bi_q, seed_q, tgt_q in ex_items:
+                with _student_ctx(device, amp_dtype, use_student_amp):
+                    oe_s, _ = model.forward_grounding(
+                        [fpn2_s[bi_q : bi_q + 1]], sv_in, sv_frozen_m,
+                        valid_hw56=[hw56[bi_q]],
+                        boxes_cxcywh=seed_q.float(),
+                        box_labels=torch.ones((1, 1), dtype=torch.long, device=device),
+                    )
+                with _fp32_ctx(device):
+                    eb_s = (oe_s["pred_boxes_xyxy"][0].float() if "pred_boxes_xyxy" in oe_s else box_cxcywh_to_xyxy(oe_s["pred_boxes"][0].float())).clamp(0.0, 1.0)
+                    l_e, _, p_e, _ = smooth_grounding_loss(
+                        oe_s["presence_logit_dec"].float()[0, 0], oe_s["pred_logits"].float()[0, :, 0], eb_s, oe_s["_hs_all"][-2:, 0].float(),
+                        *tgt_q,
+                        return_tensor_score=True,
+                    )
+                    ex_losses.append(l_e)
+                    if p_e is not None:
+                        pos_ps_t.append(p_e)
+            with _fp32_ctx(device):
+                l_anc = compute_readout_anchor_loss(readout_params, readout_init, anchor_w) if readout_params else torch.tensor(0.0, device=device)
+                loss = torch.stack(ex_losses).mean() + l_anc
+        elif not skip_local_backward:
             x_in = x_t if use_student_amp else x_t.float()
             l_txt = torch.tensor(0.0, device=device)
             if tune_txt:
@@ -3990,6 +4095,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--multiscale_crop_prob", type=float, default=0.25, help="Probability of random multi-scale crop (scale in [0.55, 0.85]) in grounding and interactive phases")
     parser.add_argument("--only_concept_highres", action="store_true")
     parser.add_argument("--only_seg_head", action="store_true")
+    parser.add_argument("--only_box_geometry", action="store_true", help="Train ONLY box/point ROI geometry_encoder layers (0.000% text & interactive drift)")
     parser.add_argument("--enable_padding_mask", action="store_true")
     parser.add_argument("--freeze_bn", action="store_true", help="Freeze BatchNorm2d running stats in vision trunk during training")
     parser.add_argument("--dynamic_multimask_stability", action="store_true", help="Enable MaskDecoder dynamic_multimask_via_stability (default False everywhere)")
