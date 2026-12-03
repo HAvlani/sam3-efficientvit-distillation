@@ -544,7 +544,7 @@ def _patch_sam3_device_portability() -> None:
                     reference_boxes = new_reference_points.detach()
                     intermediate_ref_boxes.append(new_reference_points)
                 intermediate.append(normed_out)
-                if has_pres and (torch.is_grad_enabled() or layer_idx == n_layers - 1):
+                if has_pres and (torch.is_grad_enabled() or getattr(self, "_capture_aux_layers", False) or layer_idx == n_layers - 1):
                     layer_pres = self.presence_token_head(self.presence_token_out_norm(presence_out)).squeeze(-1)
                     if self.clamp_presence_logits:
                         layer_pres.clamp(min=-self.clamp_presence_logit_max_val, max=self.clamp_presence_logit_max_val)
@@ -745,7 +745,16 @@ def _patch_sam3_device_portability() -> None:
         TransformerEncoderFusion._fast_eval_patched = True
 
     if not getattr(Sam3Image, "_eval_final_layer_patched", False):
+        from sam3.model.sam3_image import _update_out
+
+        Sam3Image._orig_run_decoder = Sam3Image._run_decoder
         Sam3Image._orig_update_scores_and_boxes = Sam3Image._update_scores_and_boxes
+
+        def _fast_run_decoder(self, *args: Any, **kwargs: Any):
+            dec = getattr(getattr(self, "transformer", None), "decoder", None)
+            if dec is not None:
+                dec._capture_aux_layers = bool(getattr(self, "_capture_aux_layers", False))
+            return Sam3Image._orig_run_decoder(self, *args, **kwargs)
 
         def _fast_update_scores_and_boxes(
             self,
@@ -758,23 +767,81 @@ def _patch_sam3_device_portability() -> None:
             is_instance_prompt: bool = False,
             **kwargs: Any,
         ):
-            if not self.training and not torch.is_grad_enabled():
+            capture_aux = torch.is_grad_enabled() or bool(getattr(self, "_capture_aux_layers", False))
+            if not self.training and not capture_aux:
                 hs = hs[-1:]
                 reference_boxes = reference_boxes[-1:]
                 if dec_presence_out is not None:
                     dec_presence_out = dec_presence_out[-1:]
-            return Sam3Image._orig_update_scores_and_boxes(
-                self,
-                out=out,
-                hs=hs,
-                reference_boxes=reference_boxes,
-                prompt=prompt,
-                prompt_mask=prompt_mask,
-                dec_presence_out=dec_presence_out,
-                is_instance_prompt=is_instance_prompt,
-                **kwargs,
-            )
+                return Sam3Image._orig_update_scores_and_boxes(
+                    self,
+                    out=out,
+                    hs=hs,
+                    reference_boxes=reference_boxes,
+                    prompt=prompt,
+                    prompt_mask=prompt_mask,
+                    dec_presence_out=dec_presence_out,
+                    is_instance_prompt=is_instance_prompt,
+                    **kwargs,
+                )
 
+            apply_dac = self.transformer.decoder.dac and self.training
+            num_o2o = (hs.size(2) // 2) if apply_dac else hs.size(2)
+            num_o2m = hs.size(2) - num_o2o
+            assert num_o2m == (num_o2o if apply_dac else 0)
+            out["queries"] = hs[-1][:, :num_o2o]
+
+            if self.use_dot_prod_scoring:
+                scoring_head = (
+                    self.instance_dot_prod_scoring
+                    if (is_instance_prompt and self.instance_dot_prod_scoring is not None)
+                    else self.dot_prod_scoring
+                )
+                outputs_class = scoring_head(hs, prompt, prompt_mask)
+            else:
+                cls_head = (
+                    self.instance_class_embed
+                    if (is_instance_prompt and self.instance_class_embed is not None)
+                    else self.class_embed
+                )
+                outputs_class = cls_head(hs)
+
+            box_head = (
+                self.transformer.decoder.instance_bbox_embed
+                if (is_instance_prompt and self.transformer.decoder.instance_bbox_embed is not None)
+                else self.transformer.decoder.bbox_embed
+            )
+            outputs_coord = (inverse_sigmoid(reference_boxes) + box_head(hs)).sigmoid()
+            outputs_boxes_xyxy = box_cxcywh_to_xyxy(outputs_coord)
+
+            if dec_presence_out is not None:
+                _update_out(out, "presence_logit_dec", dec_presence_out, update_aux=self.training)
+
+            if self.supervise_joint_box_scores:
+                assert dec_presence_out is not None
+                prob_pres = dec_presence_out.clone().sigmoid()
+                if self.detach_presence_in_joint_score:
+                    prob_pres = prob_pres.detach()
+                outputs_class = inverse_sigmoid(outputs_class.sigmoid() * prob_pres.unsqueeze(2)).clamp(min=-10.0, max=10.0)
+
+            pred_logits_all = outputs_class[:, :, :num_o2o]
+            pred_boxes_all = outputs_coord[:, :, :num_o2o]
+            pred_boxes_xyxy_all = outputs_boxes_xyxy[:, :, :num_o2o]
+            _update_out(out, "pred_logits", pred_logits_all, update_aux=self.training)
+            _update_out(out, "pred_boxes", pred_boxes_all, update_aux=self.training)
+            _update_out(out, "pred_boxes_xyxy", pred_boxes_xyxy_all, update_aux=self.training)
+            if num_o2m > 0 and self.training:
+                _update_out(out, "pred_logits_o2m", outputs_class[:, :, num_o2o:], update_aux=self.training)
+                _update_out(out, "pred_boxes_o2m", outputs_coord[:, :, num_o2o:], update_aux=self.training)
+                _update_out(out, "pred_boxes_xyxy_o2m", outputs_boxes_xyxy[:, :, num_o2o:], update_aux=self.training)
+
+            if capture_aux:
+                out["_all_pred_logits"] = pred_logits_all
+                out["_all_pred_boxes_xyxy"] = pred_boxes_xyxy_all
+                if dec_presence_out is not None:
+                    out["_all_presence_logit_dec"] = dec_presence_out
+
+        Sam3Image._run_decoder = _fast_run_decoder
         Sam3Image._update_scores_and_boxes = _fast_update_scores_and_boxes
         Sam3Image._eval_final_layer_patched = True
 
@@ -795,6 +862,7 @@ def _patch_decoder_layers_on_module(module: nn.Module) -> None:
             sub.__dict__.pop("forward", None)
             sub.__dict__.pop("_get_rpb_matrix", None)
         elif isinstance(sub, Sam3Image):
+            sub.__dict__.pop("_run_decoder", None)
             sub.__dict__.pop("_update_scores_and_boxes", None)
         elif isinstance(sub, (TransformerEncoderFusion, TransformerEncoderLayer, MultiheadAttention)):
             sub.__dict__.pop("forward", None)
