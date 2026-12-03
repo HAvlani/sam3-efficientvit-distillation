@@ -559,7 +559,7 @@ def _stateful_3click(
                 multimask_output=(k == 1),
             )
         best = int(iou_k[0].argmax().item()) if k == 1 else 0
-        cur_logits = m_k[:, best : best + 1]
+        cur_logits = m_k[:, best : best + 1].clamp(-32.0, 32.0)
         if k == 1 and return_oracle3:
             preds_1_all3 = unpad_mask_logits(m_k[0], nh, nw, h, w, img_size=model.img_size)
             cur_pred = preds_1_all3[best]
@@ -674,7 +674,8 @@ def _batched_stateful_3click(
         if k == 1:
             best = iou_k.argmax(dim=1)
             m_idx = torch.arange(m_cnt, device=m_k.device)
-            cur_logits = m_k[m_idx, best].unsqueeze(1)
+            best_logits = m_k[m_idx, best]
+            cur_logits = best_logits.unsqueeze(1).clamp(-32.0, 32.0)
             if return_oracle3:
                 c_slots = int(m_k.shape[1])
                 preds_1_all3 = unpad_mask_logits(
@@ -687,10 +688,10 @@ def _batched_stateful_3click(
                 ).reshape(m_cnt, c_slots, h, w)
                 cur_preds = preds_1_all3[np.arange(m_cnt), best.cpu().numpy()]
             else:
-                cur_preds = unpad_mask_logits(cur_logits[:, 0], nh, nw, h, w, img_size=model.img_size)
+                cur_preds = unpad_mask_logits(best_logits, nh, nw, h, w, img_size=model.img_size)
         else:
-            cur_logits = m_k[:, 0:1]
-            cur_preds = unpad_mask_logits(cur_logits[:, 0], nh, nw, h, w, img_size=model.img_size)
+            cur_logits = m_k[:, 0:1].clamp(-32.0, 32.0)
+            cur_preds = unpad_mask_logits(m_k[:, 0], nh, nw, h, w, img_size=model.img_size)
         stage_preds.append(cur_preds)
 
     if return_oracle3:
@@ -1688,6 +1689,27 @@ def eval_saco_split(
     return out_s
 
 
+_SACO_TEST_SPLITS: tuple[str, ...] = ("sa1b_test", "attributes_test", "metaclip_test")
+_SACO_METRIC_KEYS: tuple[str, ...] = ("cgF1", "cgF1_50", "pos_micro_F1", "pos_macro_F1", "IL_MCC", "IL_FPR")
+
+
+def _summarize_saco_macro_avg(
+    saco_out: Mapping[str, Any],
+    tau_star: float,
+) -> tuple[dict[str, float], dict[str, float]] | None:
+    """Compute `Macro_Avg_t0.50` and `Macro_Avg_calibrated` across evaluated SA-Co/Gold test splits."""
+    splits = [saco_out[s] for s in _SACO_TEST_SPLITS if isinstance(saco_out.get(s), Mapping)]
+    if not splits:
+        return None
+    cal_key = f"t{float(tau_star):.2f}"
+    t50_dicts = [sp.get("by_threshold", {}).get("t0.50", sp) for sp in splits]
+    cal_dicts = [sp.get("by_threshold", {}).get(cal_key, t50_d) for sp, t50_d in zip(splits, t50_dicts)]
+    n_sp = float(len(splits))
+    macro_t50 = {mk: round(sum(float(d[mk]) for d in t50_dicts) / n_sp, 2) for mk in _SACO_METRIC_KEYS}
+    macro_cal = {mk: round(sum(float(d[mk]) for d in cal_dicts) / n_sp, 2) for mk in _SACO_METRIC_KEYS}
+    return macro_t50, macro_cal
+
+
 def bench_latency(model: SAM3StudentModel, tokenizer, device: str, amp_dtype: torch.dtype, runs: int = 25) -> dict[str, Any]:
     x = torch.randn(1, 3, model.img_size, model.img_size, device=device)
     tok = tokenizer(["person"], context_length=32).to(device)
@@ -2107,6 +2129,15 @@ def run_full_eval(
                     prompt_chunk=chunk_sz,
                 )
                 print(f"SA-Co {split_name}:", saco_out[split_name], flush=True)
+        macro_pair = _summarize_saco_macro_avg(saco_out, tau_star)
+        if macro_pair is not None:
+            saco_out["Macro_Avg_t0.50"], saco_out["Macro_Avg_calibrated"] = macro_pair
+            print(
+                f"SA-Co Macro_Avg (t=0.50 / tau*={tau_star:.2f}):",
+                saco_out["Macro_Avg_t0.50"],
+                saco_out["Macro_Avg_calibrated"],
+                flush=True,
+            )
         if saco_out:
             results["saco_gold"] = saco_out
             if saco_out_json:

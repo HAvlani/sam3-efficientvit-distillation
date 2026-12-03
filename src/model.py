@@ -2049,8 +2049,8 @@ class SAM3StudentPredictor:
         seed_mask, seed_iou, _ = self.predict_points(pts, lbls, multimask_output=(len(pts) == 1))
         oh, ow = self._state["orig_hw"]
         ys, xs = np.where(seed_mask)
-        if len(xs) >= 4:
-            seed_box = np.array([float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)], dtype=np.float32)
+        if len(xs) > 0:
+            seed_box = np.array([float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())], dtype=np.float32)
         else:
             x0, y0 = float(pts[0, 0]), float(pts[0, 1])
             seed_box = np.array([max(0.0, x0 - 8.0), max(0.0, y0 - 8.0), min(float(ow), x0 + 8.0), min(float(oh), y0 + 8.0)], dtype=np.float32)
