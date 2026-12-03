@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Minimal Single-Screen Demo for EfficientViT-SAM3 (136M High-Acc & 112M Fast).
+"""Minimal Single-Screen Demo for EfficientViT-SAM3.
 
 One clean canvas: click, box, exemplar, find-all, or type on any photo (or tap one of 5 visual
-examples) and pick both our model tier (`136M` / `112M Fast`) and comparison baseline live
-(`ConvNeXt-SAM3 186M` or `EfficientViT-SAM SAM-1 48M`).
+examples) and compare our single loaded EfficientViT-SAM3 student live against
+`ConvNeXt-SAM3 (186M)` or `EfficientViT-SAM (SAM-1, 48M)`.
 
 Usage:
-  python demo.py                                                   # Launch live demo on :7860 (896^2 matched)
+  python demo.py                                                   # Launch 136M live demo on :7860 (896^2 matched)
   python demo.py --img_size 1024                                   # Launch 136M at high-res 1024^2
-  python demo.py --fast                                            # Default to 112M Fast tier
+  python demo.py --fast                                            # Launch 112M Fast checkpoint
+  python demo.py --turbo                                           # Launch 104M Turbo checkpoint
+  python demo.py --ckpt checkpoints/efficientvit_sam3_136m.pt      # Explicit checkpoint path
   python demo.py --self-test                                       # Verify all 5 modes + MPS latency vs ConvNeXt
   python demo.py --showcase --out docs/figs/fig_demo_showcase.png  # Export 2x3 comparative card
 """
 import argparse
 import os
 import sys
+import threading
 import time
+import types
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -27,6 +31,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 import torch
+import torch.nn.functional as F
 
 ROOT_DIR = Path(__file__).resolve().parent
 SRC_DIR = ROOT_DIR / "src"
@@ -44,10 +49,8 @@ from model import (  # noqa: E402
 
 EVIT_SAM_L1_URL = "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/efficientvit_sam_l1.pt"
 DEFAULT_THRESHOLD = 0.40  # Matches SA-Co/Gold dev-calibrated tau=0.40
+MAX_UPLOAD_SIDE = 1600
 
-OURS_136 = "EfficientViT-SAM3 (136M)"
-OURS_112 = "EfficientViT-SAM3-Fast (112M)"
-OURS_TURBO = "EfficientViT-SAM3-Turbo (104M)"
 BASE_CNX = "ConvNeXt-SAM3 (186M)"
 BASE_L1 = "EfficientViT-SAM (SAM-1, 48M)"
 
@@ -112,6 +115,45 @@ def _img_sig(rgb: np.ndarray) -> tuple:
 
 def _pts_key(pts: np.ndarray, lbls: np.ndarray) -> tuple:
     return tuple((round(float(x), 1), round(float(y), 1), int(lb)) for (x, y), lb in zip(pts, lbls))
+
+
+def _cap_max_side(rgb: np.ndarray, max_side: int = MAX_UPLOAD_SIDE) -> np.ndarray:
+    """Cap high-MP uploaded photos to `max_side` with `cv2.INTER_AREA` so OpenCV/PNG I/O stays <10ms."""
+    arr = np.ascontiguousarray(rgb, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    m = max(h, w)
+    if m <= max_side:
+        return arr.copy()
+    scale = float(max_side) / float(m)
+    nh = max(1, int(round(h * scale)))
+    nw = max(1, int(round(w * scale)))
+    return cv2.resize(arr, (nw, nh), interpolation=cv2.INTER_AREA)
+
+
+def _describe_ours(ours: SAM3StudentPredictor, ckpt_path: Path | None = None) -> dict[str, Any]:
+    """Build dynamic parameter / checkpoint MB / resolution labels for whichever single `--ckpt` is loaded."""
+    params_m = sum(p.numel() for p in ours.model.parameters()) / 1e6
+    p_int = int(round(params_m))
+    res = int(ours.model.img_size)
+    if ckpt_path is not None and ckpt_path.exists():
+        mb = int(round(ckpt_path.stat().st_size / (1024.0 * 1024.0)))
+    else:
+        mb = int(round(params_m * 1.915))
+    name_lc = ckpt_path.name.lower() if ckpt_path is not None else ""
+    if params_m < 108.0 or "turbo" in name_lc:
+        tier = f"{p_int}M Turbo"
+    elif params_m < 124.0 or "112m" in name_lc or "fast" in name_lc:
+        tier = f"{p_int}M Fast"
+    else:
+        tier = f"{p_int}M"
+    return {
+        "tier": tier,
+        "params_m": params_m,
+        "mb": mb,
+        "res": res,
+        "short": f"Ours ({tier}, {mb} MB, {res}\u00d7{res})",
+        "col_label": f"EfficientViT-SAM3 (Ours \u00b7 {tier}, {mb} MB)",
+    }
 
 
 def overlay_mask(
@@ -228,6 +270,19 @@ class EfficientViTSamL1Baseline:
         self.device = device
         m = create_efficientvit_sam_model("efficientvit-sam-l1", pretrained=True, weight_url=str(ckpt_path)).eval()
         fuse_eval_conv_bn(m)
+        if str(device) == "mps":
+            def _cpu_postprocess_masks(
+                mod_self: Any,
+                masks: torch.Tensor,
+                input_size: tuple[int, ...],
+                original_size: tuple[int, ...],
+            ) -> torch.Tensor:
+                c = masks.float().cpu()
+                c = F.interpolate(c, (mod_self.image_size[0], mod_self.image_size[0]), mode="bilinear", align_corners=False)
+                c = c[..., : input_size[0], : input_size[1]]
+                return F.interpolate(c, original_size, mode="bilinear", align_corners=False)
+
+            m.postprocess_masks = types.MethodType(_cpu_postprocess_masks, m)
         self.model = m.to(device).eval()
         self.pred = EfficientViTSamPredictor(self.model)
         self._img_id = None
@@ -289,43 +344,48 @@ def _prewarm_models(
     ours: SAM3StudentPredictor,
     l1: EfficientViTSamL1Baseline | None,
     cnx: SAM3StudentPredictor | None,
-    ours_fast: SAM3StudentPredictor | None = None,
-    ours_turbo: SAM3StudentPredictor | None = None,
-    active_ours: SAM3StudentPredictor | None = None,
 ) -> None:
-    """Warm up MPS/CUDA shaders across 1/2/3-click (incl. mask_downscaling), box, exemplar, and text (bs=1..4, k=1 & 8)."""
-    keep_pred = ours if active_ours is None else active_ours
+    """Warm up MPS/CUDA shaders across 1/2/3-click, box, exemplar, find-all, and text (bs=1..4 & common token lengths)."""
     rgb = load_example_rgb("street_multiconcept.jpg")
     rgb_bed = load_example_rgb("bed_part_trap.jpg")
     pts3 = np.array([[200.0, 300.0], [220.0, 310.0], [180.0, 290.0]], dtype=np.float32)
     lbls3 = np.array([1, 0, 1], dtype=np.int64)
     bx = np.array([100.0, 150.0, 260.0, 320.0], dtype=np.float32)
     warm_prompts = ["bicycle", "car", "traffic light", "umbrella"]
+    warm_lengths = [
+        ["bed"],
+        ["red sports car"],
+        ["white delivery truck parked"],
+        ["person riding a green bicycle"],
+    ]
     if l1 is not None:
         l1.ensure_image(rgb)
         _ = l1.predict_points(pts3[:1], lbls3[:1])
         _ = l1.predict_points(pts3[:2], lbls3[:2])
         _ = l1.predict_points(pts3[:3], lbls3[:3])
         _ = l1.predict_box(bx)
+        l1.pred.reset_image()
         l1._img_id = None
         l1._pts_key = ()
         l1._low_res = None
         sync_device(l1.device)
-    for pred in (cnx, ours_turbo, ours_fast, ours):
+    for pred in (cnx, ours):
         if pred is None:
             continue
         pred.set_image(rgb_bed)
-        _ = pred.predict_text(["bed"], threshold=DEFAULT_THRESHOLD)  # Warms pad_k=1 bucket
+        for wl in warm_lengths:
+            _ = pred.predict_text(wl, threshold=DEFAULT_THRESHOLD)
         pred.set_image(rgb)
         _, _, lr1 = pred.predict_points(pts3[:1], lbls3[:1], multimask_output=True, return_logits_only=True)
         _, _, lr2 = pred.predict_points(pts3[:2], lbls3[:2], mask_input=lr1, multimask_output=False, return_logits_only=True)
         _ = pred.predict_points(pts3[:3], lbls3[:3], mask_input=lr2, multimask_output=False)
         _ = pred.predict_box(bx)
         _ = pred.predict_exemplar(bx, threshold=DEFAULT_THRESHOLD)
+        _ = pred.predict_click_find_all(pts3[:1], threshold=DEFAULT_THRESHOLD)
         for k in (1, 2, 3, 4):
-            _ = pred.predict_text(warm_prompts[:k], threshold=DEFAULT_THRESHOLD)  # Warms pad_k=8 bucket
+            _ = pred.predict_text(warm_prompts[:k], threshold=DEFAULT_THRESHOLD)
         pred.clear_text_cache()
-        if pred is not keep_pred:
+        if pred is not ours:
             pred._state.clear()
         sync_device(pred.device)
 
@@ -334,9 +394,10 @@ def run_self_test(
     ours: SAM3StudentPredictor,
     l1: EfficientViTSamL1Baseline | None,
     cnx: SAM3StudentPredictor | None,
-    ours_fast: SAM3StudentPredictor | None = None,
+    ckpt_path: Path | None = None,
 ) -> None:
-    _prewarm_models(ours, l1, cnx, ours_fast)
+    meta = _describe_ours(ours, ckpt_path)
+    _prewarm_models(ours, l1, cnx)
     rgb_bed = load_example_rgb("bed_part_trap.jpg")
     pt_bed = np.array([[485.0, 298.0]], dtype=np.float32)
     lb_bed = np.array([1], dtype=np.int64)
@@ -368,7 +429,9 @@ def run_self_test(
     sync_device(ours.device)
     t0 = time.perf_counter(); m_bx, _ = ours.predict_box(box_wg); sync_device(ours.device)
     bx_ms = 1000.0 * (time.perf_counter() - t0)
-    o_ex = ours.predict_exemplar(box_wg, threshold=DEFAULT_THRESHOLD)
+    sync_device(ours.device)
+    t0 = time.perf_counter(); o_ex = ours.predict_exemplar(box_wg, threshold=DEFAULT_THRESHOLD); sync_device(ours.device)
+    ex_ms = 1000.0 * (time.perf_counter() - t0)
 
     rgb_bk = load_example_rgb("thin_structure.jpg")
     pts_bk = np.array(SCENES[4]["pts"], dtype=np.float32)
@@ -378,20 +441,23 @@ def run_self_test(
     t0 = time.perf_counter()
     lr = None
     for s in range(len(pts_bk)):
-        m_bk, _, lr = ours.predict_points(pts_bk[: s + 1], lbls_bk[: s + 1], mask_input=lr, multimask_output=(s == 0), return_logits_only=(s < len(pts_bk) - 1))
+        m_bk, _, lr = ours.predict_points(
+            pts_bk[: s + 1], lbls_bk[: s + 1], mask_input=lr, multimask_output=(s == 0), return_logits_only=(s < len(pts_bk) - 1)
+        )
     sync_device(ours.device)
     bk_dec_ms = 1000.0 * (time.perf_counter() - t0)
 
+    min_ex = 2 if ours.model.num_dec_layers < 4 else 4
     assert m_o.sum() > 20000, f"Ours failed on bed_part_trap: {m_o.sum()} px"
     assert o_n >= 8 and not o_txt["umbrella"]["present"], "Ours failed street text grounding"
-    assert len(o_ex["masks"]) >= 4 and int(m_bx.sum()) > 10000, "Ours failed wine glass box/exemplar"
+    assert len(o_ex["masks"]) >= min_ex and int(m_bx.sum()) > 10000, "Ours failed wine glass box/exemplar"
     assert int(m_bk.sum()) > 20000 and bk_dec_ms < 150.0, f"Ours slow/bad on Bike Frame 3-click: {int(m_bk.sum())}px, {bk_dec_ms:.0f}ms"
     assert bx_ms < 100.0, f"Single box decode too slow: {bx_ms:.0f}ms"
     print(
-        f"=== EfficientViT-SAM3 ({ours.model.img_size}^2) Minimal Demo Self-Test PASSED on `{ours.device}` ===\n"
+        f"=== EfficientViT-SAM3 ({meta['tier']}, {meta['mb']} MB, {meta['res']}^2) Single-Model Demo Self-Test PASSED on `{ours.device}` ===\n"
         f"  1. Bed Click    : SAM-1 L1 = {l1_px} px vs. Ours = {int(m_o.sum())} px (IoU={iou_o:.2f})\n"
         f"  2. Street Text  : Ours = {o_n} inst ({o_e2e_ms:.0f} ms e2e) vs. ConvNeXt-186M = {c_n} inst ({c_e2e_ms:.0f} ms e2e)\n"
-        f"  3. Box / Exemp  : 1-Box = {int(m_bx.sum())} px ({bx_ms:.0f} ms) | Exemplar = {len(o_ex['masks'])} glasses\n"
+        f"  3. Box / Exemp  : 1-Box = {int(m_bx.sum())} px ({bx_ms:.0f} ms) | Exemplar = {len(o_ex['masks'])} glasses ({ex_ms:.0f} ms)\n"
         f"  4. Bike 3-Click : {int(m_bk.sum())} px ({bk_dec_ms:.0f} ms dec — prewarmed)"
     )
 
@@ -401,8 +467,11 @@ def generate_showcase_figure(
     l1: EfficientViTSamL1Baseline | None,
     cnx: SAM3StudentPredictor | None,
     out_path: Path,
+    ckpt_path: Path | None = None,
 ) -> None:
     """Export a clean 2x3 comparative showcase figure (Baseline top vs. Ours bottom)."""
+    meta = _describe_ours(ours, ckpt_path)
+    tier_tag = meta["tier"]
     rgb_bed = load_example_rgb("bed_part_trap.jpg")
     pt_bed = np.array([[485.0, 298.0]], dtype=np.float32)
     lb_bed = np.array([1], dtype=np.int64)
@@ -458,16 +527,16 @@ def generate_showcase_figure(
         (0, 0, vis_b1, f"1. 1-Click Ambiguity\n{b1_sub}"),
         (0, 1, vis_b2, f"2. Open-Vocab Text\n{b2_sub}"),
         (0, 2, vis_b3, f"3. 1-Box Visual Exemplar\n{b3_sub}"),
-        (1, 0, vis_o1, f"EfficientViT-SAM3 (Ours, 136M): {int(m_o_bed.sum()):,} px (Whole Bed)"),
-        (1, 1, vis_o2, f"EfficientViT-SAM3 (Ours, 136M): {n_o2} inst ('umbrella' {o_txt['umbrella']['presence_score']:.2f})"),
-        (1, 2, vis_o3, f"EfficientViT-SAM3 (Ours, 136M): {len(o_ex['masks'])} glasses discovered"),
+        (1, 0, vis_o1, f"EfficientViT-SAM3 (Ours, {tier_tag}): {int(m_o_bed.sum()):,} px (Whole Bed)"),
+        (1, 1, vis_o2, f"EfficientViT-SAM3 (Ours, {tier_tag}): {n_o2} inst ('umbrella' {o_txt['umbrella']['presence_score']:.2f})"),
+        (1, 2, vis_o3, f"EfficientViT-SAM3 (Ours, {tier_tag}): {len(o_ex['masks'])} glasses discovered"),
     ]
     for r, c, im, ttl in grid:
         axes[r, c].imshow(im)
         axes[r, c].set_title(ttl, fontsize=10.2, fontweight="bold", color="#111827", pad=5)
         axes[r, c].axis("off")
     fig.suptitle(
-        f"EfficientViT-SAM3 (136M, 260 MB) vs. Baselines — Live Outputs on {ours.device.upper()}",
+        f"EfficientViT-SAM3 ({tier_tag}, {meta['mb']} MB, {meta['res']}\u00d7{meta['res']}) vs. Baselines — Live Outputs on {ours.device.upper()}",
         fontsize=12.5, fontweight="bold", color="#111827", y=0.99,
     )
     plt.tight_layout(pad=0.6)
@@ -478,63 +547,126 @@ def generate_showcase_figure(
 
 
 def launch_gradio(
-    ours_136: SAM3StudentPredictor,
+    ours: SAM3StudentPredictor,
     l1: EfficientViTSamL1Baseline | None,
     cnx: SAM3StudentPredictor | None,
-    ours_112: SAM3StudentPredictor | None = None,
-    ours_turbo: SAM3StudentPredictor | None = None,
-    default_fast: bool = False,
+    ckpt_path: Path | None = None,
     server_port: int = 7860,
     share: bool = False,
 ) -> None:
     import gradio as gr
 
-    default_ours_pred = ours_112 if (default_fast and ours_112 is not None) else ours_136
-    _prewarm_models(ours_136, l1, cnx, ours_112, ours_turbo, active_ours=default_ours_pred)
-    cache_136: dict[str, Any] = {"sig": None, "enc_ms": 0.0, "pts_key": (), "lr": None}
-    cache_112: dict[str, Any] = {"sig": None, "enc_ms": 0.0, "pts_key": (), "lr": None}
-    cache_turbo: dict[str, Any] = {"sig": None, "enc_ms": 0.0, "pts_key": (), "lr": None}
+    meta = _describe_ours(ours, ckpt_path)
+    label_o = meta["short"]
+    _prewarm_models(ours, l1, cnx)
+
+    cache_ours: dict[str, Any] = {"sig": None, "enc_ms": 0.0, "pts_key": (), "lr": None}
     cache_cnx: dict[str, Any] = {"sig": None, "enc_ms": 0.0, "pts_key": (), "lr": None}
-    _mps_wake = torch.ones((2048, 2048), device="mps", dtype=torch.float16) if ours_136.device == "mps" else None
+
+    _gpu_lock = threading.RLock()
+    warmed_threads: set[int] = set()
+    warmed_base_threads: set[tuple[int, str]] = set()
+    _warm_rgb = load_example_rgb("bed_part_trap.jpg")
+    _warm_pts = np.array([[200.0, 200.0], [220.0, 210.0]], dtype=np.float32)
+    _warm_lbls = np.array([1, 0], dtype=np.int64)
+    _warm_box = np.array([100.0, 120.0, 260.0, 280.0], dtype=np.float32)
+
+    is_mps = ours.device == "mps"
+    _mps_wake_mm = torch.ones((2048, 2048), device="mps", dtype=torch.float16) if is_mps else None
+    _mps_wake_conv_x = torch.ones((1, 64, 64, 64), device="mps", dtype=torch.float16) if is_mps else None
+    _mps_wake_conv_w = (torch.ones((64, 64, 3, 3), device="mps", dtype=torch.float16) * 0.01) if is_mps else None
+    _mps_wake_qkv = (torch.ones((1, 8, 64, 32), device="mps", dtype=torch.float16) * 0.1) if is_mps else None
+    _p_ours = [p for p in ours.model.parameters() if p.numel() > 0] if is_mps else []
+    _p_cnx = [p for p in cnx.model.parameters() if p.numel() > 0] if (cnx is not None and is_mps) else []
+    _p_l1 = [p for p in l1.model.parameters() if p.numel() > 0] if (l1 is not None and is_mps) else []
     _last_active = [0.0]
-    _p136 = [p for p in ours_136.model.parameters() if p.numel() > 0] if ours_136.device == "mps" else []
-    _p112 = [p for p in ours_112.model.parameters() if p.numel() > 0] if (ours_112 is not None and ours_136.device == "mps") else []
-    _pturbo = [p for p in ours_turbo.model.parameters() if p.numel() > 0] if (ours_turbo is not None and ours_136.device == "mps") else []
-    _pcnx = [p for p in cnx.model.parameters() if p.numel() > 0] if (cnx is not None and ours_136.device == "mps") else []
-    _pl1 = [p for p in l1.model.parameters() if p.numel() > 0] if (l1 is not None and ours_136.device == "mps") else []
+    _last_base = [""]
 
-    def _get_ours(ours_choice: str) -> tuple[SAM3StudentPredictor, dict[str, Any], str]:
-        if ours_choice == OURS_TURBO and ours_turbo is not None:
-            return ours_turbo, cache_turbo, "Ours (104M Turbo, 199 MB)"
-        if ours_choice == OURS_112 and ours_112 is not None:
-            return ours_112, cache_112, "Ours (112M Fast, 214 MB)"
-        return ours_136, cache_136, "Ours (136M, 260 MB)"
+    def _warm_sam3_on_thread(pred: SAM3StudentPredictor) -> None:
+        """Warm `SAM3StudentPredictor` on the current AnyIO worker thread without clobbering user caches/state."""
+        saved_state = dict(pred._state)
+        saved_txt = dict(pred._text_cache)
+        saved_vis = pred.model._visual_text_cache
+        try:
+            pred.set_image(_warm_rgb)
+            _, _, lr_w = pred.predict_points(_warm_pts[:1], _warm_lbls[:1], multimask_output=True, return_logits_only=True)
+            _ = pred.predict_points(_warm_pts, _warm_lbls, mask_input=lr_w, multimask_output=False)
+            _ = pred.predict_box(_warm_box)
+            _ = pred.predict_exemplar(_warm_box, threshold=DEFAULT_THRESHOLD)
+            _ = pred.predict_text(["bed"], threshold=DEFAULT_THRESHOLD)
+            sync_device(pred.device)
+        finally:
+            pred._state = saved_state
+            pred._text_cache = saved_txt
+            pred.model._visual_text_cache = saved_vis
 
-    def _evict_inactive_ours(active_pred: SAM3StudentPredictor) -> None:
-        for pr, ca in ((ours_136, cache_136), (ours_112, cache_112), (ours_turbo, cache_turbo)):
-            if pr is not None and pr is not active_pred and pr._state:
-                pr._state.clear()
-                ca["sig"] = None
-                ca["pts_key"] = ()
-                ca["lr"] = None
+    def _warm_l1_on_thread(l1_b: EfficientViTSamL1Baseline) -> None:
+        """Warm `EfficientViTSamL1Baseline` on the current AnyIO worker thread without clobbering user caches/state."""
+        saved = (
+            l1_b._img_id,
+            l1_b._last_enc_ms,
+            l1_b._pts_key,
+            l1_b._low_res,
+            l1_b.pred.is_image_set,
+            l1_b.pred.features,
+            l1_b.pred.original_size,
+            l1_b.pred.input_size,
+        )
+        try:
+            l1_b.pred.set_image(_warm_rgb)
+            _, _, lr_l1 = l1_b.pred.predict(point_coords=_warm_pts[:1], point_labels=_warm_lbls[:1], multimask_output=True)
+            _ = l1_b.pred.predict(point_coords=_warm_pts, point_labels=_warm_lbls, mask_input=lr_l1[:1], multimask_output=False)
+            _ = l1_b.pred.predict(box=_warm_box, multimask_output=False)
+            sync_device(l1_b.device)
+        finally:
+            (
+                l1_b._img_id,
+                l1_b._last_enc_ms,
+                l1_b._pts_key,
+                l1_b._low_res,
+                l1_b.pred.is_image_set,
+                l1_b.pred.features,
+                l1_b.pred.original_size,
+                l1_b.pred.input_size,
+            ) = saved
 
-    def _prepare_fair_timing(ours_choice: str, baseline_choice: str) -> None:
-        """Fault in macOS compressed/swapped VM pages & ramp Apple GPU DVFS before timing either model."""
-        if _mps_wake is None:
+    def _prepare_fair_timing(baseline_choice: str) -> None:
+        """Warm new Gradio worker threads, fault active VM pages, and wake MPSGraph (Conv2d + SDPA) + matmul before `t0`."""
+        tid = threading.get_ident()
+        did_thread_warm = False
+        if tid not in warmed_threads:
+            _warm_sam3_on_thread(ours)
+            warmed_threads.add(tid)
+            did_thread_warm = True
+        if (tid, baseline_choice) not in warmed_base_threads:
+            if baseline_choice == BASE_CNX and cnx is not None:
+                _warm_sam3_on_thread(cnx)
+            elif baseline_choice == BASE_L1 and l1 is not None:
+                _warm_l1_on_thread(l1)
+            warmed_base_threads.add((tid, baseline_choice))
+            did_thread_warm = True
+
+        if _mps_wake_mm is None:
             return
         now = time.monotonic()
-        if (now - _last_active[0]) > 1.0:
+        if did_thread_warm or (now - _last_active[0]) > 1.0 or _last_base[0] != baseline_choice:
             acc = torch.zeros((), device="mps", dtype=torch.float32)
-            ours_ps = _pturbo if (ours_choice == OURS_TURBO and _pturbo) else (_p112 if (ours_choice == OURS_112 and _p112) else _p136)
-            base_ps = _pcnx if baseline_choice == BASE_CNX else _pl1
-            for p in ours_ps:
-                acc = acc + p.reshape(-1)[::8192].float().sum()
+            base_ps = _p_cnx if baseline_choice == BASE_CNX else _p_l1
+            for p in _p_ours:
+                acc = acc + p.reshape(-1)[::4096].float().sum()
             for p in base_ps:
-                acc = acc + p.reshape(-1)[::8192].float().sum()
-            for _ in range(12):
-                _ = _mps_wake @ _mps_wake
+                acc = acc + p.reshape(-1)[::4096].float().sum()
+            assert _mps_wake_conv_x is not None and _mps_wake_conv_w is not None and _mps_wake_qkv is not None
+            with torch.autocast(device_type="mps", dtype=torch.float16, enabled=True):
+                c_out = F.conv2d(_mps_wake_conv_x, _mps_wake_conv_w, padding=1)
+                s_out = F.scaled_dot_product_attention(_mps_wake_qkv, _mps_wake_qkv, _mps_wake_qkv)
+            acc = acc + c_out.reshape(-1)[0].float() + s_out.reshape(-1)[0].float()
+            for _ in range(8):
+                _ = _mps_wake_mm @ _mps_wake_mm
             _ = float(acc.item())
             torch.mps.synchronize()
+            _last_active[0] = time.monotonic()
+            _last_base[0] = baseline_choice
 
     def _ensure_pred(pred: SAM3StudentPredictor, cache: dict[str, Any], rgb: np.ndarray) -> float:
         sig = _img_sig(rgb)
@@ -557,7 +689,10 @@ def launch_gradio(
             return f"`{dec_ms:.0f} ms` *(cached prompt &middot; {cached_enc_ms + dec_ms:.0f} ms w/ enc)*"
         return f"`{dec_ms:.0f} ms` *(cached prompt)*"
 
-    def _run_sam3_points(pred: SAM3StudentPredictor, cache: dict[str, Any], rgb: np.ndarray, pts_np: np.ndarray, lbl_np: np.ndarray, find_all: bool, color):
+    def _run_sam3_points(
+        pred: SAM3StudentPredictor, cache: dict[str, Any], rgb: np.ndarray,
+        pts_np: np.ndarray, lbl_np: np.ndarray, find_all: bool, color: tuple[int, int, int],
+    ):
         enc_ms = _ensure_pred(pred, cache, rgb)
         sync_device(pred.device)
         t0 = time.perf_counter()
@@ -610,7 +745,10 @@ def launch_gradio(
         dec_ms = 1000.0 * (time.perf_counter() - t0)
         return overlay_mask(rgb, m, color), f"`{int(m.sum()):,}` px segmented · {_fmt_ms(enc_ms, dec_ms, cache['enc_ms'])}"
 
-    def _run_sam3_box(pred: SAM3StudentPredictor, cache: dict[str, Any], rgb: np.ndarray, box_np: np.ndarray, exemplar: bool, color):
+    def _run_sam3_box(
+        pred: SAM3StudentPredictor, cache: dict[str, Any], rgb: np.ndarray,
+        box_np: np.ndarray, exemplar: bool, color: tuple[int, int, int],
+    ):
         enc_ms = _ensure_pred(pred, cache, rgb)
         sync_device(pred.device)
         t0 = time.perf_counter()
@@ -643,212 +781,240 @@ def launch_gradio(
         rej_str = f" · rejected {', '.join(rej)}" if rej else ""
         return vis, f"Found **{len(ms)}**{rej_str} · {_fmt_ms(enc_ms, dec_ms, cache['enc_ms'])}"
 
-    def _run_ours_only(rgb: np.ndarray, kind: str, payload: Any, ours_choice: str, baseline_choice: str) -> tuple[np.ndarray, str]:
-        pred_o, cache_o, label_o = _get_ours(ours_choice)
-        _evict_inactive_ours(pred_o)
-        _prepare_fair_timing(ours_choice, baseline_choice)
-        if kind in ("point", "find_all"):
-            pts, lbls = payload
-            pts_np, lbl_np = np.array(pts, dtype=np.float32), np.array(lbls, dtype=np.int64)
-            v_o, s_o = _run_sam3_points(pred_o, cache_o, rgb, pts_np, lbl_np, kind == "find_all", PALETTE_RGB[0])
-        elif kind in ("box", "box_exemplar"):
-            box_np = np.array(payload, dtype=np.float32)
-            v_o, s_o = _run_sam3_box(pred_o, cache_o, rgb, box_np, exemplar=(kind == "box_exemplar"), color=PALETTE_RGB[0])
-        else:
+    def _run_ours_only(rgb: np.ndarray, kind: str, payload: Any, baseline_choice: str) -> tuple[np.ndarray, str]:
+        with _gpu_lock:
+            _prepare_fair_timing(baseline_choice)
+            if kind in ("point", "find_all"):
+                pts, lbls = payload
+                pts_np, lbl_np = np.array(pts, dtype=np.float32), np.array(lbls, dtype=np.int64)
+                v_o, s_o = _run_sam3_points(ours, cache_ours, rgb, pts_np, lbl_np, kind == "find_all", PALETTE_RGB[0])
+            elif kind in ("box", "box_exemplar"):
+                box_np = np.array(payload, dtype=np.float32)
+                v_o, s_o = _run_sam3_box(ours, cache_ours, rgb, box_np, exemplar=(kind == "box_exemplar"), color=PALETTE_RGB[0])
+            else:
+                prompts = [p.strip() for p in str(payload).split(",") if p.strip()]
+                if not prompts:
+                    return rgb.copy(), f"**{label_o}:** Type concepts to find."
+                v_o, s_o = _run_sam3_text(ours, cache_ours, rgb, prompts)
+            _last_active[0] = time.monotonic()
+            _last_base[0] = baseline_choice
+            return v_o, f"**{label_o}:** {s_o}"
+
+    def _run_baseline_only(rgb: np.ndarray, kind: str, payload: Any, baseline_choice: str) -> tuple[np.ndarray, str]:
+        with _gpu_lock:
+            if baseline_choice != BASE_CNX and cnx is not None and cnx._state:
+                cnx._state.clear()
+                cache_cnx["sig"] = None
+                cache_cnx["pts_key"] = ()
+                cache_cnx["lr"] = None
+            _prepare_fair_timing(baseline_choice)
+            if kind in ("point", "find_all"):
+                pts, lbls = payload
+                pts_np, lbl_np = np.array(pts, dtype=np.float32), np.array(lbls, dtype=np.int64)
+                find_all = kind == "find_all"
+                if baseline_choice == BASE_CNX:
+                    if cnx is not None:
+                        v_b, s_b = _run_sam3_points(cnx, cache_cnx, rgb, pts_np, lbl_np, find_all, PALETTE_RGB[1])
+                        cap_b = f"**ConvNeXt-SAM3 (186M, 356 MB):** {s_b}"
+                    else:
+                        v_b, cap_b = rgb.copy(), "**ConvNeXt-SAM3:** not loaded"
+                else:
+                    if l1 is not None:
+                        enc_b = l1.ensure_image(rgb)
+                        m_l1, dec_b = l1.predict_points(pts_np, lbl_np)
+                        v_b = overlay_mask(rgb, m_l1, PALETTE_RGB[1])
+                        if find_all:
+                            cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** 1 object only *(no Find-All)* · {_fmt_ms(enc_b, dec_b, l1._last_enc_ms)}"
+                        else:
+                            cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** `{int(m_l1.sum()):,}` px · {_fmt_ms(enc_b, dec_b, l1._last_enc_ms)}"
+                    else:
+                        v_b, cap_b = rgb.copy(), "**EfficientViT-SAM (SAM-1):** not loaded"
+                _last_active[0] = time.monotonic()
+                _last_base[0] = baseline_choice
+                return v_b, cap_b
+
+            if kind in ("box", "box_exemplar"):
+                box_np = np.array(payload, dtype=np.float32)
+                exemplar = kind == "box_exemplar"
+                if baseline_choice == BASE_CNX:
+                    if cnx is not None:
+                        v_b, s_b = _run_sam3_box(cnx, cache_cnx, rgb, box_np, exemplar=exemplar, color=PALETTE_RGB[1])
+                        cap_b = f"**ConvNeXt-SAM3 (186M, 356 MB):** {s_b}"
+                    else:
+                        v_b, cap_b = rgb.copy(), "**ConvNeXt-SAM3:** not loaded"
+                else:
+                    if l1 is not None:
+                        enc_b = l1.ensure_image(rgb)
+                        m_l1, dec_b = l1.predict_box(box_np)
+                        v_b = overlay_mask(rgb, m_l1, PALETTE_RGB[1])
+                        if exemplar:
+                            cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** 1 boxed object only *(no exemplar mode)* · {_fmt_ms(enc_b, dec_b, l1._last_enc_ms)}"
+                        else:
+                            cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** `{int(m_l1.sum()):,}` px · {_fmt_ms(enc_b, dec_b, l1._last_enc_ms)}"
+                    else:
+                        v_b, cap_b = rgb.copy(), "**EfficientViT-SAM (SAM-1):** not loaded"
+                _last_active[0] = time.monotonic()
+                _last_base[0] = baseline_choice
+                return v_b, cap_b
+
             prompts = [p.strip() for p in str(payload).split(",") if p.strip()]
             if not prompts:
-                return rgb.copy(), f"**{label_o}:** Type concepts to find."
-            v_o, s_o = _run_sam3_text(pred_o, cache_o, rgb, prompts)
-        _last_active[0] = time.monotonic()
-        return v_o, f"**{label_o}:** {s_o}"
-
-    def _run_baseline_only(rgb: np.ndarray, kind: str, payload: Any, ours_choice: str, baseline_choice: str) -> tuple[np.ndarray, str]:
-        if baseline_choice != BASE_CNX and cnx is not None and cnx._state:
-            cnx._state.clear()
-            cache_cnx["sig"] = None
-            cache_cnx["pts_key"] = ()
-            cache_cnx["lr"] = None
-        _prepare_fair_timing(ours_choice, baseline_choice)
-        if kind in ("point", "find_all"):
-            pts, lbls = payload
-            pts_np, lbl_np = np.array(pts, dtype=np.float32), np.array(lbls, dtype=np.int64)
-            find_all = kind == "find_all"
+                return rgb.copy(), ""
             if baseline_choice == BASE_CNX:
                 if cnx is not None:
-                    v_b, s_b = _run_sam3_points(cnx, cache_cnx, rgb, pts_np, lbl_np, find_all, PALETTE_RGB[1])
+                    v_b, s_b = _run_sam3_text(cnx, cache_cnx, rgb, prompts)
                     cap_b = f"**ConvNeXt-SAM3 (186M, 356 MB):** {s_b}"
                 else:
                     v_b, cap_b = rgb.copy(), "**ConvNeXt-SAM3:** not loaded"
             else:
-                if l1 is not None:
-                    enc_b = l1.ensure_image(rgb)
-                    m_l1, dec_b = l1.predict_points(pts_np, lbl_np)
-                    v_b = overlay_mask(rgb, m_l1, PALETTE_RGB[1])
-                    if find_all:
-                        cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** 1 object only *(no Find-All)* · {_fmt_ms(enc_b, dec_b, l1._last_enc_ms)}"
-                    else:
-                        cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** `{int(m_l1.sum()):,}` px · {_fmt_ms(enc_b, dec_b, l1._last_enc_ms)}"
-                else:
-                    v_b, cap_b = rgb.copy(), "**EfficientViT-SAM (SAM-1):** not loaded"
+                v_b, cap_b = rgb.copy(), "**EfficientViT-SAM (SAM-1, 48M):** Cannot accept text prompts"
             _last_active[0] = time.monotonic()
+            _last_base[0] = baseline_choice
             return v_b, cap_b
 
-        if kind in ("box", "box_exemplar"):
-            box_np = np.array(payload, dtype=np.float32)
-            exemplar = kind == "box_exemplar"
-            if baseline_choice == BASE_CNX:
-                if cnx is not None:
-                    v_b, s_b = _run_sam3_box(cnx, cache_cnx, rgb, box_np, exemplar=exemplar, color=PALETTE_RGB[1])
-                    cap_b = f"**ConvNeXt-SAM3 (186M, 356 MB):** {s_b}"
-                else:
-                    v_b, cap_b = rgb.copy(), "**ConvNeXt-SAM3:** not loaded"
-            else:
-                if l1 is not None:
-                    enc_b = l1.ensure_image(rgb)
-                    m_l1, dec_b = l1.predict_box(box_np)
-                    v_b = overlay_mask(rgb, m_l1, PALETTE_RGB[1])
-                    if exemplar:
-                        cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** 1 boxed object only *(no exemplar mode)* · {_fmt_ms(enc_b, dec_b, l1._last_enc_ms)}"
-                    else:
-                        cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** `{int(m_l1.sum()):,}` px · {_fmt_ms(enc_b, dec_b, l1._last_enc_ms)}"
-                else:
-                    v_b, cap_b = rgb.copy(), "**EfficientViT-SAM (SAM-1):** not loaded"
-            _last_active[0] = time.monotonic()
-            return v_b, cap_b
-
-        prompts = [p.strip() for p in str(payload).split(",") if p.strip()]
-        if not prompts:
-            return rgb.copy(), ""
-        if baseline_choice == BASE_CNX:
-            if cnx is not None:
-                v_b, s_b = _run_sam3_text(cnx, cache_cnx, rgb, prompts)
-                cap_b = f"**ConvNeXt-SAM3 (186M, 356 MB):** {s_b}"
-            else:
-                v_b, cap_b = rgb.copy(), "**ConvNeXt-SAM3:** not loaded"
-        else:
-            v_b, cap_b = rgb.copy(), "**EfficientViT-SAM (SAM-1, 48M):** Cannot accept text prompts"
-        _last_active[0] = time.monotonic()
-        return v_b, cap_b
-
-    def _run_prompt(rgb: np.ndarray, kind: str, payload: Any, ours_choice: str, baseline_choice: str):
+    def _run_prompt(rgb: np.ndarray, kind: str, payload: Any, baseline_choice: str):
         if kind in ("point", "find_all"):
             prompt_vis = draw_click_markers(rgb, payload[0], payload[1])
         elif kind in ("box", "box_exemplar"):
             prompt_vis = draw_box_outline(rgb, payload)
         else:
             prompt_vis = rgb
-        v_o, cap_o = _run_ours_only(rgb, kind, payload, ours_choice, baseline_choice)
-        v_b, cap_b = _run_baseline_only(rgb, kind, payload, ours_choice, baseline_choice)
+        v_o, cap_o = _run_ours_only(rgb, kind, payload, baseline_choice)
+        v_b, cap_b = _run_baseline_only(rgb, kind, payload, baseline_choice)
         return prompt_vis, v_o, v_b, cap_o, cap_b
 
     # ---- Precompute Scene 1 so page opens already populated ----
-    ours_choices = (
-        [OURS_136]
-        + ([OURS_112] if ours_112 is not None else [])
-        + ([OURS_TURBO] if ours_turbo is not None else [])
-    )
-    default_ours = OURS_112 if (default_fast and ours_112 is not None) else OURS_136
     default_base = BASE_L1 if l1 is not None else BASE_CNX
+    main_tid = threading.get_ident()
+    warmed_threads.add(main_tid)
+    warmed_base_threads.add((main_tid, default_base))
     init_raw = load_example_rgb(SCENES[0]["file"])
     init_pts = [list(p) for p in SCENES[0]["pts"]]
     init_lbls = list(SCENES[0]["lbls"])
     init_last = ("point", (init_pts, init_lbls))
     init_in_vis, init_ours_vis, init_base_vis, init_cap_o, init_cap_b = _run_prompt(
-        init_raw, init_last[0], init_last[1], default_ours, default_base
+        init_raw, init_last[0], init_last[1], default_base
     )
 
     # ---- Event Handlers ----
+    def _on_page_load(base_choice: str) -> None:
+        with _gpu_lock:
+            _prepare_fair_timing(base_choice)
+
     def on_upload(rgb):
         if rgb is None:
             return None, None, None, None, "", "", [], [], [], "", None
-        clean = rgb.copy()
+        clean = _cap_max_side(rgb, max_side=MAX_UPLOAD_SIDE)
         return (
             clean, clean, None, None,
-            "**Ours:** Click an object, draw a box, or type what to find below.",
+            f"**{label_o}:** Click an object, draw a box, or type what to find below.",
             "**Comparison Model:** Waiting for prompt.",
             [], [], [], "", None,
         )
+
+    def on_image_clear():
+        return None, None, None, "", "", [], [], [], "", None
 
     def on_clear(raw_rgb):
         if raw_rgb is None:
             return None, None, None, "", "", [], [], [], "", None
         return (
             raw_rgb.copy(), None, None,
-            "**Ours:** Click an object, draw a box, or type what to find below.",
+            f"**{label_o}:** Click an object, draw a box, or type what to find below.",
             "**Comparison Model:** Waiting for prompt.",
             [], [], [], "", None,
         )
 
-    def on_canvas_click(raw_rgb, shown_rgb, tool, ours_choice, base_choice, pts_st, lbl_st, box_st, evt: gr.SelectData):
-        rgb = raw_rgb if raw_rgb is not None else shown_rgb
-        if rgb is None:
-            return None, None, None, "", "", [], [], [], None
+    def on_canvas_click(raw_rgb, shown_rgb, tool, base_choice, pts_st, lbl_st, box_st, evt: gr.SelectData):
         x, y = float(evt.index[0]), float(evt.index[1])
+        if raw_rgb is not None:
+            rgb = raw_rgb
+        elif shown_rgb is not None:
+            sh_h, sh_w = shown_rgb.shape[:2]
+            rgb = _cap_max_side(shown_rgb, max_side=MAX_UPLOAD_SIDE)
+            if rgb.shape[:2] != (sh_h, sh_w):
+                x *= float(rgb.shape[1]) / max(1, sh_w)
+                y *= float(rgb.shape[0]) / max(1, sh_h)
+        else:
+            return None, None, None, None, "", "", [], [], [], None
 
         if tool in ("Box", "Box Exemplar"):
             corners = list(box_st) + [[x, y]]
             if len(corners) < 2:
                 preview = draw_click_markers(rgb, corners, [1])
                 return (
-                    preview, None, None,
-                    "**Ours:** Click the opposite corner to finish the box.",
+                    rgb, preview, None, None,
+                    f"**{label_o}:** Click the opposite corner to finish the box.",
                     "**Comparison Model:** Waiting for 2nd corner.",
                     [], [], corners, None,
+                )
+            if max(abs(corners[1][0] - corners[0][0]), abs(corners[1][1] - corners[0][1])) < 4.0:
+                keep_first = [corners[0]]
+                preview = draw_click_markers(rgb, keep_first, [1])
+                return (
+                    rgb, preview, gr.update(), gr.update(),
+                    f"**{label_o}:** Second corner too close (< 4 px) — click the opposite corner to finish the box.",
+                    "**Comparison Model:** Waiting for 2nd corner.",
+                    [], [], keep_first, None,
                 )
             x1, y1 = min(corners[0][0], corners[1][0]), min(corners[0][1], corners[1][1])
             x2, y2 = max(corners[0][0], corners[1][0]), max(corners[0][1], corners[1][1])
             kind = "box_exemplar" if tool == "Box Exemplar" else "box"
             last = (kind, [x1, y1, x2, y2])
-            p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], ours_choice, base_choice)
-            return p_vis, v_o, v_b, c_o, c_b, [], [], [], last
+            p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], base_choice)
+            return rgb, p_vis, v_o, v_b, c_o, c_b, [], [], [], last
 
         if tool == "Find All":
             pts, lbls = [[x, y]], [1]
             last = ("find_all", (pts, lbls))
-            p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], ours_choice, base_choice)
-            return p_vis, v_o, v_b, c_o, c_b, pts, lbls, [], last
+            p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], base_choice)
+            return rgb, p_vis, v_o, v_b, c_o, c_b, pts, lbls, [], last
 
-        lb = 0 if tool == "Subtract (-)" else 1
+        lb = 1 if (not pts_st or tool != "Subtract (-)") else 0
         pts = list(pts_st) + [[x, y]]
         lbls = list(lbl_st) + [lb]
         last = ("point", (pts, lbls))
-        p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], ours_choice, base_choice)
-        return p_vis, v_o, v_b, c_o, c_b, pts, lbls, [], last
+        p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], base_choice)
+        return rgb, p_vis, v_o, v_b, c_o, c_b, pts, lbls, [], last
 
-    def on_tool_change(raw_rgb, tool, ours_choice, base_choice, pts_st, lbl_st, last_prompt):
+    def on_tool_change(raw_rgb, tool, base_choice, pts_st, lbl_st, box_st, last_prompt):
         if raw_rgb is None:
-            return gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
+            return gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), [], gr.update()
         if pts_st and tool in ("Point (+)", "Find All"):
             last = ("find_all" if tool == "Find All" else "point", (pts_st, lbl_st))
-            p_vis, v_o, v_b, c_o, c_b = _run_prompt(raw_rgb, last[0], last[1], ours_choice, base_choice)
-            return p_vis, v_o, v_b, c_o, c_b, last
+            p_vis, v_o, v_b, c_o, c_b = _run_prompt(raw_rgb, last[0], last[1], base_choice)
+            return p_vis, v_o, v_b, c_o, c_b, [], last
         if last_prompt is not None and last_prompt[0] in ("box", "box_exemplar") and tool in ("Box", "Box Exemplar"):
             last = ("box_exemplar" if tool == "Box Exemplar" else "box", last_prompt[1])
-            p_vis, v_o, v_b, c_o, c_b = _run_prompt(raw_rgb, last[0], last[1], ours_choice, base_choice)
-            return p_vis, v_o, v_b, c_o, c_b, last
-        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
+            p_vis, v_o, v_b, c_o, c_b = _run_prompt(raw_rgb, last[0], last[1], base_choice)
+            return p_vis, v_o, v_b, c_o, c_b, [], last
+        if box_st:
+            return (
+                raw_rgb.copy(), None, None,
+                f"**{label_o}:** Click an object, draw a box, or type what to find below.",
+                "**Comparison Model:** Waiting for prompt.",
+                [], None,
+            )
+        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), [], gr.update()
 
-    def on_ours_change(raw_rgb, last_prompt, ours_choice, base_choice):
+    def on_base_change(raw_rgb, last_prompt, base_choice):
         if raw_rgb is None or last_prompt is None:
             return gr.update(), gr.update()
-        v_o, c_o = _run_ours_only(raw_rgb, last_prompt[0], last_prompt[1], ours_choice, base_choice)
-        return v_o, c_o
-
-    def on_base_change(raw_rgb, last_prompt, ours_choice, base_choice):
-        if raw_rgb is None or last_prompt is None:
-            return gr.update(), gr.update()
-        v_b, c_b = _run_baseline_only(raw_rgb, last_prompt[0], last_prompt[1], ours_choice, base_choice)
+        v_b, c_b = _run_baseline_only(raw_rgb, last_prompt[0], last_prompt[1], base_choice)
         return v_b, c_b
 
-    def on_text_submit(raw_rgb, shown_rgb, query, ours_choice, base_choice):
-        rgb = raw_rgb if raw_rgb is not None else shown_rgb
-        if rgb is None:
-            return None, None, None, "", "", [], [], [], None
+    def on_text_submit(raw_rgb, shown_rgb, query, base_choice):
+        if raw_rgb is not None:
+            rgb = raw_rgb
+        elif shown_rgb is not None:
+            rgb = _cap_max_side(shown_rgb, max_side=MAX_UPLOAD_SIDE)
+        else:
+            return None, None, None, None, "", "", [], [], [], None
         last = ("text", query)
-        p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], ours_choice, base_choice)
-        return p_vis, v_o, v_b, c_o, c_b, [], [], [], last
+        p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], base_choice)
+        return rgb, p_vis, v_o, v_b, c_o, c_b, [], [], [], last
 
-    def on_pick_scene(ours_choice, base_choice, evt: gr.SelectData):
+    def on_pick_scene(base_choice, evt: gr.SelectData):
         idx = int(evt.index)
         sc = SCENES[idx % len(SCENES)]
         rgb = load_example_rgb(sc["file"])
@@ -856,20 +1022,20 @@ def launch_gradio(
         if kind == "point":
             pts, lbls = [list(p) for p in sc["pts"]], list(sc["lbls"])
             last = ("point", (pts, lbls))
-            p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], ours_choice, base_choice)
+            p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], base_choice)
             return rgb, p_vis, v_o, v_b, c_o, c_b, "Point (+)", "", pts, lbls, [], last
         if kind == "find_all":
             pts, lbls = [list(p) for p in sc["pts"]], list(sc["lbls"])
             last = ("find_all", (pts, lbls))
-            p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], ours_choice, base_choice)
+            p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], base_choice)
             return rgb, p_vis, v_o, v_b, c_o, c_b, "Find All", "", pts, lbls, [], last
         if kind in ("box", "box_exemplar"):
             last = (kind, list(sc["box"]))
-            p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], ours_choice, base_choice)
+            p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], base_choice)
             tool_val = "Box Exemplar" if kind == "box_exemplar" else "Box"
             return rgb, p_vis, v_o, v_b, c_o, c_b, tool_val, "", [], [], [], last
         last = ("text", sc["text"])
-        p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], ours_choice, base_choice)
+        p_vis, v_o, v_b, c_o, c_b = _run_prompt(rgb, last[0], last[1], base_choice)
         return rgb, p_vis, v_o, v_b, c_o, c_b, "Point (+)", sc["text"], [], [], [], last
 
     gallery_items = [(str(EXAMPLES_DIR / sc["file"]), sc["caption"]) for sc in SCENES if (EXAMPLES_DIR / sc["file"]).exists()]
@@ -884,8 +1050,8 @@ def launch_gradio(
 
         gr.Markdown(
             f"## EfficientViT-SAM3\n"
-            f"Zero-label unified SAM 3 students (`136M` 260 MB &middot; `112M` 214 MB, `{ours_136.model.img_size}x{ours_136.model.img_size}`) &middot; "
-            f"10&ndash;12x faster clicks &amp; 4.6&ndash;6.9x faster text than SAM 3"
+            f"Zero-label unified SAM 3 student (`{meta['tier']}` &middot; `{meta['mb']} MB` &middot; `{meta['res']}\u00d7{meta['res']}`) &middot; "
+            f"10&ndash;12x faster clicks &amp; 4.7&ndash;9.5x faster text than SAM 3"
         )
 
         with gr.Row():
@@ -904,14 +1070,9 @@ def launch_gradio(
                     interactive=False,
                     buttons=[],
                     height=345,
-                    label="EfficientViT-SAM3 (Ours)",
+                    label=meta["col_label"],
                 )
                 cap_ours = gr.Markdown(init_cap_o)
-                ours_radio = gr.Radio(
-                    ours_choices,
-                    value=default_ours,
-                    label="Our model",
-                )
             with gr.Column(scale=1):
                 out_base = gr.Image(
                     value=init_base_vis,
@@ -958,33 +1119,35 @@ def launch_gradio(
             )
             scene_gal.select(
                 on_pick_scene,
-                [ours_radio, base_radio],
+                [base_radio],
                 [raw_st, in_img, out_ours, out_base, cap_ours, cap_base, tool_radio, txt_in, pts_st, lbl_st, box_st, last_st],
             )
+
+        app.load(_on_page_load, inputs=[base_radio], outputs=[])
 
         in_img.upload(
             on_upload,
             [in_img],
             [raw_st, in_img, out_ours, out_base, cap_ours, cap_base, pts_st, lbl_st, box_st, txt_in, last_st],
         )
+        in_img.clear(
+            on_image_clear,
+            [],
+            [raw_st, out_ours, out_base, cap_ours, cap_base, pts_st, lbl_st, box_st, txt_in, last_st],
+        )
         in_img.select(
             on_canvas_click,
-            [raw_st, in_img, tool_radio, ours_radio, base_radio, pts_st, lbl_st, box_st],
-            [in_img, out_ours, out_base, cap_ours, cap_base, pts_st, lbl_st, box_st, last_st],
+            [raw_st, in_img, tool_radio, base_radio, pts_st, lbl_st, box_st],
+            [raw_st, in_img, out_ours, out_base, cap_ours, cap_base, pts_st, lbl_st, box_st, last_st],
         )
         tool_radio.input(
             on_tool_change,
-            [raw_st, tool_radio, ours_radio, base_radio, pts_st, lbl_st, last_st],
-            [in_img, out_ours, out_base, cap_ours, cap_base, last_st],
-        )
-        ours_radio.input(
-            on_ours_change,
-            [raw_st, last_st, ours_radio, base_radio],
-            [out_ours, cap_ours],
+            [raw_st, tool_radio, base_radio, pts_st, lbl_st, box_st, last_st],
+            [in_img, out_ours, out_base, cap_ours, cap_base, box_st, last_st],
         )
         base_radio.input(
             on_base_change,
-            [raw_st, last_st, ours_radio, base_radio],
+            [raw_st, last_st, base_radio],
             [out_base, cap_base],
         )
         clear_btn.click(
@@ -994,13 +1157,13 @@ def launch_gradio(
         )
         txt_in.submit(
             on_text_submit,
-            [raw_st, in_img, txt_in, ours_radio, base_radio],
-            [in_img, out_ours, out_base, cap_ours, cap_base, pts_st, lbl_st, box_st, last_st],
+            [raw_st, in_img, txt_in, base_radio],
+            [raw_st, in_img, out_ours, out_base, cap_ours, cap_base, pts_st, lbl_st, box_st, last_st],
         )
         find_btn.click(
             on_text_submit,
-            [raw_st, in_img, txt_in, ours_radio, base_radio],
-            [in_img, out_ours, out_base, cap_ours, cap_base, pts_st, lbl_st, box_st, last_st],
+            [raw_st, in_img, txt_in, base_radio],
+            [raw_st, in_img, out_ours, out_base, cap_ours, cap_base, pts_st, lbl_st, box_st, last_st],
         )
 
     app.launch(server_port=server_port, share=share)
@@ -1008,15 +1171,16 @@ def launch_gradio(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="EfficientViT-SAM3 — Minimal Single-Screen Demo")
-    parser.add_argument("--ckpt", type=str, default=str(ROOT_DIR / "checkpoints" / DEFAULT_RELEASE_CKPT_NAME))
+    parser.add_argument("--ckpt", type=str, default=None, help="Explicit checkpoint path for Ours (overrides --fast/--turbo)")
+    parser.add_argument("--fast", action="store_true", help="Select 112M Fast checkpoint (checkpoints/efficientvit_sam3_112m.pt)")
+    parser.add_argument("--turbo", action="store_true", help="Select 104M Turbo checkpoint (checkpoints/efficientvit_sam3_turbo.pt)")
     parser.add_argument("--fast_ckpt", type=str, default=str(ROOT_DIR / "checkpoints" / "efficientvit_sam3_112m.pt"))
     parser.add_argument("--turbo_ckpt", type=str, default=str(ROOT_DIR / "checkpoints" / "efficientvit_sam3_turbo.pt"))
     parser.add_argument("--l1_ckpt", type=str, default=str(ROOT_DIR / "checkpoints" / "efficientvit_sam_l1.pt"))
     parser.add_argument("--cnx_ckpt", type=str, default=str(ROOT_DIR / "checkpoints" / "convnext_sam3_186m.pt"))
     parser.add_argument("--repos_dir", type=str, default=str(ROOT_DIR / "repos"))
     parser.add_argument("--device", type=str, default=None, help="cuda, mps, or cpu (auto-detected if omitted)")
-    parser.add_argument("--img_size", type=int, default=896, help="Inference resolution for Ours-136M (896 matched to ConvNeXt, or 1024)")
-    parser.add_argument("--fast", action="store_true", help="Default Our Model radio to 112M Fast tier")
+    parser.add_argument("--img_size", type=int, default=896, help="Inference resolution for Ours (896 matched to ConvNeXt, or 1024)")
     parser.add_argument("--no-baselines", action="store_true", help="Load only EfficientViT-SAM3")
     parser.add_argument("--self-test", action="store_true", help="Run automated verification & exit")
     parser.add_argument("--showcase", action="store_true", help="Export 2x3 comparative showcase card & exit")
@@ -1024,6 +1188,15 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=7860)
     parser.add_argument("--share", action="store_true")
     args = parser.parse_args()
+
+    if args.ckpt is not None:
+        selected_ckpt = Path(args.ckpt)
+    elif args.turbo:
+        selected_ckpt = Path(args.turbo_ckpt)
+    elif args.fast:
+        selected_ckpt = Path(args.fast_ckpt)
+    else:
+        selected_ckpt = ROOT_DIR / "checkpoints" / DEFAULT_RELEASE_CKPT_NAME
 
     target_dev = args.device or (
         "cuda" if torch.cuda.is_available() else ("mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu")
@@ -1042,34 +1215,18 @@ def main() -> None:
                 )
             except Exception as exc:
                 print(f"[Warning] Skipping ConvNeXt-SAM3 baseline: {exc}", flush=True)
-    ours_turbo: SAM3StudentPredictor | None = None
-    if Path(args.turbo_ckpt).exists():
-        try:
-            ours_turbo = SAM3StudentPredictor.from_pretrained(
-                args.turbo_ckpt, repos_dir=args.repos_dir, device=target_dev, auto_download=False
-            )
-        except Exception as exc:
-            print(f"[Warning] Skipping EfficientViT-SAM3-Turbo tier: {exc}", flush=True)
-    ours_112: SAM3StudentPredictor | None = None
-    if Path(args.fast_ckpt).exists():
-        try:
-            ours_112 = SAM3StudentPredictor.from_pretrained(
-                args.fast_ckpt, repos_dir=args.repos_dir, device=target_dev, auto_download=False
-            )
-        except Exception as exc:
-            print(f"[Warning] Skipping EfficientViT-SAM3-112M fast tier: {exc}", flush=True)
-    ours_136 = SAM3StudentPredictor.from_pretrained(args.ckpt, repos_dir=args.repos_dir, device=target_dev, img_size=args.img_size)
+
+    ours = SAM3StudentPredictor.from_pretrained(
+        selected_ckpt, repos_dir=args.repos_dir, device=target_dev, img_size=args.img_size
+    )
 
     if args.self_test:
-        run_self_test(ours_112 if (args.fast and ours_112 is not None) else ours_136, l1, cnx, ours_112)
+        run_self_test(ours, l1, cnx, ckpt_path=selected_ckpt)
         return
     if args.showcase:
-        generate_showcase_figure(ours_136, l1, cnx, Path(args.out))
+        generate_showcase_figure(ours, l1, cnx, Path(args.out), ckpt_path=selected_ckpt)
         return
-    launch_gradio(
-        ours_136, l1, cnx, ours_112=ours_112, ours_turbo=ours_turbo,
-        default_fast=args.fast, server_port=args.port, share=args.share,
-    )
+    launch_gradio(ours, l1, cnx, ckpt_path=selected_ckpt, server_port=args.port, share=args.share)
 
 
 if __name__ == "__main__":

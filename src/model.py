@@ -144,6 +144,93 @@ class LazyZipReader:
         return arr > 127
 
 
+def _mps_roi_align_2d(
+    img_feats: torch.Tensor,
+    rois: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...],
+    roi_size: int | tuple[int, int],
+) -> torch.Tensor:
+    """Exact GPU-native `roi_align(..., spatial_scale=1.0, sampling_ratio=-1, aligned=False)` via `F.grid_sample`."""
+    ph, pw = (int(roi_size), int(roi_size)) if isinstance(roi_size, int) else (int(roi_size[0]), int(roi_size[1]))
+    bs, c, h, w = img_feats.shape
+    dev = img_feats.device
+    if isinstance(rois, torch.Tensor):
+        rois_list = [rois[rois[:, 0] == b, 1:5] for b in range(bs)]
+    else:
+        rois_list = list(rois)
+    total_boxes = sum(int(r.shape[0]) for r in rois_list)
+    if total_boxes == 0:
+        return img_feats.new_zeros((0, c, ph, pw), dtype=torch.float32)
+
+    with torch.autocast(device_type=dev.type, enabled=False):
+        feats_f = img_feats.float()
+        all_boxes = torch.cat([r.float() for r in rois_list if r.shape[0] > 0], dim=0)
+        bw_all = (all_boxes[:, 2] - all_boxes[:, 0]).clamp(min=1.0)
+        bh_all = (all_boxes[:, 3] - all_boxes[:, 1]).clamp(min=1.0)
+        gh_gw_all = torch.stack(
+            [
+                torch.ceil(bh_all / float(ph)).to(torch.int64).clamp(min=1),
+                torch.ceil(bw_all / float(pw)).to(torch.int64).clamp(min=1),
+            ],
+            dim=-1,
+        ).tolist()
+
+        outs: list[torch.Tensor] = []
+        offset = 0
+        for b_idx, boxes in enumerate(rois_list):
+            nb = int(boxes.shape[0])
+            if nb == 0:
+                continue
+            feat_b = feats_f[b_idx : b_idx + 1]
+            bx = all_boxes[offset : offset + nb]
+            bw = bw_all[offset : offset + nb]
+            bh = bh_all[offset : offset + nb]
+            gh_gw_b = gh_gw_all[offset : offset + nb]
+            offset += nb
+
+            bin_w = bw / float(pw)
+            bin_h = bh / float(ph)
+            x1, y1 = bx[:, 0], bx[:, 1]
+
+            groups: dict[tuple[int, int], list[int]] = {}
+            for i, (gh, gw) in enumerate(gh_gw_b):
+                groups.setdefault((int(gh), int(gw)), []).append(i)
+
+            res_b = torch.empty((nb, c, ph, pw), device=dev, dtype=torch.float32) if len(groups) > 1 else None
+            for (gh, gw), idxs in groups.items():
+                if len(groups) == 1:
+                    x1_g, y1_g, bin_w_g, bin_h_g = x1, y1, bin_w, bin_h
+                    idx_t = None
+                else:
+                    idx_t = torch.tensor(idxs, device=dev, dtype=torch.long)
+                    x1_g, y1_g, bin_w_g, bin_h_g = x1[idx_t], y1[idx_t], bin_w[idx_t], bin_h[idx_t]
+                k_cnt = int(x1_g.shape[0])
+                oy = (torch.arange(ph * gh, device=dev, dtype=torch.float32) + 0.5) / float(gh)
+                ox = (torch.arange(pw * gw, device=dev, dtype=torch.float32) + 0.5) / float(gw)
+                ys = y1_g[:, None] + oy[None, :] * bin_h_g[:, None]
+                xs = x1_g[:, None] + ox[None, :] * bin_w_g[:, None]
+                valid = ((ys >= -1.0) & (ys <= float(h)))[:, :, None] & ((xs >= -1.0) & (xs <= float(w)))[:, None, :]
+                ys_c = ys.clamp(0.0, float(max(0, h - 1)))
+                xs_c = xs.clamp(0.0, float(max(0, w - 1)))
+                gx = (2.0 * xs_c / float(max(1, w - 1)) - 1.0) if w > 1 else torch.zeros_like(xs_c)
+                gy = (2.0 * ys_c / float(max(1, h - 1)) - 1.0) if h > 1 else torch.zeros_like(ys_c)
+                grid = torch.stack(
+                    [gx[:, None, :].expand(k_cnt, ph * gh, pw * gw), gy[:, :, None].expand(k_cnt, ph * gh, pw * gw)],
+                    dim=-1,
+                ).reshape(1, k_cnt * ph * gh, pw * gw, 2)
+                samp = F.grid_sample(feat_b, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
+                samp = samp.view(c, k_cnt, ph * gh, pw * gw).permute(1, 0, 2, 3)
+                samp = samp * valid.unsqueeze(1).to(dtype=samp.dtype)
+                pooled = samp.view(k_cnt, c, ph, gh, pw, gw).mean(dim=(3, 5))
+                if res_b is None:
+                    res_b = pooled
+                else:
+                    assert idx_t is not None
+                    res_b[idx_t] = pooled
+            assert res_b is not None
+            outs.append(res_b)
+        return outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
+
+
 def _patch_sam3_device_portability() -> None:
     """Patch SAM 3 RoIAlign portability, half-precision DETR encoder/decoder + caches, and eval SDPA fast-path."""
     import torchvision
@@ -271,9 +358,7 @@ def _patch_sam3_device_portability() -> None:
                 roi_dev = img_feats.device
                 rois = boxes_xyxy.float().transpose(0, 1).unbind(0)
                 if roi_dev.type == "mps":
-                    sampled = torchvision.ops.roi_align(img_feats.float().cpu(), [b.cpu() for b in rois], self.roi_size).to(
-                        device=roi_dev, dtype=img_feats.dtype
-                    )
+                    sampled = _mps_roi_align_2d(img_feats, rois, self.roi_size).to(dtype=img_feats.dtype)
                 else:
                     sampled = torchvision.ops.roi_align(img_feats.float(), list(rois), self.roi_size).to(dtype=img_feats.dtype)
                 proj = self.boxes_pool_project(sampled).view(bs, n_boxes, self.d_model).transpose(0, 1)
@@ -864,6 +949,8 @@ def unpad_mask_logits(
     n = logits_224.shape[0]
     if n == 0:
         return np.zeros((0, orig_h, orig_w), dtype=bool)
+    if logits_224.device.type == "mps":
+        logits_224 = logits_224.float().cpu()
     parts = []
     for s in range(0, n, max_chunk):
         c = logits_224[s : min(n, s + max_chunk)].unsqueeze(1).float()
@@ -1149,6 +1236,40 @@ class ConvNeXtGNBlock(nn.Module):
         return x + self.pw2(self.act(self.pw1(h)))
 
 
+_MPS_ADAPTIVE_POOL_CACHE: dict[tuple[int, int, int, int, torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _mps_adaptive_avg_pool2d(x: torch.Tensor, output_size: tuple[int, int]) -> torch.Tensor:
+    """Exact GPU-native 2D adaptive average pooling on MPS via cached 1D bin-averaging matrices (`0` CPU syncs)."""
+    h, w = int(x.shape[-2]), int(x.shape[-1])
+    kh, kw = int(output_size[0]), int(output_size[1])
+    if (h, w) == (kh, kw):
+        return x
+    dev = x.device
+    dt = torch.float32
+    key = (h, w, kh, kw, dev, dt)
+    mats = _MPS_ADAPTIVE_POOL_CACHE.get(key)
+    if mats is None:
+        w_h = torch.zeros((kh, h), dtype=dt)
+        for i in range(kh):
+            s = (i * h) // kh
+            e = ((i + 1) * h + kh - 1) // kh
+            w_h[i, s:e] = 1.0 / float(max(1, e - s))
+        w_w = torch.zeros((w, kw), dtype=dt)
+        for j in range(kw):
+            s = (j * w) // kw
+            e = ((j + 1) * w + kw - 1) // kw
+            w_w[s:e, j] = 1.0 / float(max(1, e - s))
+        mats = (w_h.to(device=dev), w_w.to(device=dev))
+        if len(_MPS_ADAPTIVE_POOL_CACHE) > 128:
+            _MPS_ADAPTIVE_POOL_CACHE.clear()
+        _MPS_ADAPTIVE_POOL_CACHE[key] = mats
+    w_h, w_w = mats
+    with torch.autocast(device_type=dev.type, enabled=False):
+        out = torch.matmul(torch.matmul(w_h, x.float()), w_w)
+    return out.to(dtype=x.dtype) if out.dtype != x.dtype else out
+
+
 class SpatialReductionAttention(nn.Module):
     """Portable `16x16` spatial-reduction global SDPA block (`q` at `H×W`, pooled `k, v` at `16×16`)."""
 
@@ -1178,7 +1299,7 @@ class SpatialReductionAttention(nn.Module):
         if (h, w) == (kh, kw):
             x_sr = x
         elif x.device.type == "mps" and (h % kh != 0 or w % kw != 0):
-            x_sr = F.adaptive_avg_pool2d(x.float().cpu(), (kh, kw)).to(device=x.device, dtype=x.dtype)
+            x_sr = _mps_adaptive_avg_pool2d(x, (kh, kw))
         else:
             x_sr = F.adaptive_avg_pool2d(x, (kh, kw))
         k, v = self.kv_proj(self.norm_kv(x_sr)).chunk(2, dim=1)
