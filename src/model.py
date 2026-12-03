@@ -387,7 +387,7 @@ def _patch_sam3_device_portability() -> None:
                 )[0]
                 tgt = _to_dt(half_dt, self.catext_norm(tgt + self.catext_dropout(tgt2)))
 
-            if presence_token is not None and cross_attn_mask is not None:
+            if presence_token is not None and cross_attn_mask is not None and cross_attn_mask.shape[-2] != tgt.shape[0]:
                 cross_attn_mask = torch.cat([torch.zeros_like(cross_attn_mask[:, :1, :]), cross_attn_mask], dim=1)
 
             tgt2 = self.cross_attn(
@@ -487,13 +487,13 @@ def _patch_sam3_device_portability() -> None:
                     if rpb_cache is None:
                         rpb_cache = {}
                         self._layer0_rpb_cache = rpb_cache
-                    cache_key = (hw_py[0], hw_py[1], memory.device, cache_dt)
+                    cache_key = (hw_py[0], hw_py[1], memory.device, cache_dt, bool(has_pres))
                     if cache_key not in rpb_cache:
                         ref_b1 = self.reference_points.weight.unsqueeze(1).sigmoid()
                         half_c = cache_dt if cache_dt in _HALF else None
                         q_pos_0 = _to_dt(half_c, self.ref_point_head(gen_sineembed_for_position(ref_b1, self.d_model))).detach()
                         rpb_0_b1 = (
-                            _to_dt(half_c, self._get_rpb_matrix(ref_b1, hw_py)).detach()
+                            _to_dt(half_c, self._get_rpb_matrix(ref_b1, hw_py, pad_presence=bool(has_pres))).detach()
                             if self.boxRPB != "none"
                             else None
                         )
@@ -523,7 +523,7 @@ def _patch_sam3_device_portability() -> None:
                     if self.boxRPB != "none" and reference_boxes is not None:
                         assert spatial_shapes is not None and spatial_shapes.shape[0] == 1
                         rpb_hw = hw_py if hw_py is not None else (spatial_shapes[0, 0], spatial_shapes[0, 1])
-                        memory_mask = self._get_rpb_matrix(reference_boxes, rpb_hw).flatten(0, 1)
+                        memory_mask = self._get_rpb_matrix(reference_boxes, rpb_hw, pad_presence=bool(has_pres)).flatten(0, 1)
 
                 output, presence_out = layer(
                     tgt=output, tgt_query_pos=query_pos, tgt_query_sine_embed=query_sine_embed,
@@ -560,9 +560,19 @@ def _patch_sam3_device_portability() -> None:
         TransformerDecoder._orig_get_rpb_matrix = TransformerDecoder._get_rpb_matrix
         _INV_LOG2_8 = 1.0 / 3.0
 
-        def _fast_get_rpb_matrix(self, reference_boxes: torch.Tensor, feat_size: tuple[int, int]) -> torch.Tensor:
+        def _fast_get_rpb_matrix(
+            self,
+            reference_boxes: torch.Tensor,
+            feat_size: tuple[int, int],
+            pad_presence: bool = False,
+        ) -> torch.Tensor:
             if self.training:
-                return TransformerDecoder._orig_get_rpb_matrix(self, reference_boxes, feat_size)
+                raw = TransformerDecoder._orig_get_rpb_matrix(self, reference_boxes, feat_size)
+                if not pad_presence:
+                    return raw
+                out = torch.zeros((raw.shape[0], raw.shape[1], 1 + raw.shape[2], raw.shape[3]), dtype=raw.dtype, device=raw.device)
+                out[:, :, 1:, :] = raw
+                return out
             H, W = int(feat_size[0]), int(feat_size[1])
             dev = reference_boxes.device
             dt = (
@@ -594,7 +604,12 @@ def _patch_sam3_device_portability() -> None:
                 dy = dy_l if self.boxRPB == "log" else torch.cat([dy, dy_l], dim=-1)
             ex = self.boxRPB_embed_x(dx).permute(0, 3, 1, 2)
             ey = self.boxRPB_embed_y(dy).permute(0, 3, 1, 2)
-            return (ey.unsqueeze(-1) + ex.unsqueeze(-2)).reshape(bs, ex.shape[1], num_queries, H * W)
+            rpb = (ey.unsqueeze(-1) + ex.unsqueeze(-2)).reshape(bs, ex.shape[1], num_queries, H * W)
+            if not pad_presence:
+                return rpb
+            out = torch.zeros((bs, ex.shape[1], 1 + num_queries, H * W), dtype=rpb.dtype, device=dev)
+            out[:, :, 1:, :] = rpb
+            return out
 
         TransformerDecoder._get_rpb_matrix = _fast_get_rpb_matrix
         TransformerDecoder.forward = _fast_decoder_forward
@@ -878,13 +893,11 @@ class StandaloneCompactTextEncoder(nn.Module):
 
     def __init__(self, rank: int = 192, num_layers: int = 6, num_loops: int = 1):
         super().__init__()
-        import open_clip
+        from open_clip.layers import LayerNorm
+        from open_clip.transformer import Transformer
 
-        clip_m = open_clip.create_model("ViT-B-32", pretrained=None)
-        del clip_m.visual
-
-        vocab_size = clip_m.token_embedding.weight.shape[0]
-        width = clip_m.token_embedding.weight.shape[1]
+        vocab_size = 49408
+        width = 512
         self.rank = int(rank)
         self.num_layers = int(num_layers)
         self.num_loops = int(num_loops)
@@ -894,12 +907,13 @@ class StandaloneCompactTextEncoder(nn.Module):
         self.emb_v = nn.Linear(self.rank, width, bias=False)
 
         self.positional_embedding = nn.Parameter(torch.zeros(32, width))
-        tr = clip_m.transformer
-        tr.resblocks = nn.ModuleList(list(tr.resblocks)[: self.num_layers])
-        tr.layers = self.num_layers
-        self.transformer = tr
-        self.ln_final = clip_m.ln_final
-        self.register_buffer("attn_mask", clip_m.attn_mask[:32, :32].detach().clone(), persistent=False)
+        self.transformer = Transformer(width=width, layers=self.num_layers, heads=8, act_layer=nn.GELU, norm_layer=LayerNorm)
+        self.ln_final = LayerNorm(width)
+        self.register_buffer(
+            "attn_mask",
+            torch.triu(torch.full((32, 32), float("-inf"), dtype=torch.float32), diagonal=1),
+            persistent=False,
+        )
 
         if self.num_loops > 1:
             self.loop_embed = nn.Parameter(torch.zeros(self.num_loops, 1, width))
@@ -1253,12 +1267,19 @@ class PyramidNeck(nn.Module):
         p2_mid = self.fuse_p2(p2_in)
         return p2_mid, self.out_p2(self.norm_p2(p2_mid))
 
-    def encode_shared_highres(self, bb: dict[str, torch.Tensor], p2_mid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def encode_shared_highres(
+        self,
+        bb: dict[str, torch.Tensor],
+        p2_mid: torch.Tensor,
+        need_p0: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         s1, s2 = bb["s1"], bb["s2"]
         h2, w2 = s2.shape[-2:]
         p1_mid = F.gelu(
             self.norm_p1(self.lat_s1(s2) + F.interpolate(self.top_p1(p2_mid), size=(h2, w2), mode="bilinear", align_corners=False))
         )
+        if not need_p0:
+            return p1_mid, None
         h1, w1 = s1.shape[-2:]
         p0_mid = F.gelu(
             self.norm_p0(self.lat_s0(s1) + F.interpolate(self.top_p0(p1_mid), size=(h1, w1), mode="bilinear", align_corners=False))
@@ -1272,16 +1293,27 @@ class PyramidNeck(nn.Module):
         bb: dict[str, torch.Tensor],
         p2_mid: torch.Tensor,
         fpn2: torch.Tensor,
-        shared_hr: tuple[torch.Tensor, torch.Tensor] | None = None,
+        shared_hr: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+        need_p0: bool = True,
     ) -> list[torch.Tensor]:
         if self.shares_highres:
-            p1_mid, p0_mid = self.encode_shared_highres(bb, p2_mid) if shared_hr is None else shared_hr
+            if shared_hr is None:
+                p1_mid, p0_mid = self.encode_shared_highres(bb, p2_mid, need_p0=need_p0)
+            else:
+                p1_mid, p0_mid = shared_hr
+                if need_p0 and p0_mid is None:
+                    _, p0_mid = self.encode_shared_highres(bb, p2_mid, need_p0=True)
+            if not need_p0:
+                return [self.cfpn1_proj(p1_mid), fpn2]
+            assert p0_mid is not None
             return [self.cfpn0_proj(p0_mid), self.cfpn1_proj(p1_mid), fpn2]
         s1, s2 = bb["s1"], bb["s2"]
         h2, w2 = s2.shape[-2:]
         c1_mid = F.gelu(
             self.cfpn1_norm(self.cfpn1_lat(s2) + F.interpolate(self.cfpn1_top(p2_mid), size=(h2, w2), mode="bilinear", align_corners=False))
         )
+        if not need_p0:
+            return [self.cfpn1_out(c1_mid), fpn2]
         h1, w1 = s1.shape[-2:]
         c0_mid = F.gelu(
             self.cfpn0_norm(self.cfpn0_lat(s1) + F.interpolate(self.cfpn0_top(c1_mid), size=(h1, w1), mode="bilinear", align_corners=False))
@@ -1417,12 +1449,12 @@ def build_sam3_grounding_with_seg_head(
     repos_dir: str = AUTO_REPOS_DIR,
     pixel_decoder_stages: int = 3,
 ) -> nn.Module:
-    """Build SAM 3 DETR + `SequenceGeometryEncoder` + `UniversalSegmentationHead` (`2` or `3` `PixelDecoder` stages)."""
+    """Build SAM 3 DETR + `SequenceGeometryEncoder` + `UniversalSegmentationHead` (`1`, `2`, or `3` `PixelDecoder` stages)."""
     from sam3.model_builder import _create_segmentation_head
 
     stages = int(pixel_decoder_stages)
-    if stages not in (2, 3):
-        raise ValueError(f"Unsupported pixel_decoder_stages={stages}; expected 2 or 3")
+    if stages not in (1, 2, 3):
+        raise ValueError(f"Unsupported pixel_decoder_stages={stages}; expected 1, 2, or 3")
     gh = build_compact_detr_head(num_enc_layers=num_enc_layers, num_dec_layers=num_dec_layers, repos_dir=repos_dir)
     seg_head = _create_segmentation_head(compile_mode=None, use_fa3=False)
     if stages < 3:
@@ -1773,20 +1805,22 @@ class SAM3StudentModel(nn.Module):
             hs_all, ehs, pa, pm, im_ids = hs_all[:, idx], ehs[:, idx], pa[:, idx], pm[idx], im_ids[idx]
 
         seg_head = self.grounding_head.segmentation_head
+        bb_feats = concept_fpn[-2:] if (self.pixel_decoder_stages == 1 and len(concept_fpn) >= 3) else concept_fpn
         if self.training:
             return seg_head(
-                backbone_feats=concept_fpn, obj_queries=hs_all, image_ids=im_ids,
+                backbone_feats=bb_feats, obj_queries=hs_all, image_ids=im_ids,
                 encoder_hidden_states=ehs, prompt=pa, prompt_mask=pm,
             )
         if seg_head.cross_attend_prompt is not None:
             ehs = ehs + seg_head.cross_attend_prompt(
                 query=seg_head.cross_attn_norm(ehs), key=pa, value=pa, key_padding_mask=pm
             )[0]
-        pixel_embed = seg_head._embed_pixels(backbone_feats=concept_fpn, image_ids=im_ids, encoder_hidden_states=ehs)
+        pixel_embed = seg_head._embed_pixels(backbone_feats=bb_feats, image_ids=im_ids, encoder_hidden_states=ehs)
         inst_emb = seg_head.instance_seg_head(pixel_embed)
         if query_indices is not None and not seg_head.aux_masks:
             hs_last = hs_all[-1]
-            max_k = max(max(1, int(q.numel())) for q in query_indices)
+            raw_max_k = max(max(1, int(q.numel())) for q in query_indices)
+            max_k = next((b for b in (1, 8, 32, 64, 200) if b >= raw_max_k), raw_max_k)
             gathered = []
             for li, q_idx in enumerate(query_indices):
                 q_t = q_idx.to(device=hs_last.device, dtype=torch.long)
@@ -1797,7 +1831,10 @@ class SAM3StudentModel(nn.Module):
                     gathered.append(torch.cat([hs_last[li, q_t], hs_last[li, q_t[:1]].expand(max_k - n_q, -1)], dim=0))
                 else:
                     gathered.append(hs_last[li, q_t])
-            mp = seg_head.mask_predictor(torch.stack(gathered, dim=0), inst_emb)
+            qe = seg_head.mask_predictor.mask_embed(torch.stack(gathered, dim=0))
+            mp = torch.bmm(qe, inst_emb.to(dtype=qe.dtype).flatten(2)).view(
+                qe.shape[0], max_k, inst_emb.shape[-2], inst_emb.shape[-1]
+            )
             return {
                 "pred_masks": mp,
                 "pred_masks_list": [mp[li, : int(q.numel())] for li, q in enumerate(query_indices)],
@@ -2089,16 +2126,20 @@ class SAM3StudentPredictor:
         }
 
     @torch.inference_mode()
-    def _get_shared_hr(self) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if self.model.neck.shares_highres and self._state["shared_hr"] is None:
-            with self._autocast():
-                self._state["shared_hr"] = self.model.neck.encode_shared_highres(self._state["bb"], self._state["p2_mid"])
+    def _get_shared_hr(self, need_p0: bool = True) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        if self.model.neck.shares_highres:
+            cur = self._state["shared_hr"]
+            if cur is None or (need_p0 and cur[1] is None):
+                with self._autocast():
+                    self._state["shared_hr"] = self.model.neck.encode_shared_highres(
+                        self._state["bb"], self._state["p2_mid"], need_p0=need_p0
+                    )
         return self._state["shared_hr"]
 
     @torch.inference_mode()
     def _get_interactive_feats(self) -> tuple[torch.Tensor, list[torch.Tensor]]:
         if self._state["interactive_feats"] is None:
-            hr = self._get_shared_hr()
+            hr = self._get_shared_hr(need_p0=True)
             with self._autocast():
                 self._state["interactive_feats"] = self.model.neck.encode_interactive(
                     self._state["bb"], self._state["p2_mid"], self._state["fpn2"], shared_hr=hr
@@ -2108,10 +2149,11 @@ class SAM3StudentPredictor:
     @torch.inference_mode()
     def _get_concept_fpn(self) -> list[torch.Tensor]:
         if self._state["concept_fpn"] is None:
-            hr = self._get_shared_hr()
+            need_p0 = self.model.pixel_decoder_stages > 1
+            hr = self._get_shared_hr(need_p0=need_p0)
             with self._autocast():
                 self._state["concept_fpn"] = self.model.neck.encode_concept(
-                    self._state["bb"], self._state["p2_mid"], self._state["fpn2"], shared_hr=hr
+                    self._state["bb"], self._state["p2_mid"], self._state["fpn2"], shared_hr=hr, need_p0=need_p0
                 )
         return self._state["concept_fpn"]
 
@@ -2123,6 +2165,7 @@ class SAM3StudentPredictor:
         mask_input: torch.Tensor | None = None,
         multimask_output: bool = True,
         return_all_masks: bool = False,
+        return_logits_only: bool = False,
     ) -> tuple[Any, ...]:
         self._require_image()
         nh, nw = self._state["lb_hw"]
@@ -2150,6 +2193,8 @@ class SAM3StudentPredictor:
             all_masks = unpad_mask_logits(m[0], nh, nw, oh, ow, img_size=self.model.img_size)
             all_ious = iou[0].float().cpu().numpy()
             return all_masks, all_ious, best, low_res_best
+        if return_logits_only:
+            return None, float(iou[0, best].item()), low_res_best
         mask_np = unpad_mask_logits(m[0, best : best + 1], nh, nw, oh, ow, img_size=self.model.img_size)[0]
         return mask_np, float(iou[0, best].item()), low_res_best
 
