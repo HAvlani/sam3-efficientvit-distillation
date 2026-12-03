@@ -1868,6 +1868,7 @@ class SAM3StudentPredictor:
         model, _ = load_student_model(ckpt_p, repos_dir=repos_dir, device=device, eval_mode=True)
         return cls(model=model, tokenizer=build_sam3_tokenizer(repos_dir), device=device)
 
+    @torch.inference_mode()
     def _encode_tokens(self, phrases: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
         normed = [p.strip() for p in phrases]
         if len(normed) == 1 and normed[0] == "visual":
@@ -1906,12 +1907,14 @@ class SAM3StudentPredictor:
             "orig_hw": orig_hw,
         }
 
+    @torch.inference_mode()
     def _get_shared_hr(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         if self.model.neck.shares_highres and self._state["shared_hr"] is None:
             with self._autocast():
                 self._state["shared_hr"] = self.model.neck.encode_shared_highres(self._state["bb"], self._state["p2_mid"])
         return self._state["shared_hr"]
 
+    @torch.inference_mode()
     def _get_interactive_feats(self) -> tuple[torch.Tensor, list[torch.Tensor]]:
         if self._state["interactive_feats"] is None:
             hr = self._get_shared_hr()
@@ -1921,6 +1924,7 @@ class SAM3StudentPredictor:
                 )
         return self._state["interactive_feats"]
 
+    @torch.inference_mode()
     def _get_concept_fpn(self) -> list[torch.Tensor]:
         if self._state["concept_fpn"] is None:
             hr = self._get_shared_hr()

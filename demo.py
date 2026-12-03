@@ -194,27 +194,71 @@ def format_presence_html(results: dict[str, dict[str, Any]], threshold: float) -
     )
 
 
-def make_scaling_plot(ks: list[int], times_ms: list[float], device: str) -> np.ndarray:
-    """Render a crisp O(1) multi-object mask-head scaling chart as an RGB numpy array."""
-    fig, ax = plt.subplots(figsize=(6.4, 3.2), dpi=180)
+def benchmark_o1_vs_ok(
+    pred: SAM3StudentPredictor,
+    ks: list[int] | None = None,
+) -> tuple[list[int], list[float], list[float]]:
+    """Measure live O(1) UniversalSegmentationHead vs. serial O(K) MaskDecoder latency on the current device."""
+    ks = list(ks or [1, 5, 10, 25, 50])
+    with torch.inference_mode(), pred._autocast():
+        cfpn = pred._get_concept_fpn()
+        emb2, hr_feats = pred._get_interactive_feats()
+        lf, lm = pred._encode_tokens(["object"])
+        out, _ = pred.model.forward_grounding([pred._state["fpn2"]], lf, lm, valid_hw56=pred._state["hw56"])
+        pt_t = torch.tensor([[[256.0, 256.0]]], dtype=torch.float32, device=pred.device)
+        lb_t = torch.tensor([[1]], dtype=torch.int64, device=pred.device)
+        out_1 = {**out, "_hs_all": out["_hs_all"][:, :, :1]}
+        for _ in range(2):
+            _ = pred.model.decode_concept_masks(cfpn, out_1, prompt_indices=[0])
+            _ = pred.model.decode_interactive(emb2, hr_feats, points=(pt_t, lb_t), multimask_output=False)
+        sync_device(pred.device)
+
+        o1_times: list[float] = []
+        ok_times: list[float] = []
+        for k in ks:
+            out_k = {**out, "_hs_all": out["_hs_all"][:, :, :k]}
+            t0 = time.perf_counter()
+            for _ in range(3):
+                _ = pred.model.decode_concept_masks(cfpn, out_k, prompt_indices=[0])
+            sync_device(pred.device)
+            o1_times.append(1000.0 * (time.perf_counter() - t0) / 3.0)
+
+            t0 = time.perf_counter()
+            for _ in range(k):
+                _ = pred.model.decode_interactive(emb2, hr_feats, points=(pt_t, lb_t), multimask_output=False)
+            sync_device(pred.device)
+            ok_times.append(1000.0 * (time.perf_counter() - t0))
+    return ks, o1_times, ok_times
+
+
+def make_scaling_plot(ks: list[int], o1_ms: list[float], ok_ms: list[float], device: str) -> np.ndarray:
+    """Render a crisp live-measured O(1) vs. serial O(K) multi-object mask-head scaling chart."""
+    fig, ax = plt.subplots(figsize=(6.6, 3.5), dpi=180)
     fig.patch.set_facecolor("#ffffff")
-    ax.plot(ks, times_ms, marker="o", linewidth=2.4, markersize=7, color="#1a47b8",
+    speedup = ok_ms[-1] / max(o1_ms[-1], 1e-3)
+    ax.plot(ks, o1_ms, marker="o", linewidth=2.5, markersize=7, color="#1a47b8",
             label="EfficientViT-SAM3 O(1) SegHead (measured live)")
-    # Reference O(K) linear curve anchored at K=1 for visual intuition
-    linear_ref = [times_ms[0] * (1.0 + 0.14 * (k - 1)) for k in ks]
-    ax.plot(ks, linear_ref, linestyle="--", linewidth=1.8, color="#b35300",
-            label="Serial O(K) MaskDecoder scaling (reference)")
-    for k, t in zip(ks, times_ms):
-        ax.text(k, t + max(times_ms) * 0.06, f"{t:.1f} ms", ha="center", va="bottom",
-                fontsize=9.2, fontweight="bold", color="#1a47b8")
+    ax.plot(ks, ok_ms, marker="s", linestyle="--", linewidth=2.0, markersize=6, color="#b35300",
+            label="Serial O(K) MaskDecoder loop (measured live)")
+    y_max = max(max(ok_ms), max(o1_ms)) * 1.18
+    for k, t_o1, t_ok in zip(ks, o1_ms, ok_ms):
+        ax.text(k, t_o1 + y_max * 0.025, f"{t_o1:.1f}", ha="center", va="bottom",
+                fontsize=8.5, fontweight="bold", color="#1a47b8")
+        if k in (ks[0], ks[len(ks) // 2], ks[-1]):
+            offset = y_max * 0.035 if abs(t_ok - t_o1) > y_max * 0.08 else y_max * 0.09
+            ax.text(k, t_ok + offset, f"{t_ok:.0f} ms", ha="center", va="bottom",
+                    fontsize=8.5, fontweight="bold", color="#b35300")
     ax.set_xlabel("Number of Decoded Objects (K)", fontsize=10, fontweight="bold")
     ax.set_ylabel("Mask Head Latency (ms)", fontsize=10, fontweight="bold")
-    ax.set_title(f"Live O(1) Multi-Object Decoding on {device}", fontsize=11, fontweight="bold")
-    ax.set_ylim(0, max(max(linear_ref) * 1.15, max(times_ms) * 1.6))
+    ax.set_title(
+        f"Live O(1) vs. O(K) Scaling on {device.upper()} ({speedup:.1f}x faster at K={ks[-1]})",
+        fontsize=10.8, fontweight="bold",
+    )
+    ax.set_ylim(0, y_max)
     ax.grid(axis="y", linestyle="--", alpha=0.45)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.legend(loc="upper left", fontsize=8.8, frameon=True)
+    ax.legend(loc="upper left", fontsize=8.6, frameon=True)
     plt.tight_layout()
     fig.canvas.draw()
     buf = np.asarray(fig.canvas.buffer_rgba())[:, :, :3].copy()
@@ -282,15 +326,20 @@ def run_self_test(pred: SAM3StudentPredictor) -> None:
     assert out_cfa["present"] and out_cfa["union_mask"].any() and "seed_box" in out_cfa, "1-Click Find-All failed!"
     assert "zebra" in out_txt and "umbrella" in out_txt and "union_mask" in out_ex
 
+    # 6. Live O(1) vs. O(K) Multi-Object Scaling Benchmark (Tab 4 regression check)
+    ks_s, o1_s, ok_s = benchmark_o1_vs_ok(pred, ks=[1, 10, 50])
+    assert len(o1_s) == 3 and len(ok_s) == 3 and ok_s[-1] > o1_s[-1], "O(1) scaling benchmark failed!"
+
     print(
-        f"=== EfficientViT-SAM3 (136M, {pred.model.img_size}^2) 5-Mode Self-Test PASSED on `{dev}` ===\n"
+        f"=== EfficientViT-SAM3 (136M, {pred.model.img_size}^2) 5-Mode + O(1) Self-Test PASSED on `{dev}` ===\n"
         f"  Shared Vision Encode      : {vis_ms:6.1f} ms\n"
         f"  1. Interactive 1-Click    : {pt_ms:6.1f} ms (best slot={best_i}, ious={[round(float(x), 3) for x in all_iou]})\n"
         f"  2. Interactive 1-Box      : {bx_ms:6.1f} ms (pred IoU={iou_bx:.3f}, px={int(m_bx.sum())})\n"
         f"  3. Open-Vocab Text (3x)   : {txt_ms:6.1f} ms (zebra={len(out_txt['zebra']['masks'])} inst p={out_txt['zebra']['presence_score']:.2f}, "
         f"umbrella p={out_txt['umbrella']['presence_score']:.2f})\n"
         f"  4. 1-Box Visual Exemplar  : {ex_ms:6.1f} ms (instances={len(out_ex['masks'])})\n"
-        f"  5. 1-Click Find-All       : {cfa_ms:6.1f} ms (instances={len(out_cfa['masks'])}, seed_iou={out_cfa['seed_iou']:.3f})"
+        f"  5. 1-Click Find-All       : {cfa_ms:6.1f} ms (instances={len(out_cfa['masks'])}, seed_iou={out_cfa['seed_iou']:.3f})\n"
+        f"  6. Live O(1) vs O(K) K=50 : O(1)={o1_s[-1]:5.1f} ms (K=1: {o1_s[0]:.1f} ms) vs. Serial O(K)={ok_s[-1]:6.1f} ms ({ok_s[-1]/max(o1_s[-1], 1e-3):.1f}x)"
     )
 
 
@@ -556,29 +605,19 @@ def launch_gradio(pred: SAM3StudentPredictor, server_port: int = 7860, share: bo
         if rgb is None:
             rgb = load_example_rgb("crowded_siblings.jpg")
         vis_ms, cached = _ensure_encoded(rgb)
-        cfpn = pred._get_concept_fpn()
-        lf, lm = pred._encode_tokens(["object"])
-        with torch.inference_mode(), pred._autocast():
-            out, _ = pred.model.forward_grounding([pred._state["fpn2"]], lf, lm, valid_hw56=pred._state["hw56"])
-            # Warmup
-            for _ in range(2):
-                pred.model.decode_concept_masks(cfpn, out, prompt_indices=[0])
-            sync_device(pred.device)
-            ks = [1, 10, 25, 50, 100]
-            times = []
-            for k in ks:
-                t0 = time.perf_counter()
-                for _ in range(5):
-                    _ = pred.model.decode_concept_masks(cfpn, out, prompt_indices=[0])["pred_masks"][:, :k]
-                sync_device(pred.device)
-                times.append(1000.0 * (time.perf_counter() - t0) / 5.0)
-        plot_im = make_scaling_plot(ks, times, pred.device)
+        ks, o1_ms, ok_ms = benchmark_o1_vs_ok(pred, ks=[1, 5, 10, 25, 50])
+        plot_im = make_scaling_plot(ks, o1_ms, ok_ms, pred.device)
+        speedup = ok_ms[-1] / max(o1_ms[-1], 1e-3)
         stages = [
             ("Vision (cached)" if cached else "Vision Trunk+FPN", vis_ms, "#0f766e" if cached else "#1a47b8"),
-            ("O(1) SegHead K=1", times[0], "#1a47b8"),
-            ("O(1) SegHead K=100", times[-1], "#2563eb"),
+            ("O(1) SegHead K=1", o1_ms[0], "#1a47b8"),
+            (f"O(1) SegHead K={ks[-1]}", o1_ms[-1], "#2563eb"),
+            (f"Serial O(K) K={ks[-1]}", ok_ms[-1], "#b35300"),
         ]
-        note = f"Flat O(1) dot-product mask head: K=1 ({times[0]:.2f} ms) vs. K=100 ({times[-1]:.2f} ms) on {pred.device}."
+        note = (
+            f"Live measured on {pred.device}: O(1) SegHead stays flat from K=1 ({o1_ms[0]:.1f} ms) to K={ks[-1]} ({o1_ms[-1]:.1f} ms), "
+            f"while serial O(K) MaskDecoder grows to {ok_ms[-1]:.1f} ms ({speedup:.1f}x faster at K={ks[-1]})."
+        )
         return plot_im, format_hud_html(pred.device, params_m, img_size, stages, note)
 
     init_hud = format_hud_html(
@@ -676,8 +715,8 @@ def launch_gradio(pred: SAM3StudentPredictor, server_port: int = 7860, share: bo
 
             with gr.Tab("4. Live O(1) Multi-Object Scaling Benchmark"):
                 gr.Markdown(
-                    "Click below to benchmark SAM 3's parallel `UniversalSegmentationHead` live on your current hardware "
-                    "across `K = 1, 10, 25, 50, 100` objects — demonstrating flat **O(1)** scaling."
+                    "Click below to benchmark SAM 3's parallel `UniversalSegmentationHead` vs. a serial `MaskDecoder` loop "
+                    "live on your current hardware across `K = 1, 5, 10, 25, 50` objects — demonstrating flat **O(1)** vs. linear **O(K)** scaling."
                 )
                 with gr.Row():
                     in_img4 = gr.Image(value=_ex_path("crowded_siblings.jpg"), type="numpy", label="Test Scene")
