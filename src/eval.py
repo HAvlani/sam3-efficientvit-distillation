@@ -38,6 +38,7 @@ from model import (
     SAM3StudentModel,
     boxes_lb_to_orig_xyxy,
     build_sam3_tokenizer,
+    collate_text_cache,
     cuda_supports_hw_bf16,
     ensure_repo_paths,
     load_student_model,
@@ -1433,8 +1434,7 @@ def eval_lvis_subset(
             cfpn, _, _ = model.encode_vision(x_dev)
             for s in range(0, len(cids_im), chunk_sz):
                 c_chunk = cids_im[s : s + chunk_sz]
-                lf_im = torch.cat([txt_map[c][0] for c in c_chunk], dim=1)
-                lm_im = torch.cat([txt_map[c][1] for c in c_chunk], dim=0)
+                lf_im, lm_im = collate_text_cache([txt_map[c] for c in c_chunk])
                 out, _ = model.forward_grounding([cfpn[-1]], lf_im, lm_im, valid_hw56=hw56)
                 _, _, probs, _ = unpack_grounding_outputs(out)
                 probs_cpu = probs.cpu()
@@ -1616,7 +1616,7 @@ def eval_saco_split(
             sf, sm = model.text_encoder.forward_tokens(tok)
             for i, p in enumerate(missing):
                 txt_cache[p] = (sf[:, i : i + 1], sm[i : i + 1])
-        return torch.cat([txt_cache[p][0] for p in phrases], dim=1), torch.cat([txt_cache[p][1] for p in phrases], dim=0)
+        return collate_text_cache([txt_cache[p] for p in phrases])
 
     def _prep_saco(item: tuple[Path, list[dict]]):
         img_path, entries = item

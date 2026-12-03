@@ -1888,6 +1888,28 @@ def load_student_model(
     return model, ck
 
 
+def collate_text_cache(
+    pairs: list[tuple[torch.Tensor, torch.Tensor]],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Concatenate cached `(lf_i (L_i, 1, D), lm_i (1, L_i))` pairs safely when causal trimming produces variable `L_i`."""
+    max_l = max(int(p[0].shape[0]) for p in pairs)
+    if all(int(p[0].shape[0]) == max_l for p in pairs):
+        return (
+            torch.cat([p[0] for p in pairs], dim=1),
+            torch.cat([p[1] for p in pairs], dim=0),
+        )
+    lfs, lms = [], []
+    for lf_i, lm_i in pairs:
+        li = int(lf_i.shape[0])
+        if li < max_l:
+            pad_n = max_l - li
+            lf_i = F.pad(lf_i, (0, 0, 0, 0, 0, pad_n), value=0.0)
+            lm_i = F.pad(lm_i, (0, pad_n), value=True)
+        lfs.append(lf_i)
+        lms.append(lm_i)
+    return torch.cat(lfs, dim=1), torch.cat(lms, dim=0)
+
+
 DEFAULT_RELEASE_CKPT_NAME = "efficientvit_sam3_136m.pt"
 DEFAULT_RELEASE_CKPT_URL = (
     "https://github.com/HAvlani/sam3-efficientvit-distillation/releases/download/v3.0/efficientvit_sam3_136m.pt"
@@ -1928,6 +1950,20 @@ class SAM3StudentPredictor:
         if include_visual:
             self.model._visual_text_cache = None
 
+    def set_resolution(self, img_size: int) -> None:
+        """Dynamically switch inference resolution (e.g. `896` for max speed or `1024` for high-res)."""
+        s = int(img_size)
+        if s <= 0 or (s % 16) != 0:
+            raise ValueError(f"img_size must be a positive multiple of 16, got {img_size}")
+        g = s // 16
+        self.model.img_size = s
+        self.model.grid_size = g
+        pe = self.model.prompt_encoder
+        pe.image_embedding_size = (g, g)
+        pe.input_image_size = (s, s)
+        pe.mask_input_size = (4 * g, 4 * g)
+        self._state.clear()
+
     @classmethod
     def from_pretrained(
         cls,
@@ -1935,6 +1971,7 @@ class SAM3StudentPredictor:
         repos_dir: str | Path = AUTO_REPOS_DIR,
         device: str | None = None,
         auto_download: bool = True,
+        img_size: int | None = None,
     ) -> "SAM3StudentPredictor":
         ckpt_p = Path(ckpt_path)
         if not ckpt_p.exists() and auto_download and ckpt_p.name == DEFAULT_RELEASE_CKPT_NAME:
@@ -1955,7 +1992,10 @@ class SAM3StudentPredictor:
         if device is None:
             device = "cuda" if torch.cuda.is_available() else ("mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu")
         model, _ = load_student_model(ckpt_p, repos_dir=repos_dir, device=device, eval_mode=True)
-        return cls(model=model, tokenizer=build_sam3_tokenizer(repos_dir), device=device)
+        inst = cls(model=model, tokenizer=build_sam3_tokenizer(repos_dir), device=device)
+        if img_size is not None and int(img_size) != int(inst.model.img_size):
+            inst.set_resolution(int(img_size))
+        return inst
 
     @torch.inference_mode()
     def _encode_tokens(self, phrases: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1971,10 +2011,7 @@ class SAM3StudentPredictor:
                 lf_m, lm_m = self.model.text_encoder.forward_tokens(tok_t)
             for i, p in enumerate(missing):
                 self._text_cache[p] = (lf_m[:, i : i + 1], lm_m[i : i + 1])
-        return (
-            torch.cat([self._text_cache[p][0] for p in normed], dim=1),
-            torch.cat([self._text_cache[p][1] for p in normed], dim=0),
-        )
+        return collate_text_cache([self._text_cache[p] for p in normed])
 
     @torch.inference_mode()
     def set_image(self, rgb: np.ndarray) -> None:

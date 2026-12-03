@@ -51,6 +51,7 @@ from model import (
     SAM3StudentModel,
     _patch_decoder_layers_on_module,
     build_sam3_tokenizer,
+    collate_text_cache,
     cuda_supports_hw_bf16,
     ensure_repo_paths,
     letterbox_rgb,
@@ -2926,12 +2927,8 @@ def run_phase_grounding(
                 slf, slm = model.text_encoder.forward_tokens(tok)
                 for i, p in enumerate(missing_s):
                     s_txt_cache[p] = (slf[:, i : i + 1].detach(), slm[i : i + 1].detach())
-        return (
-            tlf_out,
-            tlm_out,
-            torch.cat([s_txt_cache[p][0] for p in phrases], dim=1),
-            torch.cat([s_txt_cache[p][1] for p in phrases], dim=0),
-        )
+        slf_out, slm_out = collate_text_cache([s_txt_cache[p] for p in phrases])
+        return tlf_out, tlm_out, slf_out, slm_out
 
     t_vis_lf, t_vis_lm = _encode_teacher_only(["visual"])
     sv_frozen_f: torch.Tensor | None = None
