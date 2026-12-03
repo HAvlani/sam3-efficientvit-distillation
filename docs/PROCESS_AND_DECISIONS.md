@@ -5,8 +5,11 @@
 Distill **SAM 3** (`860.1M` params, `3.29 GB`, CUDA-only) into a single portable **136.0M** student (`260 MB` BF16, `1024x1024`, CUDA / Apple Silicon MPS / CPU) that supports all **five SAM 3 image prompt modes** (`1/2/3-click`, `box`, `open-vocab text`, `1-box visual exemplar`, `1-Click Find-All`) using **zero human training labels** and **zero post-processing heuristics**.
 
 - **Standalone Codebase:** 3 core files: `src/model.py`, `src/train.py`, `src/eval.py`, plus interactive 5-mode studio `demo.py`.
-- **Flagship & Speed-Tier Checkpoints:** `r10a_boxgeo_1024.pt` (`checkpoints/efficientvit_sam3_136m.pt`, `260 MB`, `1024x1024`) and `r10c_fast_896.pt` (`checkpoints/efficientvit_sam3_112m.pt`, `214 MB`, `896x896`).
-- **Core Efficiency (Single V100 FP16, `B=1`):** `136M` achieves `6.3x` fewer params, `12.6x` smaller disk, `10.0x` faster interactive (`28.9 ms` vs. `289.1 ms`), `4.6x` faster 1-prompt text (`75.2 ms` vs. `344.7 ms`), and flat O(1) multi-object decoding (`6.4 ms` for K=1..100). `112M` reaches `11.9x` faster clicks (`24.3 ms`), `6.9x` faster 1-prompt text (`49.7 ms`), and `82.7 ms` batched 4-prompt text (`1.90x` faster than external `EfficientSAM3 EV-M` `157.4 ms`).
+- **3-Tier Student Checkpoints:**
+  - `r11a_int_boxjit_1024.pt` (`checkpoints/efficientvit_sam3_136m.pt`, `260 MB`, `1024x1024` — flagship accuracy),
+  - `r11c_fast_112m_v2.pt` (`checkpoints/efficientvit_sam3_112m.pt`, `215 MB`, `896x896` — balanced fast tier),
+  - `r11d_turbo_896.pt` (`checkpoints/efficientvit_sam3_turbo.pt`, `200 MB`, `896x896`, `3E/3D` + 1-stage `PixelDecoder` — sub-37ms Turbo tier).
+- **Core Efficiency (Single V100 FP16, `B=1`, `results/bench_equal_v100_w11.json`):** `136M` achieves `6.3x` fewer params, `12.6x` smaller disk, `10.7x` faster interactive (`27.1 ms` vs. `289.2 ms`), `4.7x` faster 1-prompt text (`73.1 ms` vs. `345.2 ms`), and flat O(1) multi-object decoding (`6.4 ms` for K=1..100). `112M` reaches `12.6x` faster clicks (`22.9 ms`), `7.2x` faster 1-prompt text (`48.3 ms`), and `80.3 ms` 4-prompt text (`1.96x` faster than external `EfficientSAM3 EV-M` `157.6 ms`). **`104M Turbo`** reaches `12.6x` faster clicks (`22.9 ms`), **`9.5x` faster 1-prompt text (`36.3 ms` — `1.96x` faster than `EV-M` `71.2 ms`)**, **`51.4 ms` 4-prompt text (`3.07x` faster than `EV-M`)**, `1.7 ms` O(1) K=1..100 mask decoding, and `882 MB` VRAM (`6.1x` lower than SAM 3).
 
 ---
 
@@ -58,8 +61,11 @@ Every milestone below is evaluated raw (zero post-processing heuristics) via `sr
 | `v3 r8` (`r8_int_smallobj`) | `136.0M / 1024²` | `59.2 / 73.5 / 72.9` | `65.9 / 67.8` | `81.8 / 77.8` | `32.4 / 28.0` | `18.1` | `33.6` | `55.6` | Small-object Stage-3 proposals (`min_area=4`, `4x4` grid) + `antialias` letterbox. |
 | `v3 r9` (Negative Result) | `136.0M / 1024²` | `59.9 / 74.2 / 73.7` | `66.7 / 68.6` | `81.9 / 77.9` | `25.4 / 22.0` | `12.1` | `21.1` | `55.2` | **Rejected:** Unfreezing trunk in Stage 2 caused concept collapse (`-7.0 det AP`). |
 | `v3 r9b_hole0_1024` | `136.0M / 1024²` | `60.3 / 74.2 / 73.4` | `66.8 / 68.1` | `81.5 / 77.2` | `32.4 / 28.0` | `18.1` | `33.6` | `55.6` | Fixed Stage-3 teacher `max_hole_area=0.0` + `[-32, 32]` clamp (`0.00` drift). |
-| **`v3 r10c_fast_896` (Speed Tier)** | **`112.0M / 896²`** | **`58.3 / 73.3 / 73.1`** | **`65.8 / 68.3`** | **`80.8 / 75.8`** | **`26.3 / 22.4`** | **`14.9`** | **`30.6`** | **`49.9`** | **`6E/4D` + `6L` text + `hole0` Stage 3 + `--only_box_geometry` (`49.7 ms` V100 concept!).** |
-| **`v3 r10a_boxgeo_1024` (Flagship)** | **`136.0M / 1024²`** | **`60.3 / 74.2 / 73.4`** | **`66.8 / 68.1`** | **`81.5 / 77.2`** | **`32.4 / 28.0`** | **`18.1`** | **`33.6`** | **`55.4`** | **Geometry-only exemplar KD (`+0.21` non-seed exemplar, `+0.69` Find-All R50, `0.00` drift).** |
+| `v3 r10c_fast_896` | `112.0M / 896²` | `58.3 / 73.3 / 73.1` | `65.8 / 68.3` | `80.8 / 75.8` | `26.3 / 22.4` | `14.9` | `30.6` | `49.9` | `6E/4D` + `6L` text + `hole0` Stage 3 + `--only_box_geometry` (`49.7 ms` V100 concept). |
+| `v3 r10a_boxgeo_1024` | `136.0M / 1024²` | `60.3 / 74.2 / 73.4` | `66.8 / 68.1` | `81.5 / 77.2` | `32.4 / 28.0` | `18.1` | `33.6` | `55.4` | Geometry-only exemplar KD (`+0.21` non-seed exemplar, `+0.69` Find-All R50, `0.00` drift). |
+| **`v3 r11d_turbo_896` (Turbo)** | **`104.2M / 896²`** | **`57.3 / 72.9 / 72.7`** | **`64.7 / 67.8`** | **`81.1 / 77.5`** | **`19.1 / 16.2`** | **`9.8`** | **`28.1`** | **`43.9`** | **Strided `[1,3,5]` `3E/3D` + 1-stage `112²` `PixelDecoder` (`36.3 ms` 1p / `51.4 ms` 4p V100; `+6.4` COCO AP & `3.07x` faster 4p vs. `EV-M`).** |
+| **`v3 r11c_fast_112m_v2` (Fast)** | **`112.0M / 896²`** | **`58.3 / 73.1 / 72.9`** | **`65.5 / 68.2`** | **`80.7 / 75.9`** | **`26.3 / 22.3`** | **`15.0`** | **`31.1`** | **`50.0`** | **4-click + `±8%` box-jitter Stage 3 + `boxgeo` + fused eval (`22.9 / 48.3 ms` V100; `+0.5` LVIS-300 & `+0.6` Ex non-seed).** |
+| **`v3 r11a_int_boxjit_1024` (Flagship)** | **`136.0M / 1024²`** | **`60.7 / 74.5 / 73.8`** | **`67.4 / 69.4`** | **`81.5 / 78.7`** | **`32.4 / 28.0`** | **`18.1`** | **`33.6`** | **`55.4`** | **Dedicated `1.0` single-mask `sb0` + `±8%` box jitter + 4-click DT rollouts (`DIS-VD Box +2.46`, `ThinObj Box +1.85`, `LVIS Box +1.23`, `0.00` drift).** |
 
 ---
 
@@ -127,8 +133,9 @@ Every milestone below is evaluated raw (zero post-processing heuristics) via `sr
 | **EfficientSAM3 (EV-M)** *(ext)* | `97M / 447 MB` | 5% SA-1B+SACap | Concept Only | Unsupported | Unsupported | `12.7 / 10.7` | `15.9` | `N/A / 71.0 ms (157.4 4p)` | `1,111 MB` | `8.4 -> 8.4 ms` (O(1)) |
 | **ConvNeXt-SAM3** *(ours, ctrl)* | `186M / 356 MB` | **0** | **All 5** | `52.6 / 71.0 / 71.5` | `74.0 / —` | `20.0 / 18.2` | `15.6` | `29.3 / 64.5 ms (98.4 4p)` | `1,797 MB` | `5.1 -> 5.1 ms` (O(1)) |
 | **Single-Dec SAM3** *(ours, v2)* | `138M / 264 MB` | **0** | **All 5** | `58.3 / 73.2 / 72.9` | `81.1 / 76.9` | `26.1 / 22.8` | `16.6` | `23.3 / 61.6 ms` | `1,548 MB` | `4.2 -> 65.9 ms` (O(K)) |
-| **EfficientViT-SAM3 (`112M`, Ours)** | **`112M / 214 MB`** | **0** | **All 5** | **`58.3 / 73.3 / 73.1`** | **`80.8 / 75.8`** | **`26.3 / 22.4`** | **`14.9`** | **`24.3 / 49.7 ms (82.7 4p)`** | **`1,478 MB`** | **`5.1 -> 5.1 ms` (O(1))** |
-| **EfficientViT-SAM3 (`136M`, Ours)** | **`136M / 260 MB`** | **0** | **All 5** | **`60.3 / 74.2 / 73.4`** | **`81.5 / 77.2`** | **`32.4 / 28.0`** | **`18.1`** | **`28.9 / 75.2 ms (123.4 4p)`** | **`1,617 MB`** | **`6.4 -> 6.4 ms` (O(1))** |
+| **EfficientViT-SAM3-Turbo (`104M`, Ours)** | **`104M / 200 MB`** | **0** | **All 5** | **`57.3 / 72.9 / 72.7`** | **`81.1 / 77.5`** | **`19.1 / 16.2`** | **`9.8`** | **`22.9 / 36.3 ms (51.4 4p)`** | **`882 MB`** | **`1.7 -> 1.7 ms` (O(1))** |
+| **EfficientViT-SAM3 (`112M`, Ours)** | **`112M / 215 MB`** | **0** | **All 5** | **`58.3 / 73.1 / 72.9`** | **`80.7 / 75.9`** | **`26.3 / 22.3`** | **`15.0`** | **`22.9 / 48.3 ms (80.3 4p)`** | **`955 MB`** | **`5.1 -> 5.3 ms` (O(1))** |
+| **EfficientViT-SAM3 (`136M`, Ours)** | **`136M / 260 MB`** | **0** | **All 5** | **`60.7 / 74.5 / 73.8`** | **`81.5 / 78.7`** | **`32.4 / 28.0`** | **`18.1`** | **`27.1 / 73.1 ms (120.4 4p)`** | **`1,128 MB`** | **`6.4 -> 6.6 ms` (O(1))** |
 
 ### How We Compare to Other Distilled SAM 3 Approaches
 - **vs. `EfficientViT-SAM-L1` (SAM 1, `48M`):** `EfficientViT-SAM-L1` is smaller and faster for clicks/boxes, but it **cannot** do open-vocab text, exemplars, or Find-All, requires supervised `SA-1B` training, and trails our multi-scale FPN student on fine-boundary `HQSeg` 3-click masks (`79.6` vs. `81.5`) and `COCO` 1-click (`56.8` vs. `60.3`).
