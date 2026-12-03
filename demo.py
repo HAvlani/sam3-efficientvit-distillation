@@ -16,8 +16,6 @@ Usage:
   python demo.py --showcase --out docs/figs/fig_demo_showcase.png  # Generate 5-mode visual strip
   python demo.py --image examples/street_multiconcept.jpg --text "person, bicycle, car, traffic light"
 """
-from __future__ import annotations
-
 import argparse
 import sys
 import time
@@ -147,12 +145,16 @@ def format_hud_html(
             f"background:{color};color:#fff;font-size:12px;font-weight:600;font-family:monospace;'>"
             f"{name}: {ms:.1f} ms</span>"
         )
-    extra = f"<div style='margin-top:4px;font-size:12.5px;color:#374151;'>{note}</div>" if note else ""
+    extra = f"<div style='margin-top:6px;font-size:12.5px;color:#cbd5e1;'>{note}</div>" if note else ""
     return (
-        "<div style='padding:10px 14px;border:1px solid #d1d5db;border-radius:10px;background:#f8fafc;'>"
-        f"<div style='font-size:13px;color:#111827;margin-bottom:5px;'>"
-        f"<b>EfficientViT-SAM3</b> ({params_m:.1f}M params &bull; 260 MB BF16 vs. 3,290 MB SAM 3 &bull; "
-        f"{img_size}&times;{img_size}) &nbsp;|&nbsp; <b>Device:</b> <code>{device}</code> ({dev_note})</div>"
+        "<div style='padding:11px 15px;border:1px solid #334155;border-radius:10px;background:#0f172a;color:#f8fafc;'>"
+        f"<div style='font-size:13px;color:#e2e8f0;margin-bottom:6px;'>"
+        f"<span style='font-weight:700;color:#ffffff;'>EfficientViT-SAM3</span> "
+        f"({params_m:.1f}M params &bull; 260 MB BF16 vs. 3,290 MB SAM 3 &bull; "
+        f"{img_size}&times;{img_size}) &nbsp;|&nbsp; "
+        f"<span style='font-weight:700;color:#ffffff;'>Device:</span> "
+        f"<span style='font-family:monospace;padding:1px 6px;border-radius:4px;background:#1e293b;color:#38bdf8;'>{device}</span> "
+        f"({dev_note})</div>"
         f"<div>{''.join(chips)}</div>{extra}</div>"
     )
 
@@ -163,29 +165,31 @@ def format_presence_html(results: dict[str, dict[str, Any]], threshold: float) -
         p = float(res["presence_score"])
         n_inst = len(res["masks"])
         status = f"Present ({n_inst} inst)" if res["present"] else "Absent (Rejected)"
-        bar_col = "#1a47b8" if res["present"] else "#9ca3af"
-        badge_bg = "#dbeafe" if res["present"] else "#f3f4f6"
-        badge_fg = "#1e3a8a" if res["present"] else "#4b5563"
+        bar_col = "#10b981" if res["present"] else "#64748b"
+        badge_bg = "#064e3b" if res["present"] else "#1e293b"
+        badge_fg = "#6ee7b7" if res["present"] else "#94a3b8"
         w_pct = max(2, int(round(100.0 * min(1.0, max(0.0, p)))))
         rows.append(
-            "<tr>"
-            f"<td style='padding:5px 8px;font-weight:600;color:#111827;'>{phrase}</td>"
-            f"<td style='padding:5px 8px;width:42%;'>"
-            f"<div style='background:#e5e7eb;border-radius:4px;height:10px;overflow:hidden;'>"
+            "<tr style='border-bottom:1px solid #1e293b;'>"
+            f"<td style='padding:6px 8px;font-weight:600;color:#f8fafc;'>{phrase}</td>"
+            f"<td style='padding:6px 8px;width:42%;'>"
+            f"<div style='background:#1e293b;border-radius:4px;height:10px;overflow:hidden;'>"
             f"<div style='background:{bar_col};width:{w_pct}%;height:100%;'></div></div></td>"
-            f"<td style='padding:5px 8px;font-family:monospace;font-weight:600;'>{p:.2f}</td>"
-            f"<td style='padding:5px 8px;'><span style='padding:2px 7px;border-radius:999px;"
+            f"<td style='padding:6px 8px;font-family:monospace;font-weight:700;color:#f8fafc;'>{p:.2f}</td>"
+            f"<td style='padding:6px 8px;'><span style='padding:2px 8px;border-radius:999px;"
             f"background:{badge_bg};color:{badge_fg};font-size:11.5px;font-weight:600;'>{status}</span></td>"
             "</tr>"
         )
     return (
-        f"<div style='border:1px solid #e5e7eb;border-radius:8px;padding:8px 10px;background:#ffffff;'>"
-        f"<div style='font-size:12.5px;font-weight:700;color:#111827;margin-bottom:4px;'>"
+        f"<div style='border:1px solid #334155;border-radius:10px;padding:10px 12px;background:#0f172a;color:#f8fafc;'>"
+        f"<div style='font-size:13px;font-weight:700;color:#ffffff;margin-bottom:6px;'>"
         f"Presence Calibration Meter (threshold &tau; = {threshold:.2f})</div>"
-        "<table style='width:100%;border-collapse:collapse;font-size:12.5px;'>"
-        "<thead><tr style='border-bottom:1px solid #e5e7eb;color:#6b7280;text-align:left;'>"
-        "<th style='padding:4px 8px;'>Prompt</th><th style='padding:4px 8px;'>Presence Score</th>"
-        "<th style='padding:4px 8px;'>Prob</th><th style='padding:4px 8px;'>Decision</th></tr></thead>"
+        "<table style='width:100%;border-collapse:collapse;font-size:12.5px;background:#0f172a;'>"
+        "<thead><tr style='border-bottom:1px solid #334155;text-align:left;'>"
+        "<th style='padding:5px 8px;color:#94a3b8;'>Prompt</th>"
+        "<th style='padding:5px 8px;color:#94a3b8;'>Presence Score</th>"
+        "<th style='padding:5px 8px;color:#94a3b8;'>Prob</th>"
+        "<th style='padding:5px 8px;color:#94a3b8;'>Decision</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table></div>"
     )
 
