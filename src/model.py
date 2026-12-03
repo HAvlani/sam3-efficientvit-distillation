@@ -1639,7 +1639,7 @@ class SAM3StudentModel(nn.Module):
     def encode_vision_concept(self, x: torch.Tensor) -> list[torch.Tensor]:
         bb = self.trunk(x)
         p2_mid, fpn2 = self.neck.encode_p2(bb)
-        return self.neck.encode_concept(bb, p2_mid, fpn2)
+        return self.neck.encode_concept(bb, p2_mid, fpn2, need_p0=(self.pixel_decoder_stages > 1))
 
     @staticmethod
     def build_seq_padding_mask(

@@ -483,6 +483,7 @@ def build_eval_metadata(
     return {
         "detr_layers": f"{model.num_enc_layers}E/{model.num_dec_layers}D",
         "text_encoder": text_tag,
+        "pixel_decoder_stages": int(getattr(model, "pixel_decoder_stages", ck.get("pixel_decoder_stages", 3))),
     }
 
 
@@ -1431,7 +1432,7 @@ def eval_lvis_subset(
         x_dev = x_s.unsqueeze(0).to(device)
         hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
         with torch.inference_mode(), _autocast(device, amp_dtype):
-            cfpn, _, _ = model.encode_vision(x_dev)
+            cfpn = model.encode_vision_concept(x_dev)
             for s in range(0, len(cids_im), chunk_sz):
                 c_chunk = cids_im[s : s + chunk_sz]
                 lf_im, lm_im = collate_text_cache([txt_map[c] for c in c_chunk])
@@ -1527,7 +1528,7 @@ def eval_refcoco(
             x_dev = x_s.unsqueeze(0).to(device)
             hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
             with torch.inference_mode(), _autocast(device, amp_dtype):
-                cfpn, _, _ = model.encode_vision(x_dev)
+                cfpn = model.encode_vision_concept(x_dev)
                 for s in range(0, len(decoded_qs), chunk_sz):
                     q_chunk = decoded_qs[s : s + chunk_sz]
                     sents = [q[0] for q in q_chunk]
@@ -1629,7 +1630,7 @@ def eval_saco_split(
         x_dev = x_s.unsqueeze(0).to(device)
         hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
         with torch.inference_mode(), _autocast(device, amp_dtype):
-            cfpn, _, _ = model.encode_vision(x_dev)
+            cfpn = model.encode_vision_concept(x_dev)
             for s in range(0, len(entries), chunk_sz):
                 chunk = entries[s : s + chunk_sz]
                 lf, lm = _get_txt([e["text_input"] for e in chunk])
@@ -1745,12 +1746,13 @@ def bench_latency(model: SAM3StudentModel, tokenizer, device: str, amp_dtype: to
         t_vis_int = _t(lambda: model.encode_vision_interactive(x))
         t_vis = _t(lambda: model.encode_vision(x))
         t_vis_concept = _t(lambda: model.encode_vision_concept(x)) if hasattr(model, "encode_vision_concept") else t_vis
+        cfpn_c = model.encode_vision_concept(x) if hasattr(model, "encode_vision_concept") else cfpn
         t_txt = _t(lambda: model.text_encoder.forward_tokens(tok))
-        t_grd = _t(lambda: model.forward_grounding([cfpn[-1]], lf, lm, valid_hw56=hw56))
-        t_cseg = _t(lambda: model.decode_concept_masks(cfpn, out, prompt_indices=[0]))
+        t_grd = _t(lambda: model.forward_grounding([cfpn_c[-1]], lf, lm, valid_hw56=hw56))
+        t_cseg = _t(lambda: model.decode_concept_masks(cfpn_c, out, prompt_indices=[0]))
         t_idec = _t(lambda: model.decode_interactive(emb2, hrs, points=pt, multimask_output=True))
         # UniversalSegmentationHead decodes ALL 200 queries in O(1); slice K=1..100 to verify constant latency!
-        many_obj = {f"K={k}": _t(lambda k=k: model.decode_concept_masks(cfpn, out, prompt_indices=[0])["pred_masks"][:, :k]) for k in (1, 10, 50, 100)}
+        many_obj = {f"K={k}": _t(lambda k=k: model.decode_concept_masks(cfpn_c, out, prompt_indices=[0])["pred_masks"][:, :k]) for k in (1, 10, 50, 100)}
 
     return {
         "device": torch.cuda.get_device_name(0) if str(device).startswith("cuda") else device,
@@ -1758,6 +1760,7 @@ def bench_latency(model: SAM3StudentModel, tokenizer, device: str, amp_dtype: to
         "backbone": getattr(model, "backbone_name", "efficientvit_l1"),
         "neck_variant": getattr(model, "neck_variant", "dual"),
         "detr_layers": f"{getattr(model, 'num_enc_layers', 6)}E/{getattr(model, 'num_dec_layers', 6)}D",
+        "pixel_decoder_stages": int(getattr(model, "pixel_decoder_stages", 3)),
         "encode_vision_interactive_ms": t_vis_int,
         "encode_vision_concept_ms": t_vis_concept,
         "encode_vision_full_ms": t_vis,
@@ -1834,7 +1837,7 @@ def run_dev_eval(
             img_cand = []
             chunk_outs = []
             with torch.inference_mode(), _autocast(device, amp_dtype):
-                cfpn, _, _ = model.encode_vision(x_dev)
+                cfpn = model.encode_vision_concept(x_dev)
                 for s in range(0, len(cats), chunk_sz):
                     e = min(len(cats), s + chunk_sz)
                     out, _ = model.forward_grounding([cfpn[-1]], sf_all[:, s:e], sm_all[s:e], valid_hw56=hw56)
@@ -1939,7 +1942,7 @@ def run_dev_eval(
                 x_dev = x_s.unsqueeze(0).to(device)
                 hw56 = [(max(1, round(nh / 16.0)), max(1, round(nw / 16.0)))]
                 with torch.inference_mode(), _autocast(device, amp_dtype):
-                    cfpn, _, _ = model.encode_vision(x_dev)
+                    cfpn = model.encode_vision_concept(x_dev)
                     cids = list(rare_anns[im_id].keys())[:2]
                     names = [cat_lvis[c]["name"].replace("_", " ") for c in cids]
                     lf, lm = model.text_encoder.forward_tokens(tokenizer(names, context_length=32).to(device))
