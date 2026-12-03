@@ -588,6 +588,7 @@ def launch_gradio(
         saved_txt = dict(pred._text_cache)
         saved_vis = pred.model._visual_text_cache
         try:
+            pred._text_cache = {}
             pred.set_image(_warm_rgb)
             _, _, lr_w = pred.predict_points(_warm_pts[:1], _warm_lbls[:1], multimask_output=True, return_logits_only=True)
             _ = pred.predict_points(_warm_pts, _warm_lbls, mask_input=lr_w, multimask_output=False)
@@ -981,7 +982,12 @@ def launch_gradio(
         if raw_rgb is None:
             return gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), [], gr.update()
         if pts_st and tool in ("Point (+)", "Find All"):
-            last = ("find_all" if tool == "Find All" else "point", (pts_st, lbl_st))
+            if tool == "Find All":
+                pos = [p for p, lb in zip(pts_st, lbl_st) if int(lb) == 1]
+                seed_pt = [pos[-1]] if pos else [pts_st[-1]]
+                last = ("find_all", (seed_pt, [1]))
+            else:
+                last = ("point", (pts_st, lbl_st))
             p_vis, v_o, v_b, c_o, c_b = _run_prompt(raw_rgb, last[0], last[1], base_choice)
             return p_vis, v_o, v_b, c_o, c_b, [], last
         if last_prompt is not None and last_prompt[0] in ("box", "box_exemplar") and tool in ("Box", "Box Exemplar"):

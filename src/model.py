@@ -153,11 +153,16 @@ def _mps_roi_align_2d(
     ph, pw = (int(roi_size), int(roi_size)) if isinstance(roi_size, int) else (int(roi_size[0]), int(roi_size[1]))
     bs, c, h, w = img_feats.shape
     dev = img_feats.device
-    if isinstance(rois, torch.Tensor):
-        rois_list = [rois[rois[:, 0] == b, 1:5] for b in range(bs)]
+    rois_is_tensor = isinstance(rois, torch.Tensor)
+    if rois_is_tensor:
+        b_col = rois[:, 0].to(torch.long)
+        row_indices = [torch.nonzero(b_col == b, as_tuple=False).squeeze(-1) for b in range(bs)]
+        rois_list = [rois[idx, 1:5] for idx in row_indices]
+        total_boxes = int(rois.shape[0])
     else:
+        row_indices = []
         rois_list = list(rois)
-    total_boxes = sum(int(r.shape[0]) for r in rois_list)
+        total_boxes = sum(int(r.shape[0]) for r in rois_list)
     if total_boxes == 0:
         return img_feats.new_zeros((0, c, ph, pw), dtype=torch.float32)
 
@@ -174,7 +179,7 @@ def _mps_roi_align_2d(
             dim=-1,
         ).tolist()
 
-        outs: list[torch.Tensor] = []
+        outs: list[tuple[int, torch.Tensor]] = []
         offset = 0
         for b_idx, boxes in enumerate(rois_list):
             nb = int(boxes.shape[0])
@@ -227,8 +232,13 @@ def _mps_roi_align_2d(
                     assert idx_t is not None
                     res_b[idx_t] = pooled
             assert res_b is not None
-            outs.append(res_b)
-        return outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
+            outs.append((b_idx, res_b))
+        if rois_is_tensor:
+            out_t = img_feats.new_zeros((total_boxes, c, ph, pw), dtype=torch.float32)
+            for b_idx, res_b in outs:
+                out_t[row_indices[b_idx]] = res_b
+            return out_t
+        return outs[0][1] if len(outs) == 1 else torch.cat([res_b for _, res_b in outs], dim=0)
 
 
 def _patch_sam3_device_portability() -> None:
