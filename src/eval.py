@@ -434,7 +434,7 @@ def resolve_prompt_chunk(device: str, prompt_chunk: int | None = None) -> int:
     """Resolve prompt batch chunk size (`40` on CUDA, `16` on MPS/CPU when unset or `<= 0`)."""
     if prompt_chunk is not None and int(prompt_chunk) > 0:
         return int(prompt_chunk)
-    return 40 if device == "cuda" else 16
+    return 40 if str(device).startswith("cuda") else 16
 
 
 def apply_stability_override(
@@ -486,7 +486,7 @@ def build_eval_metadata(
 
 
 def _autocast(device: str, amp_dtype: torch.dtype):
-    if device == "cuda":
+    if str(device).startswith("cuda"):
         return torch.autocast("cuda", dtype=amp_dtype, enabled=True, cache_enabled=False)
     return contextlib.nullcontext()
 
@@ -1718,12 +1718,12 @@ def bench_latency(model: SAM3StudentModel, tokenizer, device: str, amp_dtype: to
     hw56 = [(max(1, round(model.grid_size * 0.75)), model.grid_size)]
 
     def _sync():
-        if device == "cuda":
+        if str(device).startswith("cuda"):
             torch.cuda.synchronize()
         elif device == "mps" and hasattr(torch, "mps"):
             torch.mps.synchronize()
 
-    if device == "cuda":
+    if str(device).startswith("cuda"):
         torch.cuda.reset_peak_memory_stats()
 
     with torch.inference_mode(), _autocast(device, amp_dtype):
@@ -1753,7 +1753,7 @@ def bench_latency(model: SAM3StudentModel, tokenizer, device: str, amp_dtype: to
         many_obj = {f"K={k}": _t(lambda k=k: model.decode_concept_masks(cfpn, out, prompt_indices=[0])["pred_masks"][:, :k]) for k in (1, 10, 50, 100)}
 
     return {
-        "device": torch.cuda.get_device_name(0) if device == "cuda" else device,
+        "device": torch.cuda.get_device_name(0) if str(device).startswith("cuda") else device,
         "amp_dtype": str(amp_dtype).replace("torch.", ""),
         "backbone": getattr(model, "backbone_name", "efficientvit_l1"),
         "neck_variant": getattr(model, "neck_variant", "dual"),
@@ -1769,7 +1769,7 @@ def bench_latency(model: SAM3StudentModel, tokenizer, device: str, amp_dtype: to
         "interactive_total_ms": round(t_vis_int + t_idec, 2),
         "concept_only_total_ms": round(t_vis_concept + t_txt + t_grd + t_cseg, 2),
         "text_total_ms": round(t_vis + t_txt + t_grd + t_cseg, 2),
-        "peak_vram_mb": round(torch.cuda.max_memory_allocated() / (1024 ** 2), 1) if device == "cuda" else 0.0,
+        "peak_vram_mb": round(torch.cuda.max_memory_allocated() / (1024 ** 2), 1) if str(device).startswith("cuda") else 0.0,
     }
 
 

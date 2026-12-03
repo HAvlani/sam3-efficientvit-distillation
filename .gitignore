@@ -18,7 +18,41 @@ results/checkpoints/
 *.tar
 *.tar.gz
 
-# Redundant high-DPI raster duplicates (vector PDFs are tracked)
+# Internal scratch / archival / cluster scripts / paper & poster drafts (kept locally)
+archive/
+cluster_scripts/
+main.tex
+main.pdf
+poster.tex
+poster.pdf
+neurips_2025.sty
+references.bib
+
+# Legacy v1/v2 training & eval scripts (kept locally; canonical codebase is src/{model,train,eval}.py)
+src/bench_apple_m3_edge.py
+src/datasets_zip.py
+src/eval_single_decoder_and_tinyml.py
+src/eval_suite.py
+src/export_standalone_unified.py
+src/generate_single_purpose_plots_cpu.py
+src/metrics.py
+src/models_wrapper.py
+src/predictor.py
+src/train_text_encoder.py
+src/train_unified_model.py
+src/unified_student.py
+src/v2_*.py
+
+# Internal ablation sweep logs & redundant raster duplicates
+results/ablation_*.json
+results/orcd_*.json
+results/bench_r5_*.json
+results/eval_full_r*.json
+results/eval_saco_r*.json
+results/eval_full_sam3student_*.json
+results/eval_saco_sam3student_*.json
+results/academic_figs/fig_clean_*.pdf
+results/academic_figs/fig_poster_*.pdf
 results/academic_figs/*.png
 results/qualitative_*.png
 results/*.png

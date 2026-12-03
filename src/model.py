@@ -706,7 +706,7 @@ def preprocess_letterbox(
     nh = min(img_size, max(1, int(round(h * scale))))
     nw = min(img_size, max(1, int(round(w * scale))))
     if not rgb.flags.writeable:
-        rgb = np.ascontiguousarray(rgb)
+        rgb = np.ascontiguousarray(rgb).copy()
     t = torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255.0)
     t = F.interpolate(
         t.unsqueeze(0),
@@ -1800,15 +1800,23 @@ def load_student_model(
     return model, ck
 
 
+DEFAULT_RELEASE_CKPT_NAME = "efficientvit_sam3_136m.pt"
+DEFAULT_RELEASE_CKPT_URL = (
+    "https://github.com/HAvlani/sam3-efficientvit-distillation/releases/download/v3.0/efficientvit_sam3_136m.pt"
+)
+
+
 class SAM3StudentPredictor:
     """5-mode research predictor for `SAM3StudentModel` on CUDA / MPS / CPU."""
 
     def __init__(self, model: SAM3StudentModel, tokenizer: Any, device: str):
-        self.model = model
-        self.tokenizer = tokenizer
         self._device = torch.device(device)
         self.device = str(device)
         is_cuda = self._device.type == "cuda"
+        if not is_cuda:
+            model = model.float()
+        self.model = model.to(self._device).eval()
+        self.tokenizer = tokenizer
         self._amp_dtype = (
             torch.bfloat16
             if (is_cuda and cuda_supports_hw_bf16())
@@ -1834,13 +1842,30 @@ class SAM3StudentPredictor:
     @classmethod
     def from_pretrained(
         cls,
-        ckpt_path: str | Path,
+        ckpt_path: str | Path = Path("checkpoints") / DEFAULT_RELEASE_CKPT_NAME,
         repos_dir: str | Path = AUTO_REPOS_DIR,
         device: str | None = None,
+        auto_download: bool = True,
     ) -> "SAM3StudentPredictor":
+        ckpt_p = Path(ckpt_path)
+        if not ckpt_p.exists() and auto_download and ckpt_p.name == DEFAULT_RELEASE_CKPT_NAME:
+            import urllib.request
+
+            ckpt_p.parent.mkdir(parents=True, exist_ok=True)
+            tmp_p = ckpt_p.with_suffix(".pt.download")
+            print(f"[EfficientViT-SAM3] Downloading {DEFAULT_RELEASE_CKPT_NAME} -> {ckpt_p} ...", flush=True)
+            try:
+                urllib.request.urlretrieve(DEFAULT_RELEASE_CKPT_URL, str(tmp_p))
+                os.replace(tmp_p, ckpt_p)
+            except Exception as exc:
+                if tmp_p.exists():
+                    tmp_p.unlink()
+                raise RuntimeError(
+                    f"Checkpoint not found at {ckpt_p} and auto-download from {DEFAULT_RELEASE_CKPT_URL} failed: {exc}"
+                ) from exc
         if device is None:
             device = "cuda" if torch.cuda.is_available() else ("mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu")
-        model, _ = load_student_model(ckpt_path, repos_dir=repos_dir, device=device, eval_mode=True)
+        model, _ = load_student_model(ckpt_p, repos_dir=repos_dir, device=device, eval_mode=True)
         return cls(model=model, tokenizer=build_sam3_tokenizer(repos_dir), device=device)
 
     def _encode_tokens(self, phrases: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1912,32 +1937,46 @@ class SAM3StudentPredictor:
         point_labels: np.ndarray,
         mask_input: torch.Tensor | None = None,
         multimask_output: bool = True,
-    ) -> tuple[np.ndarray, float, torch.Tensor]:
+        return_all_masks: bool = False,
+    ) -> tuple[Any, ...]:
         self._require_image()
         nh, nw = self._state["lb_hw"]
         oh, ow = self._state["orig_hw"]
         pts = np.asarray(point_coords, dtype=np.float32).reshape(-1, 2).copy()
-        pts[:, 0] *= float(nw) / max(1, ow)
-        pts[:, 1] *= float(nh) / max(1, oh)
+        pts[:, 0] = np.clip(pts[:, 0], 0.0, float(ow)) * (float(nw) / max(1, ow))
+        pts[:, 1] = np.clip(pts[:, 1], 0.0, float(oh)) * (float(nh) / max(1, oh))
         pt_t = torch.from_numpy(pts).unsqueeze(0).to(self.device)
         lb_t = torch.as_tensor(np.asarray(point_labels, dtype=np.int64).reshape(-1), dtype=torch.int64, device=self.device).unsqueeze(0)
         if mask_input is not None:
-            mask_input = mask_input.to(device=self.device)
+            mask_input = torch.as_tensor(mask_input, dtype=torch.float32, device=self.device)
+            if mask_input.ndim == 2:
+                mask_input = mask_input[None, None]
+            elif mask_input.ndim == 3:
+                mask_input = mask_input.unsqueeze(1)
+            mask_input = mask_input.clamp(-32.0, 32.0)
         emb2, hr_feats = self._get_interactive_feats()
         with self._autocast():
             m, iou = self.model.decode_interactive(
                 emb2, hr_feats, points=(pt_t, lb_t), mask_input=mask_input, multimask_output=multimask_output
             )
         best = int(iou[0].argmax().item()) if multimask_output else 0
+        low_res_best = m[:, best : best + 1].clamp(-32.0, 32.0)
+        if return_all_masks:
+            all_masks = unpad_mask_logits(m[0], nh, nw, oh, ow, img_size=self.model.img_size)
+            all_ious = iou[0].float().cpu().numpy()
+            return all_masks, all_ious, best, low_res_best
         mask_np = unpad_mask_logits(m[0, best : best + 1], nh, nw, oh, ow, img_size=self.model.img_size)[0]
-        return mask_np, float(iou[0, best].item()), m[:, best : best + 1].clamp(-32.0, 32.0)
+        return mask_np, float(iou[0, best].item()), low_res_best
 
     @torch.inference_mode()
     def predict_box(self, box_xyxy: np.ndarray, multimask_output: bool = False) -> tuple[np.ndarray, float]:
         self._require_image()
         nh, nw = self._state["lb_hw"]
         oh, ow = self._state["orig_hw"]
-        b = np.asarray(box_xyxy, dtype=np.float32).reshape(4).copy()
+        x1, y1, x2, y2 = [float(v) for v in np.asarray(box_xyxy, dtype=np.float32).reshape(4)]
+        x1, x2 = max(0.0, min(float(ow), min(x1, x2))), max(0.0, min(float(ow), max(x1, x2)))
+        y1, y2 = max(0.0, min(float(oh), min(y1, y2))), max(0.0, min(float(oh), max(y1, y2)))
+        b = np.array([x1, y1, x2, y2], dtype=np.float32)
         b[[0, 2]] *= float(nw) / max(1, ow)
         b[[1, 3]] *= float(nh) / max(1, oh)
         emb2, hr_feats = self._get_interactive_feats()
@@ -1980,8 +2019,7 @@ class SAM3StudentPredictor:
                 })
                 continue
             k_idx = torch.nonzero(probs[bi] > threshold, as_tuple=False).squeeze(-1)
-            if len(k_idx) > max_inst:
-                k_idx = k_idx[torch.topk(probs[bi, k_idx], max_inst).indices]
+            k_idx = k_idx[torch.argsort(probs[bi, k_idx], descending=True)[:max_inst]]
             masks_np = unpad_mask_logits(seg_by_bi[bi][k_idx], nh, nw, oh, ow, img_size=self.model.img_size)
             results.append({
                 "present": True,
@@ -2023,11 +2061,13 @@ class SAM3StudentPredictor:
         oh, ow = self._state["orig_hw"]
         s = float(self.model.img_size)
         x1, y1, x2, y2 = [float(v) for v in np.asarray(seed_box_xyxy, dtype=np.float32).reshape(4)]
+        x1, x2 = min(x1, x2), max(x1, x2)
+        y1, y2 = min(y1, y2), max(y1, y2)
         x1n = max(0.0, min(1.0, (x1 * nw / max(1, ow)) / s))
         x2n = max(0.0, min(1.0, (x2 * nw / max(1, ow)) / s))
         y1n = max(0.0, min(1.0, (y1 * nh / max(1, oh)) / s))
         y2n = max(0.0, min(1.0, (y2 * nh / max(1, oh)) / s))
-        box_c = torch.tensor([[[0.5 * (x1n + x2n), 0.5 * (y1n + y2n), max(1e-3, x2n - x1n), max(1e-3, y2n - y1n)]]], device=self.device)
+        box_c = torch.tensor([[[0.5 * (x1n + x2n), 0.5 * (y1n + y2n), max(1e-4, x2n - x1n), max(1e-4, y2n - y1n)]]], device=self.device)
         with self._autocast():
             lf, lm = self.model.encode_visual_prompt(self.tokenizer)
             out, _ = self.model.forward_grounding(
@@ -2042,6 +2082,7 @@ class SAM3StudentPredictor:
         click_xy: tuple[float, float] | np.ndarray,
         point_labels: np.ndarray | None = None,
         threshold: float = 0.35,
+        max_inst: int = 50,
     ) -> dict[str, Any]:
         self._require_image()
         pts = np.asarray(click_xy, dtype=np.float32).reshape(-1, 2)
@@ -2054,7 +2095,11 @@ class SAM3StudentPredictor:
         else:
             x0, y0 = float(pts[0, 0]), float(pts[0, 1])
             seed_box = np.array([max(0.0, x0 - 8.0), max(0.0, y0 - 8.0), min(float(ow), x0 + 8.0), min(float(oh), y0 + 8.0)], dtype=np.float32)
-        ex_out = self.predict_exemplar(seed_box, threshold=threshold)
+        ex_out = self.predict_exemplar(seed_box, threshold=threshold, max_inst=max_inst)
         ex_out["seed_mask"] = seed_mask
+        ex_out["seed_box"] = seed_box
+        ex_out["seed_iou"] = float(seed_iou)
         ex_out["union_mask"] = np.logical_or(ex_out["union_mask"], seed_mask)
+        if bool(seed_mask.any()):
+            ex_out["present"] = True
         return ex_out

@@ -1,0 +1,286 @@
+{
+  "_protocol": {
+    "benchmark": "LVIS v1 Interactive (300-img Random(42) val2017 subset: 150 rare-containing + 150 non-rare)",
+    "num_images": 300,
+    "clicker": "Deterministic distance-transform InteractiveClicker (1-click multimask best-IoU, 2/3-click stateful mask_input + corrective click, tight GT XYXY box)",
+    "device": "Tesla V100-PCIE-32GB",
+    "amp_dtype": "float16",
+    "postproc": null
+  },
+  "SAM1_ViT_H_641M": {
+    "name": "SAM 1 (ViT-H, 641.1M)",
+    "params_M": 641.09,
+    "instances": 4398,
+    "1pt_mIoU": 62.47,
+    "1pt_BIoU": 60.82,
+    "2pt_mIoU": 73.23,
+    "3pt_mIoU": 78.27,
+    "3pt_BIoU": 76.71,
+    "box_mIoU": 79.74,
+    "box_BIoU": 78.18,
+    "by_frequency": {
+      "rare": {
+        "instances": 255,
+        "1pt_mIoU": 67.23,
+        "1pt_BIoU": 65.16,
+        "2pt_mIoU": 78.13,
+        "3pt_mIoU": 82.28,
+        "3pt_BIoU": 80.41,
+        "box_mIoU": 82.53,
+        "box_BIoU": 80.65
+      },
+      "common": {
+        "instances": 478,
+        "1pt_mIoU": 64.45,
+        "1pt_BIoU": 63.5,
+        "2pt_mIoU": 76.67,
+        "3pt_mIoU": 81.75,
+        "3pt_BIoU": 80.77,
+        "box_mIoU": 82.48,
+        "box_BIoU": 81.47
+      },
+      "frequent": {
+        "instances": 3665,
+        "1pt_mIoU": 61.88,
+        "1pt_BIoU": 60.17,
+        "2pt_mIoU": 72.43,
+        "3pt_mIoU": 77.54,
+        "3pt_BIoU": 75.93,
+        "box_mIoU": 79.19,
+        "box_BIoU": 77.58
+      }
+    },
+    "eval_seconds": 191.1
+  },
+  "SAM3_Teacher_860M": {
+    "name": "SAM 3 Teacher (860.1M)",
+    "params_M": 860.06,
+    "instances": 4398,
+    "1pt_mIoU": 65.35,
+    "1pt_BIoU": 63.69,
+    "2pt_mIoU": 74.12,
+    "3pt_mIoU": 78.3,
+    "3pt_BIoU": 76.94,
+    "box_mIoU": 79.81,
+    "box_BIoU": 78.4,
+    "by_frequency": {
+      "rare": {
+        "instances": 255,
+        "1pt_mIoU": 70.7,
+        "1pt_BIoU": 68.61,
+        "2pt_mIoU": 80.15,
+        "3pt_mIoU": 84.13,
+        "3pt_BIoU": 82.41,
+        "box_mIoU": 83.2,
+        "box_BIoU": 81.49
+      },
+      "common": {
+        "instances": 478,
+        "1pt_mIoU": 70.92,
+        "1pt_BIoU": 69.88,
+        "2pt_mIoU": 77.7,
+        "3pt_mIoU": 81.46,
+        "3pt_BIoU": 80.59,
+        "box_mIoU": 82.53,
+        "box_BIoU": 81.54
+      },
+      "frequent": {
+        "instances": 3665,
+        "1pt_mIoU": 64.25,
+        "1pt_BIoU": 62.54,
+        "2pt_mIoU": 73.23,
+        "3pt_mIoU": 77.48,
+        "3pt_BIoU": 76.08,
+        "box_mIoU": 79.22,
+        "box_BIoU": 77.77
+      }
+    },
+    "eval_seconds": 253.7
+  },
+  "EfficientViT_SAM_L1_48M": {
+    "name": "EfficientViT-SAM-L1 (SAM 1, 47.7M)",
+    "params_M": 47.65,
+    "instances": 4398,
+    "1pt_mIoU": 54.02,
+    "1pt_BIoU": 52.3,
+    "2pt_mIoU": 66.93,
+    "3pt_mIoU": 72.71,
+    "3pt_BIoU": 71.01,
+    "box_mIoU": 79.57,
+    "box_BIoU": 78.07,
+    "by_frequency": {
+      "rare": {
+        "instances": 255,
+        "1pt_mIoU": 61.78,
+        "1pt_BIoU": 59.55,
+        "2pt_mIoU": 72.17,
+        "3pt_mIoU": 78.22,
+        "3pt_BIoU": 76.02,
+        "box_mIoU": 81.84,
+        "box_BIoU": 79.84
+      },
+      "common": {
+        "instances": 478,
+        "1pt_mIoU": 56.12,
+        "1pt_BIoU": 55.18,
+        "2pt_mIoU": 68.11,
+        "3pt_mIoU": 74.78,
+        "3pt_BIoU": 73.71,
+        "box_mIoU": 81.7,
+        "box_BIoU": 80.65
+      },
+      "frequent": {
+        "instances": 3665,
+        "1pt_mIoU": 53.21,
+        "1pt_BIoU": 51.43,
+        "2pt_mIoU": 66.42,
+        "3pt_mIoU": 72.05,
+        "3pt_BIoU": 70.31,
+        "box_mIoU": 79.14,
+        "box_BIoU": 77.62
+      }
+    },
+    "eval_seconds": 136.0
+  },
+  "EfficientViT_SAM3_Ours_136M": {
+    "name": "EfficientViT-SAM3 (Ours, 136.0M)",
+    "ckpt": "sc_r4c_evit1024_unified.pt",
+    "img_size": 1024,
+    "params_M": 135.99,
+    "instances": 4398,
+    "1pt_mIoU": 43.92,
+    "1pt_BIoU": 41.63,
+    "2pt_mIoU": 55.47,
+    "3pt_mIoU": 61.93,
+    "3pt_BIoU": 59.95,
+    "box_mIoU": 64.29,
+    "box_BIoU": 62.26,
+    "by_frequency": {
+      "rare": {
+        "instances": 255,
+        "1pt_mIoU": 51.0,
+        "1pt_BIoU": 48.19,
+        "2pt_mIoU": 64.34,
+        "3pt_mIoU": 69.59,
+        "3pt_BIoU": 66.82,
+        "box_mIoU": 70.06,
+        "box_BIoU": 67.39
+      },
+      "common": {
+        "instances": 478,
+        "1pt_mIoU": 41.04,
+        "1pt_BIoU": 39.6,
+        "2pt_mIoU": 54.56,
+        "3pt_mIoU": 61.61,
+        "3pt_BIoU": 60.32,
+        "box_mIoU": 65.94,
+        "box_BIoU": 64.58
+      },
+      "frequent": {
+        "instances": 3665,
+        "1pt_mIoU": 43.8,
+        "1pt_BIoU": 41.44,
+        "2pt_mIoU": 54.97,
+        "3pt_mIoU": 61.44,
+        "3pt_BIoU": 59.42,
+        "box_mIoU": 63.67,
+        "box_BIoU": 61.61
+      }
+    },
+    "eval_seconds": 42.8
+  },
+  "SAM3Student_113M_HR_Ours": {
+    "name": "SAM3-Student-113M-HR (Ours, 113.4M)",
+    "ckpt": "r7_113m_1024_ta.pt",
+    "img_size": 1024,
+    "params_M": 113.39,
+    "instances": 4398,
+    "1pt_mIoU": 43.91,
+    "1pt_BIoU": 41.62,
+    "2pt_mIoU": 55.46,
+    "3pt_mIoU": 61.93,
+    "3pt_BIoU": 59.95,
+    "box_mIoU": 64.29,
+    "box_BIoU": 62.26,
+    "by_frequency": {
+      "rare": {
+        "instances": 255,
+        "1pt_mIoU": 51.0,
+        "1pt_BIoU": 48.19,
+        "2pt_mIoU": 64.35,
+        "3pt_mIoU": 69.58,
+        "3pt_BIoU": 66.81,
+        "box_mIoU": 70.06,
+        "box_BIoU": 67.39
+      },
+      "common": {
+        "instances": 478,
+        "1pt_mIoU": 41.01,
+        "1pt_BIoU": 39.56,
+        "2pt_mIoU": 54.54,
+        "3pt_mIoU": 61.55,
+        "3pt_BIoU": 60.27,
+        "box_mIoU": 65.94,
+        "box_BIoU": 64.58
+      },
+      "frequent": {
+        "instances": 3665,
+        "1pt_mIoU": 43.79,
+        "1pt_BIoU": 41.44,
+        "2pt_mIoU": 54.96,
+        "3pt_mIoU": 61.45,
+        "3pt_BIoU": 59.43,
+        "box_mIoU": 63.67,
+        "box_BIoU": 61.61
+      }
+    },
+    "eval_seconds": 51.0
+  },
+  "SAM3Student_112M_Ours": {
+    "name": "SAM3-Student-112M (Ours, 112.0M)",
+    "ckpt": "r7_112m_896_ta.pt",
+    "img_size": 896,
+    "params_M": 111.99,
+    "instances": 4398,
+    "1pt_mIoU": 44.53,
+    "1pt_BIoU": 42.02,
+    "2pt_mIoU": 57.22,
+    "3pt_mIoU": 64.12,
+    "3pt_BIoU": 62.0,
+    "box_mIoU": 66.95,
+    "box_BIoU": 64.77,
+    "by_frequency": {
+      "rare": {
+        "instances": 255,
+        "1pt_mIoU": 52.97,
+        "1pt_BIoU": 49.89,
+        "2pt_mIoU": 65.11,
+        "3pt_mIoU": 72.14,
+        "3pt_BIoU": 69.43,
+        "box_mIoU": 71.86,
+        "box_BIoU": 69.25
+      },
+      "common": {
+        "instances": 478,
+        "1pt_mIoU": 44.72,
+        "1pt_BIoU": 43.29,
+        "2pt_mIoU": 57.37,
+        "3pt_mIoU": 64.44,
+        "3pt_BIoU": 63.12,
+        "box_mIoU": 70.58,
+        "box_BIoU": 69.21
+      },
+      "frequent": {
+        "instances": 3665,
+        "1pt_mIoU": 43.92,
+        "1pt_BIoU": 41.31,
+        "2pt_mIoU": 56.65,
+        "3pt_mIoU": 63.52,
+        "3pt_BIoU": 61.34,
+        "box_mIoU": 66.13,
+        "box_BIoU": 63.88
+      }
+    },
+    "eval_seconds": 49.4
+  }
+}

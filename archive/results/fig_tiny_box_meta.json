@@ -1,7 +1,0 @@
-{
-  "bw": 25,
-  "bh": 29,
-  "sam1_iou": 89.2,
-  "ours512_iou": 42.7,
-  "ours_cropzoom_iou": 92.8
-}
