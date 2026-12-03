@@ -1956,6 +1956,15 @@ def fuse_eval_conv_bn(module: nn.Module) -> int:
     return n_fused
 
 
+def _to_mps_optimal_dtypes(module: nn.Module) -> nn.Module:
+    """Store Conv/Linear/Embedding weights in FP16 (3x lower MPS RAM, 0 autocast cache duplication) while keeping Norms FP32."""
+    module.half()
+    for sub in module.modules():
+        if isinstance(sub, (nn.LayerNorm, nn.GroupNorm, nn.modules.batchnorm._BatchNorm)):
+            sub.float()
+    return module
+
+
 class SAM3StudentPredictor:
     """5-mode research predictor for `SAM3StudentModel` on CUDA / MPS / CPU."""
 
@@ -1966,7 +1975,9 @@ class SAM3StudentPredictor:
         is_mps = self._device.type == "mps"
         model = model.eval()
         fuse_eval_conv_bn(model)
-        if not is_cuda:
+        if is_mps:
+            _to_mps_optimal_dtypes(model)
+        elif not is_cuda:
             model = model.float()
         self.model = model.to(self._device).eval()
         self.tokenizer = tokenizer
@@ -2033,7 +2044,8 @@ class SAM3StudentPredictor:
                 ) from exc
         if device is None:
             device = "cuda" if torch.cuda.is_available() else ("mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu")
-        model, _ = load_student_model(ckpt_p, repos_dir=repos_dir, device=device, eval_mode=True)
+        load_dev = "cpu" if str(device) == "mps" else device
+        model, _ = load_student_model(ckpt_p, repos_dir=repos_dir, device=load_dev, eval_mode=True)
         inst = cls(model=model, tokenizer=build_sam3_tokenizer(repos_dir), device=device)
         if img_size is not None and int(img_size) != int(inst.model.img_size):
             inst.set_resolution(int(img_size))

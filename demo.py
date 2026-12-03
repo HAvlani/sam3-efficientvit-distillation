@@ -423,11 +423,26 @@ def launch_gradio(
     cache_ours: dict[str, Any] = {"sig": None, "enc_ms": 0.0}
     cache_cnx: dict[str, Any] = {"sig": None, "enc_ms": 0.0}
     _mps_wake = torch.ones((2048, 2048), device="mps", dtype=torch.float16) if ours.device == "mps" else None
+    _last_active = [0.0]
+    _ours_params = [p for p in ours.model.parameters() if p.numel() > 0] if ours.device == "mps" else []
+    _cnx_params = [p for p in cnx.model.parameters() if p.numel() > 0] if (cnx is not None and ours.device == "mps") else []
+    _l1_params = [p for p in l1.model.parameters() if p.numel() > 0] if (l1 is not None and ours.device == "mps") else []
 
-    def _wake_device() -> None:
-        if _mps_wake is not None:
+    def _prepare_fair_timing(baseline_choice: str) -> None:
+        """Fault in macOS compressed/swapped VM pages & ramp Apple GPU DVFS before timing either model."""
+        if _mps_wake is None:
+            return
+        now = time.monotonic()
+        if (now - _last_active[0]) > 1.0:
+            acc = torch.zeros((), device="mps", dtype=torch.float32)
+            base_ps = _cnx_params if baseline_choice == BASE_CNX else _l1_params
+            for p in _ours_params:
+                acc = acc + p.reshape(-1)[::8192].float().sum()
+            for p in base_ps:
+                acc = acc + p.reshape(-1)[::8192].float().sum()
             for _ in range(12):
                 _ = _mps_wake @ _mps_wake
+            _ = float(acc.item())
             torch.mps.synchronize()
 
     def _ensure_pred(pred: SAM3StudentPredictor, cache: dict[str, Any], rgb: np.ndarray) -> float:
@@ -446,7 +461,7 @@ def launch_gradio(
         if enc_ms > 0.5:
             return f"`{enc_ms + dec_ms:.0f} ms` *(enc {enc_ms:.0f} + {dec_ms:.0f})*"
         if cached_enc_ms > 0.5:
-            return f"`{dec_ms:.0f} ms` *(cached &middot; enc {cached_enc_ms:.0f} ms)*"
+            return f"`{cached_enc_ms + dec_ms:.0f} ms` *({dec_ms:.0f} ms cached &middot; enc {cached_enc_ms:.0f})*"
         return f"`{dec_ms:.0f} ms` *(cached)*"
 
     def _run_sam3_points(pred: SAM3StudentPredictor, cache: dict[str, Any], rgb: np.ndarray, pts_np: np.ndarray, lbl_np: np.ndarray, find_all: bool, color):
@@ -496,19 +511,15 @@ def launch_gradio(
         rej_str = f" · rejected {', '.join(rej)}" if rej else ""
         return vis, f"Found **{len(ms)}**{rej_str} · {_fmt_ms(enc_ms, dec_ms, cache['enc_ms'])}"
 
-    def _run_prompt(rgb: np.ndarray, kind: str, payload: Any, baseline_choice: str):
+    def _run_baseline_only(rgb: np.ndarray, kind: str, payload: Any, baseline_choice: str) -> tuple[np.ndarray, str]:
         if baseline_choice != BASE_CNX and cnx is not None and cnx._state:
             cnx._state.clear()
             cache_cnx["sig"] = None
-        _wake_device()
+        _prepare_fair_timing(baseline_choice)
         if kind in ("point", "find_all"):
             pts, lbls = payload
             pts_np, lbl_np = np.array(pts, dtype=np.float32), np.array(lbls, dtype=np.int64)
-            prompt_vis = draw_click_markers(rgb, pts, lbls)
             find_all = kind == "find_all"
-            v_o, s_o = _run_sam3_points(ours, cache_ours, rgb, pts_np, lbl_np, find_all, PALETTE_RGB[0])
-            cap_o = f"**Ours (136M, 260 MB):** {s_o}"
-
             if baseline_choice == BASE_CNX:
                 if cnx is not None:
                     v_b, s_b = _run_sam3_points(cnx, cache_cnx, rgb, pts_np, lbl_np, find_all, PALETTE_RGB[1])
@@ -526,15 +537,11 @@ def launch_gradio(
                         cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** `{int(m_l1.sum()):,}` px · {_fmt_ms(enc_b, dec_b, l1._last_enc_ms)}"
                 else:
                     v_b, cap_b = rgb.copy(), "**EfficientViT-SAM (SAM-1):** not loaded"
-            return prompt_vis, v_o, v_b, cap_o, cap_b
+            _last_active[0] = time.monotonic()
+            return v_b, cap_b
 
         if kind == "box":
-            box_xyxy = payload
-            box_np = np.array(box_xyxy, dtype=np.float32)
-            prompt_vis = draw_box_outline(rgb, box_xyxy)
-            v_o, s_o = _run_sam3_box(ours, cache_ours, rgb, box_np)
-            cap_o = f"**Ours (136M, 260 MB):** {s_o}"
-
+            box_np = np.array(payload, dtype=np.float32)
             if baseline_choice == BASE_CNX:
                 if cnx is not None:
                     v_b, s_b = _run_sam3_box(cnx, cache_cnx, rgb, box_np)
@@ -549,14 +556,12 @@ def launch_gradio(
                     cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** 1 boxed object only *(no exemplar mode)* · {_fmt_ms(enc_b, dec_b, l1._last_enc_ms)}"
                 else:
                     v_b, cap_b = rgb.copy(), "**EfficientViT-SAM (SAM-1):** not loaded"
-            return prompt_vis, v_o, v_b, cap_o, cap_b
+            _last_active[0] = time.monotonic()
+            return v_b, cap_b
 
-        # text
         prompts = [p.strip() for p in str(payload).split(",") if p.strip()]
         if not prompts:
-            return rgb, rgb, rgb, "**Ours (136M):** Type concepts to find.", ""
-        v_o, s_o = _run_sam3_text(ours, cache_ours, rgb, prompts)
-        cap_o = f"**Ours (136M, 260 MB):** {s_o}"
+            return rgb, ""
         if baseline_choice == BASE_CNX:
             if cnx is not None:
                 v_b, s_b = _run_sam3_text(cnx, cache_cnx, rgb, prompts)
@@ -565,6 +570,42 @@ def launch_gradio(
                 v_b, cap_b = rgb.copy(), "**ConvNeXt-SAM3:** not loaded"
         else:
             v_b, cap_b = rgb.copy(), "**EfficientViT-SAM (SAM-1, 48M):** Cannot accept text prompts"
+        _last_active[0] = time.monotonic()
+        return v_b, cap_b
+
+    def _run_prompt(rgb: np.ndarray, kind: str, payload: Any, baseline_choice: str):
+        if baseline_choice != BASE_CNX and cnx is not None and cnx._state:
+            cnx._state.clear()
+            cache_cnx["sig"] = None
+        _prepare_fair_timing(baseline_choice)
+        if kind in ("point", "find_all"):
+            pts, lbls = payload
+            pts_np, lbl_np = np.array(pts, dtype=np.float32), np.array(lbls, dtype=np.int64)
+            prompt_vis = draw_click_markers(rgb, pts, lbls)
+            find_all = kind == "find_all"
+            v_o, s_o = _run_sam3_points(ours, cache_ours, rgb, pts_np, lbl_np, find_all, PALETTE_RGB[0])
+            cap_o = f"**Ours (136M, 260 MB):** {s_o}"
+            _last_active[0] = time.monotonic()
+            v_b, cap_b = _run_baseline_only(rgb, kind, payload, baseline_choice)
+            return prompt_vis, v_o, v_b, cap_o, cap_b
+
+        if kind == "box":
+            box_xyxy = payload
+            box_np = np.array(box_xyxy, dtype=np.float32)
+            prompt_vis = draw_box_outline(rgb, box_xyxy)
+            v_o, s_o = _run_sam3_box(ours, cache_ours, rgb, box_np)
+            cap_o = f"**Ours (136M, 260 MB):** {s_o}"
+            _last_active[0] = time.monotonic()
+            v_b, cap_b = _run_baseline_only(rgb, kind, payload, baseline_choice)
+            return prompt_vis, v_o, v_b, cap_o, cap_b
+
+        prompts = [p.strip() for p in str(payload).split(",") if p.strip()]
+        if not prompts:
+            return rgb, rgb, rgb, "**Ours (136M):** Type concepts to find.", ""
+        v_o, s_o = _run_sam3_text(ours, cache_ours, rgb, prompts)
+        cap_o = f"**Ours (136M, 260 MB):** {s_o}"
+        _last_active[0] = time.monotonic()
+        v_b, cap_b = _run_baseline_only(rgb, kind, payload, baseline_choice)
         return rgb, v_o, v_b, cap_o, cap_b
 
     # ---- Precompute Scene 1 so page opens already populated ----
@@ -643,9 +684,9 @@ def launch_gradio(
 
     def on_base_change(raw_rgb, last_prompt, base_choice):
         if raw_rgb is None or last_prompt is None:
-            return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
-        p_vis, v_o, v_b, c_o, c_b = _run_prompt(raw_rgb, last_prompt[0], last_prompt[1], base_choice)
-        return p_vis, v_o, v_b, c_o, c_b
+            return gr.update(), gr.update()
+        v_b, c_b = _run_baseline_only(raw_rgb, last_prompt[0], last_prompt[1], base_choice)
+        return v_b, c_b
 
     def on_text_submit(raw_rgb, shown_rgb, query, base_choice):
         rgb = raw_rgb if raw_rgb is not None else shown_rgb
@@ -781,7 +822,7 @@ def launch_gradio(
         base_radio.input(
             on_base_change,
             [raw_st, last_st, base_radio],
-            [in_img, out_ours, out_base, cap_ours, cap_base],
+            [out_base, cap_base],
         )
         clear_btn.click(
             on_clear,
