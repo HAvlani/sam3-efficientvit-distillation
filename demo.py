@@ -11,6 +11,7 @@ Usage:
   python demo.py --showcase --out docs/figs/fig_demo_showcase.png  # Export 2x3 comparative card
 """
 import argparse
+import gc
 import os
 import sys
 import time
@@ -207,6 +208,7 @@ class EfficientViTSamL1Baseline:
         ).to(device).eval()
         self.pred = EfficientViTSamPredictor(self.model)
         self._img_id = None
+        self._last_enc_ms = 0.0
 
     def ensure_image(self, rgb: np.ndarray) -> float:
         sig = _img_sig(rgb)
@@ -216,7 +218,8 @@ class EfficientViTSamL1Baseline:
             self.pred.set_image(rgb)
             sync_device(self.device)
             self._img_id = sig
-            return 1000.0 * (time.perf_counter() - t0)
+            self._last_enc_ms = 1000.0 * (time.perf_counter() - t0)
+            return self._last_enc_ms
         return 0.0
 
     @torch.inference_mode()
@@ -252,25 +255,31 @@ def _prewarm_models(
     l1: EfficientViTSamL1Baseline | None,
     cnx: SAM3StudentPredictor | None,
 ) -> None:
-    """Warm up MPS/CUDA shaders across all modes so live user timings never include shader compilation."""
+    """Warm up MPS/CUDA shaders across all modes and text batch sizes (1..4) so timings exclude shader compilation."""
     rgb = load_example_rgb("street_multiconcept.jpg")
     pt = np.array([[200.0, 300.0]], dtype=np.float32)
     lb = np.array([1], dtype=np.int64)
     bx = np.array([100.0, 150.0, 260.0, 320.0], dtype=np.float32)
-    for pred in (ours, cnx):
+    warm_prompts = ["bicycle", "car", "traffic light", "umbrella"]
+    if l1 is not None:
+        l1.ensure_image(rgb)
+        _ = l1.predict_points(pt, lb)
+        _ = l1.predict_box(bx)
+        l1._img_id = None
+        sync_device(l1.device)
+    for pred in (cnx, ours):
         if pred is None:
             continue
         pred.set_image(rgb)
         _ = pred.predict_points(pt, lb, multimask_output=True)
         _ = pred.predict_box(bx)
-        _ = pred.predict_text(["car", "bicycle"], threshold=DEFAULT_THRESHOLD)
         _ = pred.predict_exemplar(bx, threshold=DEFAULT_THRESHOLD)
+        for k in (1, 2, 3, 4):
+            _ = pred.predict_text(warm_prompts[:k], threshold=DEFAULT_THRESHOLD)
+        pred.clear_text_cache()
+        if pred is cnx:
+            pred._state.clear()
         sync_device(pred.device)
-    if l1 is not None:
-        l1.ensure_image(rgb)
-        _ = l1.predict_points(pt, lb)
-        _ = l1.predict_box(bx)
-        sync_device(l1.device)
 
 
 def run_self_test(
@@ -411,8 +420,15 @@ def launch_gradio(
     import gradio as gr
 
     _prewarm_models(ours, l1, cnx)
-    cache_ours: dict[str, Any] = {"sig": None}
-    cache_cnx: dict[str, Any] = {"sig": None}
+    cache_ours: dict[str, Any] = {"sig": None, "enc_ms": 0.0}
+    cache_cnx: dict[str, Any] = {"sig": None, "enc_ms": 0.0}
+    _mps_wake = torch.ones((2048, 2048), device="mps", dtype=torch.float16) if ours.device == "mps" else None
+
+    def _wake_device() -> None:
+        if _mps_wake is not None:
+            for _ in range(12):
+                _ = _mps_wake @ _mps_wake
+            torch.mps.synchronize()
 
     def _ensure_pred(pred: SAM3StudentPredictor, cache: dict[str, Any], rgb: np.ndarray) -> float:
         sig = _img_sig(rgb)
@@ -422,12 +438,15 @@ def launch_gradio(
             pred.set_image(rgb)
             sync_device(pred.device)
             cache["sig"] = sig
-            return 1000.0 * (time.perf_counter() - t0)
+            cache["enc_ms"] = 1000.0 * (time.perf_counter() - t0)
+            return cache["enc_ms"]
         return 0.0
 
-    def _fmt_ms(enc_ms: float, dec_ms: float) -> str:
+    def _fmt_ms(enc_ms: float, dec_ms: float, cached_enc_ms: float = 0.0) -> str:
         if enc_ms > 0.5:
             return f"`{enc_ms + dec_ms:.0f} ms` *(enc {enc_ms:.0f} + {dec_ms:.0f})*"
+        if cached_enc_ms > 0.5:
+            return f"`{dec_ms:.0f} ms` *(cached &middot; enc {cached_enc_ms:.0f} ms)*"
         return f"`{dec_ms:.0f} ms` *(cached)*"
 
     def _run_sam3_points(pred: SAM3StudentPredictor, cache: dict[str, Any], rgb: np.ndarray, pts_np: np.ndarray, lbl_np: np.ndarray, find_all: bool, color):
@@ -440,14 +459,14 @@ def launch_gradio(
             dec_ms = 1000.0 * (time.perf_counter() - t0)
             n = len(cfa["masks"])
             vis = overlay_instances(rgb, cfa["masks"], cfa["boxes"], cfa["scores"], draw_boxes=False) if n else rgb.copy()
-            return vis, f"Found **{n} matching objects** · {_fmt_ms(enc_ms, dec_ms)}"
+            return vis, f"Found **{n} matching objects** · {_fmt_ms(enc_ms, dec_ms, cache['enc_ms'])}"
         lr = None
         for step in range(len(pts_np)):
             mm = step == 0
             m, _, lr = pred.predict_points(pts_np[: step + 1], lbl_np[: step + 1], mask_input=lr, multimask_output=mm)
         sync_device(pred.device)
         dec_ms = 1000.0 * (time.perf_counter() - t0)
-        return overlay_mask(rgb, m, color), f"`{int(m.sum()):,}` px segmented · {_fmt_ms(enc_ms, dec_ms)}"
+        return overlay_mask(rgb, m, color), f"`{int(m.sum()):,}` px segmented · {_fmt_ms(enc_ms, dec_ms, cache['enc_ms'])}"
 
     def _run_sam3_box(pred: SAM3StudentPredictor, cache: dict[str, Any], rgb: np.ndarray, box_np: np.ndarray):
         enc_ms = _ensure_pred(pred, cache, rgb)
@@ -458,7 +477,7 @@ def launch_gradio(
         dec_ms = 1000.0 * (time.perf_counter() - t0)
         n = len(ex["masks"])
         vis = overlay_instances(rgb, ex["masks"], ex["boxes"], ex["scores"], draw_boxes=True) if n else rgb.copy()
-        return vis, f"Found **{n} matching objects** · {_fmt_ms(enc_ms, dec_ms)}"
+        return vis, f"Found **{n} matching objects** · {_fmt_ms(enc_ms, dec_ms, cache['enc_ms'])}"
 
     def _run_sam3_text(pred: SAM3StudentPredictor, cache: dict[str, Any], rgb: np.ndarray, prompts: list[str]):
         enc_ms = _ensure_pred(pred, cache, rgb)
@@ -475,9 +494,13 @@ def launch_gradio(
         vis = overlay_instances(rgb, np.stack(ms), np.stack(bs), np.array(ss), labels=ls, draw_boxes=True) if ms else rgb.copy()
         rej = [f"'{p}' ({outs[p]['presence_score']:.2f})" for p in prompts if not outs[p]["present"]]
         rej_str = f" · rejected {', '.join(rej)}" if rej else ""
-        return vis, f"Found **{len(ms)}**{rej_str} · {_fmt_ms(enc_ms, dec_ms)}"
+        return vis, f"Found **{len(ms)}**{rej_str} · {_fmt_ms(enc_ms, dec_ms, cache['enc_ms'])}"
 
     def _run_prompt(rgb: np.ndarray, kind: str, payload: Any, baseline_choice: str):
+        if baseline_choice != BASE_CNX and cnx is not None and cnx._state:
+            cnx._state.clear()
+            cache_cnx["sig"] = None
+        _wake_device()
         if kind in ("point", "find_all"):
             pts, lbls = payload
             pts_np, lbl_np = np.array(pts, dtype=np.float32), np.array(lbls, dtype=np.int64)
@@ -498,9 +521,9 @@ def launch_gradio(
                     m_l1, dec_b = l1.predict_points(pts_np, lbl_np)
                     v_b = overlay_mask(rgb, m_l1, PALETTE_RGB[1])
                     if find_all:
-                        cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** 1 object only *(no Find-All)* · {_fmt_ms(enc_b, dec_b)}"
+                        cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** 1 object only *(no Find-All)* · {_fmt_ms(enc_b, dec_b, l1._last_enc_ms)}"
                     else:
-                        cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** `{int(m_l1.sum()):,}` px · {_fmt_ms(enc_b, dec_b)}"
+                        cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** `{int(m_l1.sum()):,}` px · {_fmt_ms(enc_b, dec_b, l1._last_enc_ms)}"
                 else:
                     v_b, cap_b = rgb.copy(), "**EfficientViT-SAM (SAM-1):** not loaded"
             return prompt_vis, v_o, v_b, cap_o, cap_b
@@ -523,7 +546,7 @@ def launch_gradio(
                     enc_b = l1.ensure_image(rgb)
                     m_l1, dec_b = l1.predict_box(box_np)
                     v_b = overlay_mask(rgb, m_l1, PALETTE_RGB[1])
-                    cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** 1 boxed object only *(no exemplar mode)* · {_fmt_ms(enc_b, dec_b)}"
+                    cap_b = f"**EfficientViT-SAM (SAM-1, 48M):** 1 boxed object only *(no exemplar mode)* · {_fmt_ms(enc_b, dec_b, l1._last_enc_ms)}"
                 else:
                     v_b, cap_b = rgb.copy(), "**EfficientViT-SAM (SAM-1):** not loaded"
             return prompt_vis, v_o, v_b, cap_o, cap_b
@@ -787,6 +810,7 @@ def main() -> None:
     parser.add_argument("--repos_dir", type=str, default=str(ROOT_DIR / "repos"))
     parser.add_argument("--device", type=str, default=None, help="cuda, mps, or cpu (auto-detected if omitted)")
     parser.add_argument("--img_size", type=int, default=896, help="Inference resolution for Ours (896 matched to ConvNeXt, or 1024)")
+    parser.add_argument("--fast", action="store_true", help="Use compact 112M 896^2 checkpoint (checkpoints/efficientvit_sam3_112m.pt)")
     parser.add_argument("--no-baselines", action="store_true", help="Load only EfficientViT-SAM3")
     parser.add_argument("--self-test", action="store_true", help="Run automated verification & exit")
     parser.add_argument("--showcase", action="store_true", help="Export 2x3 comparative showcase card & exit")
@@ -795,21 +819,25 @@ def main() -> None:
     parser.add_argument("--share", action="store_true")
     args = parser.parse_args()
 
-    ours = SAM3StudentPredictor.from_pretrained(args.ckpt, repos_dir=args.repos_dir, device=args.device, img_size=args.img_size)
+    ckpt_path = str(ROOT_DIR / "checkpoints" / "efficientvit_sam3_112m.pt") if args.fast else args.ckpt
+    target_dev = args.device or (
+        "cuda" if torch.cuda.is_available() else ("mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu")
+    )
     l1: EfficientViTSamL1Baseline | None = None
     cnx: SAM3StudentPredictor | None = None
     if not args.no_baselines:
         try:
-            l1 = EfficientViTSamL1Baseline(Path(args.l1_ckpt), Path(args.repos_dir), ours.device)
+            l1 = EfficientViTSamL1Baseline(Path(args.l1_ckpt), Path(args.repos_dir), target_dev)
         except Exception as exc:
             print(f"[Warning] Skipping EfficientViT-SAM-L1 baseline: {exc}", flush=True)
         if Path(args.cnx_ckpt).exists():
             try:
                 cnx = SAM3StudentPredictor.from_pretrained(
-                    args.cnx_ckpt, repos_dir=args.repos_dir, device=ours.device, auto_download=False
+                    args.cnx_ckpt, repos_dir=args.repos_dir, device=target_dev, auto_download=False
                 )
             except Exception as exc:
                 print(f"[Warning] Skipping ConvNeXt-SAM3 baseline: {exc}", flush=True)
+    ours = SAM3StudentPredictor.from_pretrained(ckpt_path, repos_dir=args.repos_dir, device=target_dev, img_size=args.img_size)
 
     if args.self_test:
         run_self_test(ours, l1, cnx)

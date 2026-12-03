@@ -2789,14 +2789,20 @@ def score_and_select_teacher_grounding(
     n_sel = len(sel_phrases_all)
     t_fused = enc_hs_t[: t_h * t_w].permute(1, 2, 0).reshape(n_sel, -1, t_h, t_w)
 
+    slf_b, slm_b = (
+        collate_text_cache(list(zip(slf_parts, slm_parts)))
+        if (has_slf and slf_parts)
+        else (None, None)
+    )
+
     return {
         "flat_phrases": sel_phrases_all,
         "flat_img_ids": sel_img_ids_all,
         "joint_t_max_list": sel_jmax_all,
         "joint_t_arg_list": sel_jarg_all,
         "img_ids_t": torch.tensor(sel_img_ids_all, dtype=torch.long, device=device),
-        "slf_b": _cat(slf_parts, dim=1) if (has_slf and slf_parts) else None,
-        "slm_b": _cat(slm_parts, dim=0) if (has_slf and slm_parts) else None,
+        "slf_b": slf_b,
+        "slm_b": slm_b,
         "z_pres_t": _cat(z_pres_parts, dim=0),
         "z_cond_t": _cat(z_cond_parts, dim=0),
         "bx_t": _cat(bx_parts, dim=0),

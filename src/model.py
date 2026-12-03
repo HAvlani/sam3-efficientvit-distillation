@@ -212,6 +212,31 @@ def _patch_sam3_device_portability() -> None:
         torch.backends.cuda.enable_math_sdp(True)
         torch.backends.cuda.enable_mem_efficient_sdp(True)
 
+    try:
+        from efficientvit.models.nn.ops import LiteMLA
+
+        if not getattr(LiteMLA, "_mps_fp32_patched", False):
+            LiteMLA._orig_relu_linear_att = LiteMLA.relu_linear_att
+            LiteMLA._orig_relu_quadratic_att = LiteMLA.relu_quadratic_att
+
+            def _portable_relu_linear_att(self, qkv: torch.Tensor) -> torch.Tensor:
+                if qkv.device.type == "mps":
+                    with torch.autocast(device_type="mps", enabled=False):
+                        return LiteMLA._orig_relu_linear_att(self, qkv.float())
+                return LiteMLA._orig_relu_linear_att(self, qkv)
+
+            def _portable_relu_quadratic_att(self, qkv: torch.Tensor) -> torch.Tensor:
+                if qkv.device.type == "mps":
+                    with torch.autocast(device_type="mps", enabled=False):
+                        return LiteMLA._orig_relu_quadratic_att(self, qkv.float()).to(dtype=qkv.dtype)
+                return LiteMLA._orig_relu_quadratic_att(self, qkv)
+
+            LiteMLA.relu_linear_att = _portable_relu_linear_att
+            LiteMLA.relu_quadratic_att = _portable_relu_quadratic_att
+            LiteMLA._mps_fp32_patched = True
+    except ImportError:
+        pass
+
     if not getattr(PositionEmbeddingRandom, "_dtype_safe_patched", False):
         def _dtype_safe_pe_encoding(self, coords: torch.Tensor) -> torch.Tensor:
             coords = 2 * coords - 1
@@ -228,7 +253,7 @@ def _patch_sam3_device_portability() -> None:
         SequenceGeometryEncoder._orig_encode_points = SequenceGeometryEncoder._encode_points
 
         def _portable_encode_points(self, points, points_mask, points_labels, img_feats):
-            if points.numel() > 0 and img_feats is not None and img_feats.dtype != points.dtype:
+            if img_feats is not None and img_feats.dtype != points.dtype:
                 points = points.to(dtype=img_feats.dtype)
             return SequenceGeometryEncoder._orig_encode_points(self, points, points_mask, points_labels, img_feats)
 
@@ -1029,11 +1054,7 @@ class VisionTrunk(nn.Module):
         if x.is_cuda and x.ndim == 4:
             x = x.contiguous(memory_format=torch.channels_last)
         if self.backbone_name == "efficientvit_l1":
-            if x.device.type == "mps":
-                with torch.autocast(device_type="mps", enabled=False):
-                    bb = self.body(x.float())
-            else:
-                bb = self.body(x)
+            bb = self.body(x)
             return {
                 "s0": bb["stage0"],
                 "s1": bb["stage1"],
@@ -1916,6 +1937,25 @@ DEFAULT_RELEASE_CKPT_URL = (
 )
 
 
+def fuse_eval_conv_bn(module: nn.Module) -> int:
+    """Algebraically fuse eval-mode `ConvLayer` (`Conv2d + BatchNorm2d`) pairs for zero-overhead inference."""
+    try:
+        from efficientvit.models.nn.ops import ConvLayer
+    except ImportError:
+        return 0
+    n_fused = 0
+    for sub in module.modules():
+        if (
+            isinstance(sub, ConvLayer)
+            and isinstance(getattr(sub, "conv", None), nn.Conv2d)
+            and isinstance(getattr(sub, "norm", None), nn.BatchNorm2d)
+        ):
+            sub.conv = torch.nn.utils.fuse_conv_bn_eval(sub.conv.eval(), sub.norm.eval())
+            sub.norm = None
+            n_fused += 1
+    return n_fused
+
+
 class SAM3StudentPredictor:
     """5-mode research predictor for `SAM3StudentModel` on CUDA / MPS / CPU."""
 
@@ -1924,6 +1964,8 @@ class SAM3StudentPredictor:
         self.device = str(device)
         is_cuda = self._device.type == "cuda"
         is_mps = self._device.type == "mps"
+        model = model.eval()
+        fuse_eval_conv_bn(model)
         if not is_cuda:
             model = model.float()
         self.model = model.to(self._device).eval()

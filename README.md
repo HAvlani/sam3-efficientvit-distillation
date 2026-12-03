@@ -1,6 +1,6 @@
 # Distilling SAM 3 into EfficientViT-SAM3
 
-This project distills [SAM 3](https://arxiv.org/abs/2511.16719) (860.1M parameters, 3.29 GB, CUDA-only) into a single 136.0M-parameter student (260 MB in BF16) using only unlabeled images and SAM 3's own predictions, with zero human masks, captions, or class labels. The student supports all five image-level SAM 3 prompt modes: clicks, boxes, open-vocabulary text, 1-box visual exemplars, and 1-Click Find-All. On a single Tesla V100 in FP16, it is 6.3x smaller in parameters, 12.6x smaller on disk, 9.9x faster for interactive prompts (29.3 ms vs. 290.1 ms), and 4.6x faster for open-vocabulary text prompts (75.7 ms vs. 348.8 ms), using 4.8x less peak GPU memory (1,123 MB vs. 5,405 MB) while running cleanly on CUDA, Apple Silicon (MPS), and CPU.
+This project distills [SAM 3](https://arxiv.org/abs/2511.16719) (860.1M parameters, 3.29 GB, CUDA-only) into a unified, portable student family — **`EfficientViT-SAM3-136M`** (`260 MB` BF16, `1024x1024`) and **`EfficientViT-SAM3-112M`** (`214 MB` BF16, `896x896`) — using only unlabeled images and SAM 3's own predictions, with zero human masks, captions, or class labels. Both models support all five image-level SAM 3 prompt modes: clicks, boxes, open-vocabulary text, 1-box visual exemplars, and 1-Click Find-All. On a single Tesla V100 in FP16, `136M` is **6.3x smaller**, **10.0x faster** for interactive prompts (`28.9 ms` vs. `289.1 ms`), and **4.6x faster** for text (`75.2 ms` vs. `344.7 ms`), while `112M` reaches **11.9x faster** clicks (`24.3 ms`), **6.9x faster** 1-prompt text (`49.7 ms`), and **1.9x faster** 4-prompt text than external `EfficientSAM3 (EV-M)` (`82.7 ms` vs. `157.4 ms`) while running cleanly on CUDA, Apple Silicon (MPS), and CPU.
 
 ---
 
@@ -45,33 +45,35 @@ All models are evaluated raw (zero post-processing heuristics) on identical held
 
 ### A. Representative Multi-Modal & Interactive Benchmarks
 
-| Held-Out Benchmark | SAM 1 (641M) | SAM 3 Teacher (860M) | EfficientViT-SAM-L1 (SAM 1, 48M) | ConvNeXt-SAM3 (186M) | Single-Dec SAM3 (138M) | **EfficientViT-SAM3 (Ours, 136M)** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Supported Prompt Modes | Clicks/Box | All 5 | Clicks/Box | All 5 | All 5 | **All 5** |
-| Human Training Labels | SA-1B | SA-Co+COCO | SA-1B | 0 | 0 | **0 (Label-Free)** |
-| COCO Interactive (1c / 3c / Box mIoU) | 59.1 / 78.2 / 78.3 | 67.1 / 80.8 / 79.6 | 56.8 / 74.1 / 78.9 | 52.6 / 71.0 / 71.5 | 58.3 / 73.2 / 72.9 | **58.8 / 72.7 / 72.3** |
-| HQSeg-44K Fine-Boundary (1c / 3c / 3c BIoU) | 53.4 / 83.2 / 75.2 | 56.4 / 84.7 / 77.2 | 58.2 / 79.5 / 70.8 | 51.8 / 74.0 / 61.2 | 60.1 / 81.1 / 70.7 | **56.0 / 81.2 / 71.4** |
-| COCO Open-Vocab Concept (det AP / seg AP) | — | 59.0 / 50.5 | — | 20.0 / 18.2 | 26.1 / 22.8 | **32.4 / 27.9** |
-| SA-Co/Gold Open-Vocab (11,677 Pairs, Macro cgF1) | — | 52.7 | — | 15.6 | 16.6 | **18.0** |
-| LVIS Long-Tail Open-Vocab (Overall / Freq mIoU) | — | 63.2 / 66.0 | — | 32.1 / 34.6 | 30.6 / 32.9 | **33.6 / 36.7** |
-| RefCOCO Referring Mask (mIoU / Pr@50) | — | 59.8 / 65.6 | — | 52.0 / 56.6 | 51.7 / 56.6 | **55.7 / 61.6** |
-| 1-Box Visual Exemplar (Union / Non-Seed mIoU) | — | 74.8 / 54.0 | — | 65.2 / 32.1 | 66.2 / 41.4 | **61.8 / 41.2** |
-| 1-Click Find-All (Union / Non-Seed mIoU) | — | 69.5 / 47.5 | — | 54.1 / 29.3 | 57.3 / 39.1 | **56.2 / 37.6** |
+| Held-Out Benchmark | SAM 1 (641M) | SAM 3 Teacher (860M) | EfficientViT-SAM-L1 (48M) | EfficientSAM3 EV-M (97M*) | ConvNeXt-SAM3 (186M) | **Ours 112M (`896²`)** | **Ours 136M (`1024²`)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Supported Prompt Modes | Clicks/Box | All 5 | Clicks/Box | Concept Only (No Clicks) | All 5 | **All 5** | **All 5** |
+| Human Training Labels | SA-1B | SA-Co+COCO | SA-1B | 5% SA-1B + SACap | 0 | **0 (Label-Free)** | **0 (Label-Free)** |
+| COCO Interactive (1c / 3c / Box mIoU) | 59.1 / 78.2 / 78.3 | 67.1 / 80.8 / 79.6 | 56.8 / 74.1 / 78.9 | Unsupported | 52.6 / 71.0 / 71.5 | **58.3 / 73.3 / 73.1** | **60.3 / 74.2 / 73.4** |
+| HQSeg-44K Fine-Boundary (1c / 3c / 3c BIoU) | 53.4 / 83.2 / 75.2 | 56.4 / 84.7 / 77.2 | 58.2 / 79.5 / 70.8 | Unsupported | 51.8 / 74.0 / 61.2 | **55.4 / 80.8 / 70.4** | **56.1 / 81.5 / 71.9** |
+| COCO Open-Vocab Concept (det AP / seg AP) | — | 59.0 / 50.5 | — | 12.7 / 10.7 | 20.0 / 18.2 | **26.3 / 22.4** | **32.4 / 28.0** |
+| SA-Co/Gold Open-Vocab (11,677 Pairs, Cal. cgF1) | — | 52.7 | — | 15.9 | 15.6 | **14.9** | **18.1** |
+| LVIS Long-Tail Open-Vocab (Overall / Rare mIoU) | — | 63.2 / 53.5 | — | 22.7 / 15.1 | 32.1 / 16.5 | **30.6 / 17.7** | **33.6 / 15.7** |
+| RefCOCO Referring Mask (mIoU / Pr@50) | — | 59.8 / 65.6 | — | 60.1 / 70.0 | 52.0 / 56.6 | **49.9 / 55.4** | **55.4 / 61.4** |
+| 1-Box Visual Exemplar (Union / Non-Seed mIoU) | — | 74.8 / 54.0 | — | 61.1 / 12.4 | 65.2 / 32.1 | **61.6 / 30.2** | **61.8 / 41.6** |
+| 1-Click Find-All (Union / Non-Seed mIoU) | — | 69.5 / 47.5 | — | Unsupported | 54.1 / 29.3 | **56.3 / 28.4** | **56.2 / 37.8** |
 
-*For broader context, `EfficientSAM3` (~89-95M) uses supervised Stage-3 fine-tuning on labeled SA-Co and SA-1B datasets, while `SAM3-LiteText` compresses only the text encoder (42.5M to 123.8M MobileCLIP) and keeps SAM 3's 462M vision encoder.*
+*\*`EfficientSAM3 (EV-M)` (`efficientsam3_efficientvit.pt`, `447 MB` FP32) has `97.44M` actual parameters (`89.2M` paper sum omits its `8.22M` `geometry_encoder`), omits the interactive `sam_mask_decoder` (`enable_inst_interactivity=False`), and uses supervised Stage-3 fine-tuning on labeled SA-1B + SACap (`results/eval_external_efficientsam3.json`). `SAM3-LiteText` compresses only the text encoder (42.5M–123.8M MobileCLIP) and retains SAM 3's 462M ViT-H vision encoder.*
 
 ### B. Single-Hardware Speed & Memory Comparison (Tesla V100-PCIE-32GB, FP16, Batch=1)
 
-Every model below is timed on the exact same `Tesla V100-PCIE-32GB` GPU (`FP16`, `B=1`, 10 warmup + 30 synchronized runs) with isolated peak VRAM measurement (`torch.cuda.reset_peak_memory_stats()` per model, `results/bench_equal_v100_all6.json`).
+Every model below is timed on the exact same `Tesla V100-PCIE-32GB` GPU (`FP16`, `B=1`, 10 warmup + 30 synchronized runs) with isolated peak VRAM measurement (`results/bench_equal_v100_fast.json`, `results/eval_external_efficientsam3.json`).
 
-| Model | Params | Weights | Peak VRAM (V100) | Vision Enc | Interactive (1-Click) | Concept (Text) | Multi-Object Mask (K=1 / 10 / 50 / 100) |
+| Model | Params | Ckpt Size | Peak VRAM (V100) | Interactive (1-Click) | Concept (1-Prompt) | Concept (4-Prompt) | Multi-Object Mask (K=1 / 10 / 50 / 100) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| SAM 1 (ViT-H, 1024x1024) | 641.1M | 2,446 MB | 5,374 MB | 186.4 ms | 190.9 ms | — | — |
-| SAM 3 Teacher (1008x1008) | 860.1M | 3,290 MB | 5,405 MB | 286.3 ms | 290.1 ms | 348.8 ms | 11.8 / 11.8 / 11.8 / 11.8 ms (O(1)) |
-| EfficientViT-SAM-L1 (512x512) | 47.7M | 182 MB | 346 MB | 9.7 ms | 14.3 ms | — | — |
-| ConvNeXt-SAM3 (896x896) | 186.0M | 356 MB | 1,339 MB | 25.8 / 29.2 ms | 29.7 ms | 66.8 ms | 5.3 / 5.2 / 5.3 / 5.2 ms (O(1)) |
-| Single-Dec SAM3 (896x896) | 138.1M | 264 MB | 1,548 MB | 19.5 ms | 23.4 ms | 63.9 ms (125.1 @ K=100) | 4.4 / 8.1 / 32.6 / 65.7 ms (O(K)) |
-| **EfficientViT-SAM3 (Ours, 1024x1024)** | **136.0M** | **260 MB** | **1,123 MB** | **25.3 / 31.0 ms** | **29.3 ms (9.9x)** | **75.7 ms (4.6x)** | **6.6 / 6.6 / 6.6 / 6.6 ms (O(1))** |
+| SAM 1 (ViT-H, 1024x1024) | 641.1M | 2,446 MB | 5,374 MB | 188.6 ms | — | — | — |
+| SAM 3 Teacher (1008x1008) | 860.1M | 3,290 MB | 5,405 MB | 289.1 ms | 344.7 ms | — | 11.8 / 11.7 / 11.8 / 11.8 ms (O(1)) |
+| EfficientViT-SAM-L1 (512x512) | 47.7M | 182 MB | 346 MB | 13.3 ms | — | — | — |
+| EfficientSAM3 EV-M (1008x1008) | 97.4M | 447 MB | 1,111 MB | Unsupported | 71.0 ms | 157.4 ms | 8.4 / 8.4 / 8.4 / 8.4 ms (O(1)) |
+| ConvNeXt-SAM3 (896x896) | 186.0M | 356 MB | 1,797 MB | 29.3 ms | 64.5 ms | 98.4 ms | 5.1 / 5.1 / 5.1 / 5.1 ms (O(1)) |
+| Single-Dec SAM3 (896x896) | 138.1M | 264 MB | 1,548 MB | 23.3 ms | 61.6 ms (123.4 @ K=100) | — | 4.2 / 8.0 / 32.7 / 65.9 ms (O(K)) |
+| **EfficientViT-SAM3-112M (Ours, 896x896)** | **112.0M** | **214 MB** | **1,478 MB** | **24.3 ms (11.9x)** | **49.7 ms (6.9x)** | **82.7 ms** | **5.1 / 5.1 / 5.1 / 5.1 ms (O(1))** |
+| **EfficientViT-SAM3-136M (Ours, 1024x1024)** | **136.0M** | **260 MB** | **1,617 MB** | **28.9 ms (10.0x)** | **75.2 ms (4.6x)** | **123.4 ms** | **6.4 / 6.4 / 6.4 / 6.4 ms (O(1))** |
 
 ---
 
@@ -103,7 +105,7 @@ import sys
 sys.path.insert(0, "src")
 from model import SAM3StudentPredictor
 
-pred = SAM3StudentPredictor.from_pretrained("checkpoints/r7_int_1024.pt")
+pred = SAM3StudentPredictor.from_pretrained("checkpoints/efficientvit_sam3_136m.pt")
 pred.set_image(rgb_image)
 
 mask_pt, iou, low_res = pred.predict_points(pts, lbls)                   # 1/2/3-Click
@@ -121,6 +123,9 @@ python src/train.py --build_teacher_cache --teacher_cache_dir data/sam3_tcache
 python src/train.py --phase pyramid     --img_size 1024 --teacher_cache_dir data/sam3_tcache --out_ckpt checkpoints/p1.pt
 python src/train.py --phase grounding   --init_ckpt checkpoints/p1.pt --tune_readout --teacher_cache_dir data/sam3_tcache --out_ckpt checkpoints/p2.pt
 python src/train.py --phase interactive --init_ckpt checkpoints/p2.pt --max_proposals 3 --teacher_cache_dir data/sam3_tcache --out_ckpt checkpoints/final.pt
+
+# Launch live interactive 5-mode demo (CUDA / Apple Silicon MPS / CPU)
+python demo.py                 # 136M flagship @ 896^2 (or --fast for 112M speed tier)
 
 # Protocol-matched raw evaluation (zero post-processing heuristics)
 python src/eval.py --mode full --ckpt checkpoints/final.pt --out_json results/eval_full_final.json
