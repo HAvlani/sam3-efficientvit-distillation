@@ -4817,7 +4817,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--phase", type=str, default="", choices=("", "pyramid", "grounding", "interactive", "text_align"))
     parser.add_argument("--backbone", type=str, default="efficientvit_l1", choices=("efficientvit_l1", "convnext_base_w"))
-    parser.add_argument("--neck_variant", type=str, default="dual", choices=("dual", "shared_lite", "shared_global"))
+    parser.add_argument("--neck_variant", type=str, default="dual", choices=("dual", "shared_lite", "shared_global", "dual_global"))
     parser.add_argument("--img_size", type=int, default=896)
     parser.add_argument("--num_enc_layers", type=int, default=6, help="DETR encoder layer count when building from scratch (default 6; 3, 4, or 5 for compact/turbo variants)")
     parser.add_argument("--num_dec_layers", type=int, default=6, help="DETR decoder layer count when building from scratch (default 6; 3 or 4 for compact/turbo variants)")

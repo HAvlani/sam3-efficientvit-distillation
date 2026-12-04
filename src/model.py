@@ -48,7 +48,7 @@ BACKBONE_CHANNELS: dict[str, tuple[int, int, int, int, int]] = {
     "convnext_base_w": (0, 128, 256, 512, 1024),
 }
 
-NECK_VARIANTS: tuple[str, ...] = ("dual", "shared_lite", "shared_global")
+NECK_VARIANTS: tuple[str, ...] = ("dual", "shared_lite", "shared_global", "dual_global")
 VISUAL_PROMPT_TOKENS: tuple[int, int, int] = (49406, 7195, 49407)
 
 
@@ -1442,7 +1442,16 @@ class PyramidNeck(nn.Module):
             self.norm_p2 = nn.GroupNorm(24, mid_dim)
             self.out_p2 = nn.Conv2d(mid_dim, d_model, kernel_size=1, bias=True)
 
-        if variant == "dual":
+        if variant == "dual_global":
+            self.p2_global: nn.Module | None = SpatialReductionAttention(
+                d_model, num_heads=8, kv_heads=4, pool_size=16, num_groups=16
+            )
+            nn.init.zeros_(self.p2_global.out_proj.weight)
+            nn.init.zeros_(self.p2_global.out_proj.bias)
+        else:
+            self.p2_global = None
+
+        if variant in ("dual", "dual_global"):
             self.cfpn1_lat = nn.Conv2d(c2, d_model, 1, bias=False)
             self.cfpn1_top = nn.Conv2d(p2_dim, d_model, 1, bias=False)
             self.cfpn1_norm = nn.GroupNorm(16, d_model)
@@ -1462,7 +1471,7 @@ class PyramidNeck(nn.Module):
         self.lat_s1 = nn.Conv2d(c2, d_model, 1, bias=False)
         self.top_p1: nn.Module = nn.Identity() if variant == "shared_global" else nn.Conv2d(p2_dim, d_model, 1, bias=False)
         self.norm_p1 = nn.GroupNorm(16, d_model)
-        if variant == "dual":
+        if variant in ("dual", "dual_global"):
             self.hr1 = nn.Sequential(
                 nn.Conv2d(d_model, 64, 3, padding=1, bias=False), nn.GroupNorm(16, 64),
                 nn.GELU(), nn.Conv2d(64, 64, 1, bias=True),
@@ -1470,7 +1479,7 @@ class PyramidNeck(nn.Module):
         self.lat_s0 = nn.Conv2d(c1, 128, 1, bias=False)
         self.top_p0 = nn.Conv2d(d_model, 128, 1, bias=False)
         self.norm_p0 = nn.GroupNorm(16, 128)
-        if variant == "dual":
+        if variant in ("dual", "dual_global"):
             self.hr0 = nn.Sequential(
                 nn.Conv2d(128, 32, 3, padding=1, bias=False), nn.GroupNorm(8, 32),
                 nn.GELU(), nn.Conv2d(32, 32, 1, bias=True),
@@ -1502,7 +1511,10 @@ class PyramidNeck(nn.Module):
             + F.interpolate(self.lat_s4(s4), size=(h3, w3), mode="bilinear", align_corners=False)
         )
         p2_mid = self.fuse_p2(p2_in)
-        return p2_mid, self.out_p2(self.norm_p2(p2_mid))
+        fpn2 = self.out_p2(self.norm_p2(p2_mid))
+        if self.p2_global is not None:
+            fpn2 = self.p2_global(fpn2)
+        return p2_mid, fpn2
 
     def encode_shared_highres(
         self,
