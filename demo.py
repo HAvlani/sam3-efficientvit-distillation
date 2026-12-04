@@ -610,6 +610,7 @@ def launch_gradio(
     _last_active = [0.0]
     _last_base = [""]
     _last_enc_model = [0]
+    _last_h2d_wake = [0.0]
 
     def _warm_sam3_on_thread(pred: SAM3StudentPredictor) -> None:
         """Warm `SAM3StudentPredictor` on the current AnyIO worker thread without clobbering user caches/state."""
@@ -723,18 +724,20 @@ def launch_gradio(
             bb_w = pred.model.trunk(pred._x_buf)
             _ = pred.model.neck.encode_p2(bb_w)
         torch.mps.synchronize()
+        _last_h2d_wake[0] = time.monotonic()
 
     def _ensure_pred(pred: SAM3StudentPredictor, cache: dict[str, Any], rgb: np.ndarray) -> float:
         sig = _img_sig(rgb)
         if cache["sig"] != sig:
             now = time.monotonic()
-            if is_mps and ((now - _last_active[0]) > 1.0 or _last_enc_model[0] != id(pred)):
+            if is_mps and ((now - _last_h2d_wake[0]) > 1.0 or _last_enc_model[0] != id(pred)):
                 _wake_sam3_encoder_mps(pred)
             sync_device(pred.device)
             t0 = time.perf_counter()
             pred.set_image(rgb)
             sync_device(pred.device)
             _last_enc_model[0] = id(pred)
+            _last_h2d_wake[0] = time.monotonic()
             cache["sig"] = sig
             cache["pts_key"] = ()
             cache["lr"] = None
@@ -881,6 +884,8 @@ def launch_gradio(
                 else:
                     if l1 is not None:
                         enc_b = l1.ensure_image(rgb)
+                        if enc_b > 0.0:
+                            _last_enc_model[0] = id(l1)
                         m_l1, dec_b = l1.predict_points(pts_np, lbl_np)
                         v_b = overlay_mask(rgb, m_l1, PALETTE_RGB[1])
                         if find_all:
@@ -905,6 +910,8 @@ def launch_gradio(
                 else:
                     if l1 is not None:
                         enc_b = l1.ensure_image(rgb)
+                        if enc_b > 0.0:
+                            _last_enc_model[0] = id(l1)
                         m_l1, dec_b = l1.predict_box(box_np)
                         v_b = overlay_mask(rgb, m_l1, PALETTE_RGB[1])
                         if exemplar:

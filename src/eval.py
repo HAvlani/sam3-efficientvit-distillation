@@ -1996,7 +1996,8 @@ def run_dev_eval(
         "img_size": model.img_size,
         "detr_layers": meta["detr_layers"],
         "text_encoder": meta["text_encoder"],
-        "params_M": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
+        "pixel_decoder_stages": meta["pixel_decoder_stages"],
+        "params_M": getattr(model, "_unfused_params_M", round(sum(p.numel() for p in model.parameters()) / 1e6, 2)),
         "coco_dev_100": {
             "pos_mIoU": round(float(np.mean(pos_ious)) * 100.0, 2) if pos_ious else 0.0,
             "pos_recall50": round(float(np.mean(pos_hit50)) * 100.0, 2) if pos_hit50 else 0.0,
@@ -2051,11 +2052,12 @@ def run_full_eval(
         "img_size": model.img_size,
         "detr_layers": meta["detr_layers"],
         "text_encoder": meta["text_encoder"],
+        "pixel_decoder_stages": meta["pixel_decoder_stages"],
         "dynamic_multimask_via_stability": bool(getattr(model.mask_decoder, "dynamic_multimask_via_stability", False)),
         "prompt_chunk": chunk_sz,
         "num_coco_imgs": len(img_ids_500),
         "num_interactive_imgs": len(img_ids_int),
-        "params_M": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
+        "params_M": getattr(model, "_unfused_params_M", round(sum(p.numel() for p in model.parameters()) / 1e6, 2)),
     }
 
     try:
@@ -2193,6 +2195,7 @@ def main() -> None:
     prompt_chunk = resolve_prompt_chunk(device, args.prompt_chunk)
     tokenizer = build_sam3_tokenizer(args.repos_dir)
     model, ck = load_student_model(args.ckpt, repos_dir=args.repos_dir, device=device, eval_mode=True)
+    model._unfused_params_M = round(sum(p.numel() for p in model.parameters()) / 1e6, 2)  # type: ignore[attr-defined]
     fuse_eval_conv_bn(model)
     if args.override_padding_mask != "auto":
         model.use_padding_mask = args.override_padding_mask == "on"
