@@ -250,11 +250,25 @@ def run_self_test(ours: SAM3StudentPredictor, l1: EfficientViTSamL1Baseline | No
     sync_device(ours.device)
     bk_ms = 1000.0 * (time.perf_counter() - t0)
 
-    assert m_o.sum() > 20000 and o_n >= 8 and not o_txt["umbrella"]["present"] and len(o_ex["masks"]) >= 4 and m_bx.sum() > 10000 and m_bk.sum() > 20000 and bk_ms < 150.0 and bx_ms < 100.0
+    rgb_zeb, pt_zeb = load_example_rgb("crowded_siblings.jpg"), np.array(SCENES[1]["pts"], np.float32)
+    ours.set_image(rgb_zeb)
+    sync_device(ours.device)
+    t0 = time.perf_counter()
+    o_fa = ours.predict_click_find_all(pt_zeb, threshold=DEFAULT_THRESHOLD)
+    sync_device(ours.device)
+    fa_ms = 1000.0 * (time.perf_counter() - t0)
+
+    # Functional assertions across all 5 prompt modes (device-independent; latency is reported separately)
+    assert m_o.sum() > 20000, f"Bed 1-click failed: {int(m_o.sum())} px"
+    assert o_n >= 8 and not o_txt["umbrella"]["present"], f"Street text failed: {o_n} inst, umbrella={o_txt['umbrella']['present']}"
+    assert len(o_ex["masks"]) >= 4 and m_bx.sum() > 10000, f"Box/Exemplar failed: {int(m_bx.sum())} px, {len(o_ex['masks'])} glasses"
+    assert m_bk.sum() > 20000, f"Bike 3-click failed: {int(m_bk.sum())} px"
+    assert len(o_fa["masks"]) >= 6, f"Zebras 1-click Find-All failed: {len(o_fa['masks'])} masks"
     print(
-        f"=== EfficientViT-SAM3 ({meta['tier']}, {meta['mb']} MB, {meta['res']}^2) Demo Self-Test PASSED on `{ours.device}` ===\n"
-        f"  1. Bed Click    : SAM-1 L1 = {l1_px} px vs. Ours = {int(m_o.sum())} px (IoU={iou_o:.2f})\n"
-        f"  2. Street Text  : Ours = {o_n} inst ({o_ms:.0f} ms e2e, 'umbrella' rejected)\n"
-        f"  3. Box / Exemp  : 1-Box = {int(m_bx.sum())} px ({bx_ms:.0f} ms) | Exemplar = {len(o_ex['masks'])} glasses ({ex_ms:.0f} ms)\n"
-        f"  4. Bike 3-Click : {int(m_bk.sum())} px ({bk_ms:.0f} ms dec — prewarmed)"
+        f"=== EfficientViT-SAM3 ({meta['tier']}, {meta['mb']} MB, {meta['res']}^2) 5-Mode Self-Test PASSED on `{ours.device}` ===\n"
+        f"  1. Bed 1-Click   : SAM-1 L1 = {l1_px} px vs. Ours = {int(m_o.sum())} px (IoU={iou_o:.2f})\n"
+        f"  2. Street Text   : Ours = {o_n} inst ({o_ms:.0f} ms e2e, 'umbrella' rejected)\n"
+        f"  3. Box / Exemp   : 1-Box = {int(m_bx.sum())} px ({bx_ms:.0f} ms) | Exemplar = {len(o_ex['masks'])} glasses ({ex_ms:.0f} ms)\n"
+        f"  4. Bike 3-Click  : {int(m_bk.sum())} px ({bk_ms:.0f} ms dec)\n"
+        f"  5. Zebra FindAll : {len(o_fa['masks'])} zebras ({fa_ms:.0f} ms)"
     )

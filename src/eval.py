@@ -1,4 +1,4 @@
-"""Evaluation suite for EfficientViT-SAM3 across interactive, open-vocabulary, and latency benchmarks."""
+"""Evaluation script for EfficientViT-SAM3: COCO Interactive, HQSeg-44K, COCO Concept, and hardware latency."""
 from __future__ import annotations
 
 import argparse
@@ -183,7 +183,6 @@ def main() -> None:
     p.add_argument("--data_dir", default=AUTO_DATA_DIR)
     p.add_argument("--repos_dir", default=AUTO_REPOS_DIR)
     p.add_argument("--out_json", required=True)
-    p.add_argument("--saco_out_json", default="")
     p.add_argument("--num_coco_imgs", type=int, default=500)
     p.add_argument("--num_interactive_imgs", type=int, default=1000)
     args = p.parse_args()

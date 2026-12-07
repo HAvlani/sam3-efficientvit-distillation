@@ -17,17 +17,19 @@ PORT="${PORT:-7860}"
 run_self_test() { echo "=== [1/2] Running 5-mode demo self-test ($CKPT) ==="; "$PYTHON_BIN" demo.py --ckpt "$CKPT" --self-test; }
 run_demo()      { echo "=== Launching live demo on http://127.0.0.1:${PORT} ==="; "$PYTHON_BIN" demo.py --ckpt "$CKPT" --port "$PORT"; }
 run_eval() {
-  echo "=== [2/2] Running full evaluation ($CKPT) ==="
+  echo "=== [2/2] Running core evaluation (COCO Interactive, HQSeg-44K, COCO Concept, latency) ($CKPT) ==="
   mkdir -p "$OUT_DIR"
   "$PYTHON_BIN" src/eval.py --mode full --ckpt "$CKPT" --data_dir "$DATA_DIR" \
-    --out_json "$OUT_DIR/eval_full_reproduced.json" --saco_out_json "$OUT_DIR/eval_saco_reproduced.json"
+    --out_json "$OUT_DIR/eval_core_reproduced.json"
 }
 run_train() {
-  echo "=== Running 3-stage label-free distillation ==="
+  echo "=== Running 3-stage label-free distillation (+ WiSE-FT merge) ==="
   mkdir -p checkpoints
   "$PYTHON_BIN" src/train.py --phase pyramid --img_size 1024 --neck_variant dual --data_dir "$DATA_DIR" --out_ckpt checkpoints/repro_stage1_pyramid.pt
-  "$PYTHON_BIN" src/train.py --phase grounding --img_size 1024 --neck_variant dual_global --warmstart_student_ckpt checkpoints/repro_stage1_pyramid.pt --vocab_file data/zero_label_vocab_broad.txt --aux_dec_weight 0.4 --data_dir "$DATA_DIR" --out_ckpt checkpoints/repro_stage2_grounding.pt
-  "$PYTHON_BIN" src/train.py --phase interactive --img_size 1024 --init_ckpt checkpoints/repro_stage2_grounding.pt --num_rollout_clicks 4 --data_dir "$DATA_DIR" --out_ckpt checkpoints/repro_stage3_final.pt
+  "$PYTHON_BIN" src/train.py --phase grounding --img_size 1024 --neck_variant dual --warmstart_student_ckpt checkpoints/repro_stage1_pyramid.pt --vocab_file data/zero_label_vocab_broad.txt --aux_dec_weight 0.4 --data_dir "$DATA_DIR" --out_ckpt checkpoints/repro_stage2_conv.pt
+  "$PYTHON_BIN" src/train.py --phase grounding --img_size 1024 --neck_variant dual_global --freeze_trunk --warmstart_student_ckpt checkpoints/repro_stage2_conv.pt --vocab_file data/zero_label_vocab_broad.txt --aux_dec_weight 0.4 --data_dir "$DATA_DIR" --out_ckpt checkpoints/repro_stage2_global.pt
+  "$PYTHON_BIN" src/train.py --phase wiseft --wiseft_a checkpoints/repro_stage2_conv.pt --wiseft_b checkpoints/repro_stage2_global.pt --alpha 0.50 --out_ckpt checkpoints/repro_stage2_wiseft.pt
+  "$PYTHON_BIN" src/train.py --phase interactive --img_size 1024 --init_ckpt checkpoints/repro_stage2_wiseft.pt --num_rollout_clicks 4 --data_dir "$DATA_DIR" --out_ckpt checkpoints/repro_stage3_final.pt
 }
 
 case "${1:-}" in
