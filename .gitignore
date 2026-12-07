@@ -37,7 +37,6 @@ src/export_standalone_unified.py
 src/generate_single_purpose_plots_cpu.py
 src/metrics.py
 src/models_wrapper.py
-src/predictor.py
 src/train_text_encoder.py
 src/train_unified_model.py
 src/unified_student.py

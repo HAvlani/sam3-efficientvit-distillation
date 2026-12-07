@@ -85,10 +85,16 @@ all_out      = pred.predict_click_find_all(pt_xy, threshold=0.50)
 
 ```text
 ├── src/
-│   ├── model.py          # EfficientViT-SAM3 architecture and predictor API
-│   ├── train.py          # Three-stage label-free distillation + WiSE-FT
-│   └── eval.py           # Interactive, open-vocabulary, and SA-Co/Gold evaluation
-├── demo.py               # Interactive 5-mode Gradio demo
+│   ├── model.py          # Unified SAM3StudentModel and checkpoint loader
+│   ├── encoders.py       # EfficientViT-L1 + global-context FPN & SVD-192 text encoder
+│   ├── predictor.py      # High-level 5-mode inference API (SAM3StudentPredictor)
+│   ├── portability.py    # CUDA/MPS/CPU compatibility patches for upstream SAM 3
+│   ├── io_utils.py       # Letterbox preprocessing, mask unpadding, zip I/O
+│   ├── losses.py         # Three-stage label-free distillation losses
+│   ├── train.py          # Distillation pipeline (Stages 1–3 + WiSE-FT)
+│   ├── eval.py           # Interactive, open-vocabulary, and latency evaluation
+│   └── demo_helpers.py   # Rendering overlays, baselines, and automated self-test
+├── demo.py               # Interactive 5-mode Gradio studio
 ├── reproduce.sh          # One-command reproduction script
 ├── data/                 # Standalone open-vocabulary phrase list
 ├── examples/             # Sample images for the interactive demo
