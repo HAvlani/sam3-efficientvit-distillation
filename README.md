@@ -13,13 +13,20 @@ EfficientViT-SAM3 distills [SAM 3](https://arxiv.org/abs/2511.16719) (860M param
 
 ---
 
-## Method Overview
+## Architecture
 
-SAM 3's vision encoder (461.8M ViT-H) and 24-layer text encoder (354.0M OpenCLIP) account for 95% of its weights. EfficientViT-SAM3 compresses those two encoders while keeping SAM 3's 6E/6D vision-language DETR, parallel $O(1)$ concept segmentation head, and interactive mask decoder intact:
+SAM 3 encodes an image once into a multi-scale feature pyramid and feeds two downstream branches: an **interactive branch** (clicks/box → single target mask) and a **concept branch** (text or visual exemplar → 6E/6D DETR + parallel mask head → all matching instances). Because 95% of SAM 3's 860M parameters sit in its ViT-H vision encoder (461.8M) and 24-layer text encoder (354.0M), EfficientViT-SAM3 replaces only those two encoders while keeping SAM 3's downstream heads intact:
 
-- **Vision Encoder (51.2M, 9.0× smaller):** Linear-attention EfficientViT-L1 paired with a multi-scale ($256^2, 128^2, 64^2$) feature pyramid and a lightweight $16\times 16$ spatial-reduction global attention block (+0.20M parameters).
-- **Text Encoder (37.8M, 9.4× smaller):** 12-layer rank-192 SVD compression of SAM 3's native 49K BPE encoder with a frozen orthogonal vocabulary basis and native `"visual"` exemplar token.
-- **Three-Stage Label-Free Distillation:** (1) independent vision pyramid and text alignment; (2) functional grounding distillation through the frozen DETR with intermediate layer supervision and WiSE-FT weight interpolation; (3) decoupled stateful 4-click and jittered-box interactive rollout distillation.
+```text
+Image (1024×1024) ──▶ EfficientViT-L1 + Global-Context FPN (51.3M, 9.0× smaller)
+                          ├──▶ [Interactive] Clicks/Box ──▶ PromptEnc ──▶ MaskDecoder (4.2M) ──▶ Mask
+                          └──▶ [Concept]     12L SVD-192 Text (48.0M, 7.4× smaller) / GeometryEnc
+                                             ──▶ Frozen SAM 3 DETR (23.0M) ──▶ O(1) SegHead (2.3M) ──▶ Boxes & Masks
+```
+
+- **Vision Encoder (`51.3M`, `9.0×` smaller):** Linear-attention EfficientViT-L1 + multi-scale ($256^2, 128^2, 64^2$) feature pyramid + lightweight $16\times 16$ spatial-reduction global attention block (`+0.20M`).
+- **Text Encoder (`48.0M`, `7.4×` smaller):** 12-layer rank-192 SVD compression of SAM 3's 49K BPE encoder with a frozen orthogonal vocabulary basis (`9.5M`) and native `"visual"` exemplar token.
+- **Three-Stage Label-Free Distillation:** (1) vision pyramid and text alignment; (2) functional grounding through the frozen DETR with intermediate supervision and WiSE-FT; (3) decoupled 4-click and jittered-box interactive rollout distillation.
 
 ---
 
@@ -102,21 +109,6 @@ all_out      = pred.predict_click_find_all(pt_xy, threshold=0.50)
 ├── examples/             # Sample images for the interactive demo
 ├── docs/                 # Demo video and paper figures
 └── results/              # Audited benchmark and latency JSON logs
-```
-
----
-
-## Citation
-
-If you find this work or codebase useful in your research, please cite:
-
-```bibtex
-@misc{lipschitz2026efficientvitsam3,
-  title  = {EfficientViT-SAM3: Label-Free Distillation of SAM 3 into a Portable Multi-Prompt Segmentation Model},
-  author = {Lipschitz, Nicole and Melwani, Arjun and Avlani, Harshil},
-  year   = {2026},
-  url    = {https://github.com/HAvlani/sam3-efficientvit-distillation}
-}
 ```
 
 ---
