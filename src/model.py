@@ -31,12 +31,9 @@ import torch.nn.functional as F
 from PIL import Image
 from torchvision.transforms import functional as TF
 
-DEFAULT_REPOS_DIR = os.environ.get("TINYML_REPOS_DIR", "/home/harshila/tinyml_sam3/repos")
-DEFAULT_DATA_DIR = os.environ.get("TINYML_DATA_DIR", "/home/harshila/orcd/pool/tinyml_sam3")
-
 _ROOT_DIR = Path(__file__).resolve().parent.parent
-AUTO_REPOS_DIR = str(_ROOT_DIR / "repos") if (_ROOT_DIR / "repos").exists() else DEFAULT_REPOS_DIR
-AUTO_DATA_DIR = str(_ROOT_DIR) if (_ROOT_DIR / "datasets").exists() else DEFAULT_DATA_DIR
+AUTO_REPOS_DIR = os.environ.get("TINYML_REPOS_DIR", str(_ROOT_DIR / "repos"))
+AUTO_DATA_DIR = os.environ.get("TINYML_DATA_DIR", str(_ROOT_DIR / "data"))
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -2230,9 +2227,7 @@ def collate_text_cache(
 
 
 DEFAULT_RELEASE_CKPT_NAME = "efficientvit_sam3_136m.pt"
-DEFAULT_RELEASE_CKPT_URL = (
-    "https://github.com/HAvlani/sam3-efficientvit-distillation/releases/download/v3.0/efficientvit_sam3_136m.pt"
-)
+DEFAULT_HF_REPO = os.environ.get("EFFICIENTVIT_SAM3_HF_REPO", "HAvlani/efficientvit-sam3")
 
 
 def fuse_eval_conv_bn(module: nn.Module) -> int:
@@ -2328,20 +2323,11 @@ class SAM3StudentPredictor:
     ) -> "SAM3StudentPredictor":
         ckpt_p = Path(ckpt_path)
         if not ckpt_p.exists() and auto_download and ckpt_p.name == DEFAULT_RELEASE_CKPT_NAME:
-            import urllib.request
+            from huggingface_hub import hf_hub_download
 
             ckpt_p.parent.mkdir(parents=True, exist_ok=True)
-            tmp_p = ckpt_p.with_suffix(".pt.download")
-            print(f"[EfficientViT-SAM3] Downloading {DEFAULT_RELEASE_CKPT_NAME} -> {ckpt_p} ...", flush=True)
-            try:
-                urllib.request.urlretrieve(DEFAULT_RELEASE_CKPT_URL, str(tmp_p))
-                os.replace(tmp_p, ckpt_p)
-            except Exception as exc:
-                if tmp_p.exists():
-                    tmp_p.unlink()
-                raise RuntimeError(
-                    f"Checkpoint not found at {ckpt_p} and auto-download from {DEFAULT_RELEASE_CKPT_URL} failed: {exc}"
-                ) from exc
+            print(f"[EfficientViT-SAM3] Downloading {DEFAULT_RELEASE_CKPT_NAME} from {DEFAULT_HF_REPO} ...", flush=True)
+            ckpt_p = Path(hf_hub_download(repo_id=DEFAULT_HF_REPO, filename=DEFAULT_RELEASE_CKPT_NAME, local_dir=str(ckpt_p.parent)))
         if device is None:
             device = "cuda" if torch.cuda.is_available() else ("mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu")
         load_dev = "cpu" if str(device) == "mps" else device
