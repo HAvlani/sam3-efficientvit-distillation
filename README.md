@@ -15,13 +15,13 @@ EfficientViT-SAM3 distills [SAM 3](https://arxiv.org/abs/2511.16719) (860M param
 
 ## Architecture
 
-SAM 3 encodes an image once into a multi-scale feature pyramid and feeds two downstream branches: an **interactive branch** (clicks/box → single target mask) and a **concept branch** (text or visual exemplar → 6E/6D DETR + parallel mask head → all matching instances). Because 95% of SAM 3's 860M parameters sit in its ViT-H vision encoder (461.8M) and 24-layer text encoder (354.0M), EfficientViT-SAM3 replaces only those two encoders while keeping SAM 3's downstream heads intact:
+SAM 3 encodes an image once into a multi-scale feature pyramid and feeds two downstream branches: an **interactive branch** (clicks/box → single target mask) and a **concept branch** (text or visual exemplar → 6E/6D DETR + batched parallel mask head → all matching instances). Because 95% of SAM 3's 860M parameters sit in its ViT-H vision encoder (461.8M) and 24-layer text encoder (354.0M), EfficientViT-SAM3 replaces those two encoders, retains SAM 3's downstream architecture with a frozen detector (`30.4M`), and distills the interactive and concept mask heads (`6.5M`), totaling **136.2M** non-overlapping parameters:
 
 ```text
-Image (1024×1024) ──▶ EfficientViT-L1 + Global-Context FPN (51.3M, 9.0× smaller)
-                          ├──▶ [Interactive] Clicks/Box ──▶ PromptEnc ──▶ MaskDecoder (4.2M) ──▶ Mask
-                          └──▶ [Concept]     12L SVD-192 Text (48.0M, 7.4× smaller) / GeometryEnc
-                                             ──▶ Frozen SAM 3 DETR (23.0M) ──▶ Parallel SegHead (2.3M) ──▶ Boxes & Masks
+Image (1024×1024) ──▶ EfficientViT-L1 + Global-Context FPN (51.3M: 38.1M trunk + 13.2M neck)
+                          ├──▶ [Interactive] Clicks/Box ──▶ PromptEnc ──▶ Distilled MaskDecoder (4.2M) ──▶ Mask
+                          └──▶ [Concept]     12L SVD-192 Text (48.0M) / Frozen GeometryEnc (8.2M)
+                                             ──▶ Frozen SAM 3 DETR + Score (22.2M) ──▶ Distilled Parallel SegHead (2.3M)
 ```
 
 - **Vision Encoder (`51.3M`, `9.0×` smaller):** Linear-attention EfficientViT-L1 + multi-scale ($256^2, 128^2, 64^2$) feature pyramid + lightweight $16\times 16$ spatial-reduction global attention block (`+0.20M`).
@@ -32,9 +32,9 @@ Image (1024×1024) ──▶ EfficientViT-L1 + Global-Context FPN (51.3M, 9.0× 
 
 ## Results
 
-All latencies are measured on a single Tesla V100-PCIE-32GB (FP16, batch size 1). SAM 3 Teacher is evaluated with its native stretched $1008\times 1008$ input; EfficientViT-SAM3 is evaluated at $1024\times 1024$. While single-purpose baselines are slightly faster on their individual modes (EfficientViT-SAM at 22.5 ms for clicks; EfficientSAM3 EV-M at 70.8 ms for 1-prompt text), EfficientViT-SAM3 unifies all five prompt modes in one 136M model with $+19.6$ higher COCO det AP than EfficientSAM3 EV-M and $+3.6$ higher COCO 1-click mIoU than EfficientViT-SAM. All raw logs, checkpoint SHA-256, and metric definitions are documented in [`results/README.md`](results/README.md).
+All latencies are measured on a single Tesla V100-PCIE-32GB (FP16, batch size 1); cross-platform portability is demonstrated separately via the live demo and self-test on CUDA, Apple Silicon (MPS), and CPU. SAM 3 Teacher is evaluated with its native stretched $1008\times 1008$ input; EfficientViT-SAM3 is evaluated at $1024\times 1024$. While single-purpose baselines are slightly faster on their individual modes (EfficientViT-SAM at 22.5 ms for clicks; the evaluated EfficientSAM3 EV-M checkpoint at 70.8 ms for 1-prompt text), EfficientViT-SAM3 unifies all five prompt modes in one 136M model with $+19.6$ higher COCO det AP than that EV-M checkpoint and $+3.6$ higher COCO 1-click mIoU than EfficientViT-SAM (while open-vocabulary grounding remains below the 860M teacher: 18.2 vs. 52.7 SA-Co/Gold `cgF1`). All benchmarks below are strictly image-disjoint from unlabeled distillation data (RefCOCO is excluded because its validation images are drawn from COCO `train2017`). Raw logs, checkpoint SHA-256, and metric definitions are in [`results/README.md`](results/README.md).
 
-![Accuracy Retention and End-to-End Latency](docs/figs/fig_retention_and_speed.png)
+![Held-Out Accuracy and End-to-End Latency](docs/figs/fig_retention_and_speed.png)
 
 | Benchmark / Metric | SAM 1 (641M) | SAM 3 Teacher (860M) | EViT-SAM (48M) | EfficientSAM3 EV-M (97M) | ConvNeXt-SAM3 (186M, CNN) | **EfficientViT-SAM3 (136M, Ours)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -48,12 +48,11 @@ All latencies are measured on a single Tesla V100-PCIE-32GB (FP16, batch size 1)
 | LVIS Interactive (1c / 3c / Box) | — | 65.3 / 78.4 / 79.7 | — | — | — | **48.9 / 67.6 / 69.0** |
 | COCO Concept (det / seg AP)\* | — | 59.0 / 50.5 | — | 12.7 / 10.7 | 20.0 / 18.2 | **32.3 / 28.2** |
 | SA-Co/Gold (Calibrated cgF1) | — | 52.7 | — | 15.9 | 15.6 | **18.2** |
-| LVIS-300 (All / Rare mIoU) | — | 63.2 / 53.5 | — | 22.7 / 15.1 | 32.1 / 18.7 | **36.0 / 13.8** |
-| RefCOCO (mIoU / Pr@50) | — | 59.8 / 65.6 | — | 60.1 / 70.0 | 52.0 / 56.6 | **55.4 / 61.2** |
+| LVIS-300 Pos-Prompt (All / Rare) | — | 63.2 / 53.5 | — | 22.7 / 15.1 | 32.1 / 18.7 | **36.0 / 13.8** |
 | 1-Box Exemplar (All / Non-Seed) | — | 74.8 / 54.0 | — | 61.1 / 12.4 | 65.2 / 32.1 | **64.0 / 41.5** |
 | 1-Click Find-All (All / Non-Seed) | — | 69.5 / 47.5 | — | — | 54.1 / 29.3 | **57.5 / 37.9** |
 
-*\*COCO Concept AP uses standard ranked top-100 detections per image (`det_ranked_top100` / `seg_ranked_top100`) across all student models (`31.7 / 27.7` for Ours at fixed threshold `0.40`). Batched parallel mask decoding measures `6.37–6.47 ms` for `K=1..100` objects on V100 (vs. `4.15–65.93 ms` for serial decoding). See [`results/README.md`](results/README.md) for raw JSON logs and checkpoint SHA-256 (`fd9dc382...`).*
+*\*COCO Concept AP uses standard ranked top-100 detections per image (`det_ranked_top100` / `seg_ranked_top100`) across all student models (`31.7 / 27.7` for Ours at fixed threshold `0.40`). LVIS-300 queries present categories only (positive-prompt union mIoU). Batched parallel mask decoding measures `6.37–6.47 ms` for `K=1..100` objects on V100 (vs. `4.15–65.93 ms` for serial decoding). See [`results/README.md`](results/README.md) for raw JSON logs and checkpoint SHA-256 (`fd9dc382...`).*
 
 ---
 

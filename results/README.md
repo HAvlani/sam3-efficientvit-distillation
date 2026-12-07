@@ -25,5 +25,7 @@ All numbers in the paper and root `README.md` are sourced directly from the raw 
   - EfficientViT-SAM3 (`136.2M`): **32.3 / 28.2** ranked top-100 (`31.7 / 27.7` at fixed score threshold `0.40`).
   - ConvNeXt-SAM3 (`186.0M`): **20.0 / 18.2** ranked top-100 (`18.9 / 17.2` thresholded).
   - EfficientSAM3 EV-M (`97.4M`): **12.7 / 10.7** ranked top-100 (`12.1 / 10.2` thresholded).
-- **SA-Co/Gold:** Calibrated macro-average `cgF1` (`Macro_Avg_calibrated.cgF1 = 18.15`, `IL_FPR = 10.48%`) with threshold $\tau=0.40$ selected on `sa1b_dev_calibration` (`t=0.50` uncalibrated: `16.25`, `IL_FPR = 6.85%`).
+- **SA-Co/Gold:** Calibrated macro-average `cgF1` (`Macro_Avg_calibrated.cgF1 = 18.15`, `IL_FPR = 10.48%`) with threshold $\tau=0.40$ selected on `sa1b_dev_calibration` (`t=0.50` uncalibrated: `16.25`, `IL_FPR = 6.85%`); `cgF1` multiplies positive-mask localization F1 by image-level Matthews Correlation Coefficient (`IL_MCC`).
+- **LVIS-300:** Positive-prompt union mIoU (`lvis_v1_val2017_300img.t0.35`, querying categories known to be present in each image).
+- **RefCOCO Exclusion:** Although the raw eval JSONs record `refcoco_val_500refs`, RefCOCO validation images are drawn from COCO `train2017` (which also supplies unlabeled distillation images), so RefCOCO is excluded from the held-out tables and figures in the paper and root `README.md`.
 - **Exemplar & Find-All:** Evaluated at threshold `0.50` over `1,476` multi-instance prompts (`all_union_mIoU` and `non_seed_discovery_mIoU`).
