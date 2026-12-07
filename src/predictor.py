@@ -168,7 +168,6 @@ class SAM3StudentPredictor:
             "bb": bb,
             "p2_mid": p2_mid,
             "fpn2": fpn2,
-            "shared_hr": None,
             "concept_fpn": None,
             "interactive_feats": None,
             "dummy_geo": None,
@@ -178,34 +177,20 @@ class SAM3StudentPredictor:
         }
 
     @torch.inference_mode()
-    def _get_shared_hr(self, need_p0: bool = True) -> tuple[torch.Tensor, torch.Tensor | None] | None:
-        if self.model.neck.shares_highres:
-            cur = self._state["shared_hr"]
-            if cur is None or (need_p0 and cur[1] is None):
-                with self._autocast():
-                    self._state["shared_hr"] = self.model.neck.encode_shared_highres(
-                        self._state["bb"], self._state["p2_mid"], need_p0=need_p0
-                    )
-        return self._state["shared_hr"]
-
-    @torch.inference_mode()
     def _get_interactive_feats(self) -> tuple[torch.Tensor, list[torch.Tensor]]:
         if self._state["interactive_feats"] is None:
-            hr = self._get_shared_hr(need_p0=True)
             with self._autocast():
                 self._state["interactive_feats"] = self.model.neck.encode_interactive(
-                    self._state["bb"], self._state["p2_mid"], self._state["fpn2"], shared_hr=hr
+                    self._state["bb"], self._state["p2_mid"], self._state["fpn2"]
                 )
         return self._state["interactive_feats"]
 
     @torch.inference_mode()
     def _get_concept_fpn(self) -> list[torch.Tensor]:
         if self._state["concept_fpn"] is None:
-            need_p0 = self.model.pixel_decoder_stages > 1
-            hr = self._get_shared_hr(need_p0=need_p0)
             with self._autocast():
                 self._state["concept_fpn"] = self.model.neck.encode_concept(
-                    self._state["bb"], self._state["p2_mid"], self._state["fpn2"], shared_hr=hr, need_p0=need_p0
+                    self._state["bb"], self._state["p2_mid"], self._state["fpn2"]
                 )
         return self._state["concept_fpn"]
 

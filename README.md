@@ -4,6 +4,8 @@
 
 *Nicole Lipschitz, Arjun Melwani, Harshil Avlani — Massachusetts Institute of Technology*
 
+[![Weights on Hugging Face](https://img.shields.io/badge/🤗%20Hugging%20Face-havlani%2Fefficientvit--sam3-yellow)](https://huggingface.co/havlani/efficientvit-sam3) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 EfficientViT-SAM3 distills [SAM 3](https://arxiv.org/abs/2511.16719) (860M parameters, 3.29 GB) into a single **136.2M-parameter (261 MB)** model trained strictly from unlabeled images and frozen SAM 3 predictions, without human masks, boxes, or captions. It supports all five SAM 3 prompt modes—clicks, bounding boxes, open-vocabulary text, 1-box visual exemplars, and 1-Click Find-All—while running interactive clicks **10.5× faster** (27.7 ms vs. 289.2 ms) and open-vocabulary text **4.8× faster** (73.2 ms vs. 348.0 ms) on a Tesla V100.
 
 ![Qualitative Comparisons](docs/figs/fig_qualitative_clean.jpg)
@@ -53,7 +55,7 @@ cd sam3-efficientvit-distillation
 pip install -r requirements.txt
 ```
 
-Place the released checkpoint at `checkpoints/efficientvit_sam3_136m.pt` (261 MB, BF16), then use `reproduce.sh` to run any workflow:
+The released checkpoint ([`havlani/efficientvit-sam3`](https://huggingface.co/havlani/efficientvit-sam3), `261 MB` BF16) is **automatically downloaded** from Hugging Face on first run (or placed manually at `checkpoints/efficientvit_sam3_136m.pt`). Use `reproduce.sh` to run any workflow:
 
 ```bash
 ./reproduce.sh --self-test    # Verify all 5 prompt modes on CUDA / MPS / CPU

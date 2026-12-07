@@ -1,19 +1,23 @@
 """Unified EfficientViT-SAM3 student model, checkpoint loader, and preprocessing utilities."""
 from __future__ import annotations
 
-import io
-import os
-import zipfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from PIL import Image
-from io_utils import (
+
+from encoders import (  # noqa: F401
+    BACKBONE_CHANNELS,
+    NECK_VARIANTS,
+    PyramidNeck,
+    ResConvGN,
+    SpatialReductionAttention,
+    StandaloneCompactTextEncoder,
+    VisionTrunk,
+)
+from io_utils import (  # noqa: F401
     CLIP_MEAN,
     CLIP_STD,
     IMAGENET_MEAN,
@@ -27,50 +31,17 @@ from io_utils import (
     unpack_grounding_outputs,
     unpad_mask_logits,
 )
-
-from portability import (
+from portability import (  # noqa: F401
     AUTO_DATA_DIR,
     AUTO_REPOS_DIR,
-    _mps_adaptive_avg_pool2d,
-    _mps_roi_align_2d,
     _patch_decoder_layers_on_module,
     _patch_sam3_device_portability,
     cuda_supports_hw_bf16,
     ensure_repo_paths,
     reset_leaked_cuda_autocast,
 )
-from encoders import (
-    BACKBONE_CHANNELS,
-    NECK_VARIANTS,
-    ConvNeXtGNBlock,
-    DualPyramidNeck,
-    PyramidNeck,
-    ResConvGN,
-    SharedLitePyramidNeck,
-    SpatialReductionAttention,
-    StandaloneCompactTextEncoder,
-    VisionTrunk,
-)
 
-IMAGENET_MEAN = (0.485, 0.456, 0.406)
-IMAGENET_STD = (0.229, 0.224, 0.225)
-CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
-CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
 VISUAL_PROMPT_TOKENS: tuple[int, int, int] = (49406, 7195, 49407)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def build_compact_detr_head(
@@ -138,38 +109,12 @@ def build_sam3_grounding_with_seg_head(
     num_enc_layers: int = 6,
     num_dec_layers: int = 6,
     repos_dir: str = AUTO_REPOS_DIR,
-    pixel_decoder_stages: int = 3,
 ) -> nn.Module:
-    """Build SAM 3 DETR + `SequenceGeometryEncoder` + `UniversalSegmentationHead` (`1`, `2`, or `3` `PixelDecoder` stages)."""
+    """Build SAM 3 DETR + `SequenceGeometryEncoder` + `UniversalSegmentationHead`."""
     from sam3.model_builder import _create_segmentation_head
 
-    stages = int(pixel_decoder_stages)
-    if stages not in (1, 2, 3):
-        raise ValueError(f"Unsupported pixel_decoder_stages={stages}; expected 1, 2, or 3")
     gh = build_compact_detr_head(num_enc_layers=num_enc_layers, num_dec_layers=num_dec_layers, repos_dir=repos_dir)
-    seg_head = _create_segmentation_head(compile_mode=None, use_fa3=False)
-    if stages < 3:
-        pd = seg_head.pixel_decoder
-        pd.conv_layers = nn.ModuleList(list(pd.conv_layers)[:stages])
-        pd.norms = nn.ModuleList(list(pd.norms)[:stages])
-        pd.num_upsampling_stages = stages
-        seg_head.upsampling_stages = stages
-        _orig_seg_load = seg_head.load_state_dict
-
-        def _load_seg_sd(sd: Mapping[str, Any], strict: bool = True, assign: bool = False):
-            if any(k.startswith(f"pixel_decoder.conv_layers.{stages}.") for k in sd):
-                sd = {
-                    k: v for k, v in sd.items()
-                    if not (
-                        k.startswith(("pixel_decoder.conv_layers.", "pixel_decoder.norms."))
-                        and k.split(".")[2].isdigit()
-                        and int(k.split(".")[2]) >= stages
-                    )
-                }
-            return _orig_seg_load(sd, strict=strict, assign=assign)
-
-        seg_head.load_state_dict = _load_seg_sd  # type: ignore[method-assign]
-    gh.segmentation_head = seg_head
+    gh.segmentation_head = _create_segmentation_head(compile_mode=None, use_fa3=False)
     _patch_decoder_layers_on_module(gh)
     return gh
 
@@ -227,7 +172,6 @@ class SAM3StudentModel(nn.Module):
         text_loops: int = 1,
         use_padding_mask: bool = False,
         dynamic_multimask_stability: bool = False,
-        pixel_decoder_stages: int | None = None,
         repos_dir: str = AUTO_REPOS_DIR,
     ):
         super().__init__()
@@ -247,11 +191,6 @@ class SAM3StudentModel(nn.Module):
         self.text_loops = int(text_loops)
         self.use_padding_mask = bool(use_padding_mask)
         self.dynamic_multimask_stability = bool(dynamic_multimask_stability)
-        self.pixel_decoder_stages = (
-            (2 if neck_variant == "shared_global" else 3)
-            if pixel_decoder_stages is None
-            else int(pixel_decoder_stages)
-        )
         self._visual_text_cache: tuple[torch.Tensor, torch.Tensor] | None = None
         self._pos_enc_cache: dict[tuple[Any, ...], torch.Tensor] = {}
 
@@ -261,7 +200,6 @@ class SAM3StudentModel(nn.Module):
             num_enc_layers=self.num_enc_layers,
             num_dec_layers=self.num_dec_layers,
             repos_dir=str(repos_dir),
-            pixel_decoder_stages=self.pixel_decoder_stages,
         )
         self.text_encoder = StandaloneCompactTextEncoder(
             rank=self.text_rank, num_layers=self.text_layers, num_loops=self.text_loops
@@ -333,7 +271,7 @@ class SAM3StudentModel(nn.Module):
     def encode_vision_concept(self, x: torch.Tensor) -> list[torch.Tensor]:
         bb = self.trunk(x)
         p2_mid, fpn2 = self.neck.encode_p2(bb)
-        return self.neck.encode_concept(bb, p2_mid, fpn2, need_p0=(self.pixel_decoder_stages > 1))
+        return self.neck.encode_concept(bb, p2_mid, fpn2)
 
     @staticmethod
     def build_seq_padding_mask(
@@ -508,17 +446,16 @@ class SAM3StudentModel(nn.Module):
             hs_all, ehs, pa, pm, im_ids = hs_all[:, idx], ehs[:, idx], pa[:, idx], pm[idx], im_ids[idx]
 
         seg_head = self.grounding_head.segmentation_head
-        bb_feats = concept_fpn[-2:] if (self.pixel_decoder_stages == 1 and len(concept_fpn) >= 3) else concept_fpn
         if self.training:
             return seg_head(
-                backbone_feats=bb_feats, obj_queries=hs_all, image_ids=im_ids,
+                backbone_feats=concept_fpn, obj_queries=hs_all, image_ids=im_ids,
                 encoder_hidden_states=ehs, prompt=pa, prompt_mask=pm,
             )
         if seg_head.cross_attend_prompt is not None:
             ehs = ehs + seg_head.cross_attend_prompt(
                 query=seg_head.cross_attn_norm(ehs), key=pa, value=pa, key_padding_mask=pm
             )[0]
-        pixel_embed = seg_head._embed_pixels(backbone_feats=bb_feats, image_ids=im_ids, encoder_hidden_states=ehs)
+        pixel_embed = seg_head._embed_pixels(backbone_feats=concept_fpn, image_ids=im_ids, encoder_hidden_states=ehs)
         inst_emb = seg_head.instance_seg_head(pixel_embed)
         if query_indices is not None and not seg_head.aux_masks:
             hs_last = hs_all[-1]
@@ -586,20 +523,13 @@ class SAM3StudentModel(nn.Module):
         return low_res_masks, iou_preds
 
 
-def _infer_ckpt_arch_dims(ck: Mapping[str, Any]) -> tuple[int, int, int, int, int, int]:
-    """Resolve `(num_enc_layers, num_dec_layers, text_rank, text_layers, text_loops, pixel_decoder_stages)`."""
+def _infer_ckpt_arch_dims(ck: Mapping[str, Any]) -> tuple[int, int, int, int, int]:
+    """Resolve `(num_enc_layers, num_dec_layers, text_rank, text_layers, text_loops)`."""
     sd = ck.get("state_dict")
     sd_map = sd if isinstance(sd, Mapping) else {}
-
     enc_ids = {int(k.split(".")[4]) for k in sd_map if k.startswith("grounding_head.transformer.encoder.layers.")}
     dec_ids = {int(k.split(".")[4]) for k in sd_map if k.startswith("grounding_head.transformer.decoder.layers.")}
     txt_ids = {int(k.split(".")[3]) for k in sd_map if k.startswith("text_encoder.transformer.resblocks.")}
-    pd_ids = {
-        int(k.split(".")[4])
-        for k in sd_map
-        if k.startswith("grounding_head.segmentation_head.pixel_decoder.conv_layers.") and k.split(".")[4].isdigit()
-    }
-
     num_enc = len(enc_ids) if enc_ids else int(ck.get("num_enc_layers", 6))
     num_dec = len(dec_ids) if dec_ids else int(ck.get("num_dec_layers", 6))
     text_rank = int(sd_map["text_encoder.emb_u.weight"].shape[1]) if "text_encoder.emb_u.weight" in sd_map else int(ck.get("text_rank", 192))
@@ -609,9 +539,7 @@ def _infer_ckpt_arch_dims(ck: Mapping[str, Any]) -> tuple[int, int, int, int, in
         if ("text_encoder.loop_embed" in sd_map and sd_map["text_encoder.loop_embed"] is not None)
         else int(ck.get("text_loops", 1))
     )
-    default_pd = 2 if str(ck.get("neck_variant", "dual")) == "shared_global" else 3
-    pd_stages = len(pd_ids) if pd_ids else int(ck.get("pixel_decoder_stages", default_pd))
-    return num_enc, num_dec, text_rank, text_layers, text_loops, pd_stages
+    return num_enc, num_dec, text_rank, text_layers, text_loops
 
 
 def load_student_model(
@@ -620,12 +548,12 @@ def load_student_model(
     device: str = "cpu",
     eval_mode: bool = True,
 ) -> tuple[SAM3StudentModel, dict[str, Any]]:
-    """Load `SAM3StudentModel` checkpoint (`4E–6E`/`4D–6D`, `12L`/`6L` text, `2`/`3` PixelDecoder stages) strictly."""
+    """Load `SAM3StudentModel` checkpoint strictly."""
     ensure_repo_paths(str(repos_dir))
     _patch_sam3_device_portability()
 
     ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
-    num_enc, num_dec, text_rank, text_layers, text_loops, pd_stages = _infer_ckpt_arch_dims(ck)
+    num_enc, num_dec, text_rank, text_layers, text_loops = _infer_ckpt_arch_dims(ck)
     model = SAM3StudentModel(
         backbone_name=str(ck.get("backbone_name", "efficientvit_l1")),
         img_size=int(ck.get("img_size", 896)),
@@ -637,7 +565,6 @@ def load_student_model(
         text_loops=text_loops,
         use_padding_mask=bool(ck.get("use_padding_mask", False)),
         dynamic_multimask_stability=bool(ck.get("dynamic_multimask_stability", False)),
-        pixel_decoder_stages=pd_stages,
         repos_dir=str(repos_dir),
     )
     model.load_state_dict(ck["state_dict"], strict=True)
@@ -647,8 +574,6 @@ def load_student_model(
     if eval_mode:
         model.eval()
     return model, ck
-
-
 
 
 # Re-export high-level predictor and deployment helpers for backward-compatible imports

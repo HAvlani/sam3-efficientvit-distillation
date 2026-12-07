@@ -1,23 +1,8 @@
-#!/usr/bin/env python3
-"""Minimal Single-Screen Demo for EfficientViT-SAM3.
+"""Rendering, baseline wrapper, prewarming, self-test, and showcase helpers for demo.py."""
+from __future__ import annotations
 
-One clean canvas: click, box, exemplar, find-all, or type on any photo (or tap one of 5 visual
-examples) and compare our single loaded EfficientViT-SAM3 student live against
-`ConvNeXt-SAM3 (186M)` or `EfficientViT-SAM (SAM-1, 48M)`.
-
-Usage:
-  python demo.py                                                   # Launch 136M live demo on :7860 (896^2 matched)
-  python demo.py --img_size 1024                                   # Launch 136M at high-res 1024^2
-  python demo.py --fast                                            # Launch 112M Fast checkpoint
-  python demo.py --turbo                                           # Launch 104M Turbo checkpoint
-  python demo.py --ckpt checkpoints/efficientvit_sam3_136m.pt      # Explicit checkpoint path
-  python demo.py --self-test                                       # Verify all 5 modes + MPS latency vs ConvNeXt
-  python demo.py --showcase --out docs/figs/fig_demo_showcase.png  # Export 2x3 comparative card
-"""
-import argparse
 import os
 import sys
-import threading
 import time
 import types
 import urllib.request
@@ -40,14 +25,13 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from model import (  # noqa: E402
-    DEFAULT_RELEASE_CKPT_NAME,
     SAM3StudentPredictor,
-    _mps_roi_align_2d,
     _patch_sam3_device_portability,
     ensure_repo_paths,
     fuse_eval_conv_bn,
     preprocess_letterbox,
 )
+from portability import _mps_roi_align_2d  # noqa: E402
 
 EVIT_SAM_L1_URL = "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/efficientvit_sam_l1.pt"
 DEFAULT_THRESHOLD = 0.50
@@ -68,39 +52,11 @@ PALETTE_RGB = [
 ]
 
 SCENES = [
-    {
-        "file": "bed_part_trap.jpg",
-        "caption": "Bed · 1-Click Ambiguity",
-        "kind": "point",
-        "pts": [[485.0, 298.0]],
-        "lbls": [1],
-    },
-    {
-        "file": "crowded_siblings.jpg",
-        "caption": "Zebras · 1-Click Find All",
-        "kind": "find_all",
-        "pts": [[121.0, 203.0]],
-        "lbls": [1],
-    },
-    {
-        "file": "tabletop_exemplar.jpg",
-        "caption": "Wine Glasses · 1-Box Exemplar",
-        "kind": "box_exemplar",
-        "box": [0.0, 141.0, 130.0, 473.0],
-    },
-    {
-        "file": "street_multiconcept.jpg",
-        "caption": "City Street · Text Prompt",
-        "kind": "text",
-        "text": "bicycle, car, traffic light, umbrella",
-    },
-    {
-        "file": "thin_structure.jpg",
-        "caption": "Bike Frame · Thin Edges",
-        "kind": "point",
-        "pts": [[776.0, 563.0], [287.0, 670.0], [263.0, 181.0]],
-        "lbls": [1, 0, 1],
-    },
+    {"file": "bed_part_trap.jpg", "caption": "Bed · 1-Click Ambiguity", "kind": "point", "pts": [[485.0, 298.0]], "lbls": [1]},
+    {"file": "crowded_siblings.jpg", "caption": "Zebras · 1-Click Find All", "kind": "find_all", "pts": [[121.0, 203.0]], "lbls": [1]},
+    {"file": "tabletop_exemplar.jpg", "caption": "Wine Glasses · 1-Box Exemplar", "kind": "box_exemplar", "box": [0.0, 141.0, 130.0, 473.0]},
+    {"file": "street_multiconcept.jpg", "caption": "City Street · Text Prompt", "kind": "text", "text": "bicycle, car, traffic light, umbrella"},
+    {"file": "thin_structure.jpg", "caption": "Bike Frame · Thin Edges", "kind": "point", "pts": [[776.0, 563.0], [287.0, 670.0], [263.0, 181.0]], "lbls": [1, 0, 1]},
 ]
 
 
@@ -133,21 +89,11 @@ def _cap_max_side(rgb: np.ndarray, max_side: int = MAX_UPLOAD_SIDE) -> np.ndarra
 
 
 def _describe_ours(ours: SAM3StudentPredictor, ckpt_path: Path | None = None) -> dict[str, Any]:
-    """Build dynamic parameter / checkpoint MB / resolution labels for whichever single `--ckpt` is loaded."""
+    """Build parameter / checkpoint MB / resolution labels for the loaded EfficientViT-SAM3 checkpoint."""
     params_m = sum(p.numel() for p in ours.model.parameters()) / 1e6
-    p_int = int(round(params_m))
+    tier = f"{int(round(params_m))}M"
     res = int(ours.model.img_size)
-    if ckpt_path is not None and ckpt_path.exists():
-        mb = int(round(ckpt_path.stat().st_size / (1024.0 * 1024.0)))
-    else:
-        mb = int(round(params_m * 1.915))
-    name_lc = ckpt_path.name.lower() if ckpt_path is not None else ""
-    if params_m < 108.0 or "turbo" in name_lc:
-        tier = f"{p_int}M Turbo"
-    elif params_m < 124.0 or "112m" in name_lc or "fast" in name_lc:
-        tier = f"{p_int}M Fast"
-    else:
-        tier = f"{p_int}M"
+    mb = int(round(ckpt_path.stat().st_size / (1024.0 * 1024.0))) if (ckpt_path and ckpt_path.exists()) else int(round(params_m * 1.915))
     return {
         "tier": tier,
         "params_m": params_m,
@@ -354,22 +300,14 @@ def _prewarm_models(
     lbls3 = np.array([1, 0, 1], dtype=np.int64)
     bx = np.array([100.0, 150.0, 260.0, 320.0], dtype=np.float32)
     warm_prompts = ["bicycle", "car", "traffic light", "umbrella"]
-    warm_lengths = [
-        ["bed"],
-        ["red sports car"],
-        ["white delivery truck parked"],
-        ["person riding a green bicycle"],
-    ]
+    warm_lengths = [["bed"], ["red sports car"], ["white delivery truck parked"], ["person riding a green bicycle"]]
     if l1 is not None:
         l1.ensure_image(rgb)
-        _ = l1.predict_points(pts3[:1], lbls3[:1])
-        _ = l1.predict_points(pts3[:2], lbls3[:2])
-        _ = l1.predict_points(pts3[:3], lbls3[:3])
+        for k in (1, 2, 3):
+            _ = l1.predict_points(pts3[:k], lbls3[:k])
         _ = l1.predict_box(bx)
         l1.pred.reset_image()
-        l1._img_id = None
-        l1._pts_key = ()
-        l1._low_res = None
+        l1._img_id, l1._pts_key, l1._low_res = None, (), None
         sync_device(l1.device)
     for sc in SCENES:
         _ = preprocess_letterbox(load_example_rgb(sc["file"]), img_size=ours.model.img_size)
@@ -424,48 +362,39 @@ def run_self_test(
 ) -> None:
     meta = _describe_ours(ours, ckpt_path)
     _prewarm_models(ours, l1, cnx)
-    rgb_bed = load_example_rgb("bed_part_trap.jpg")
-    pt_bed = np.array([[485.0, 298.0]], dtype=np.float32)
-    lb_bed = np.array([1], dtype=np.int64)
+
+    rgb_bed, pt_bed, lb_bed = load_example_rgb("bed_part_trap.jpg"), np.array([[485.0, 298.0]], dtype=np.float32), np.array([1], dtype=np.int64)
     ours.set_image(rgb_bed)
     m_o, iou_o, _ = ours.predict_points(pt_bed, lb_bed, multimask_output=True)
     l1_px = -1
     if l1 is not None:
         l1.ensure_image(rgb_bed)
-        m_l1, _ = l1.predict_points(pt_bed, lb_bed)
-        l1_px = int(m_l1.sum())
+        l1_px = int(l1.predict_points(pt_bed, lb_bed)[0].sum())
 
-    rgb_st = load_example_rgb("street_multiconcept.jpg")
-    prompts = ["bicycle", "car", "traffic light", "umbrella"]
+    rgb_st, prompts = load_example_rgb("street_multiconcept.jpg"), ["bicycle", "car", "traffic light", "umbrella"]
     sync_device(ours.device)
     t0 = time.perf_counter(); ours.set_image(rgb_st); o_txt = ours.predict_text(prompts, threshold=DEFAULT_THRESHOLD); sync_device(ours.device)
-    o_e2e_ms = 1000.0 * (time.perf_counter() - t0)
-    o_n = sum(len(o_txt[k]["masks"]) for k in prompts[:3])
+    o_e2e_ms, o_n = 1000.0 * (time.perf_counter() - t0), sum(len(o_txt[k]["masks"]) for k in prompts[:3])
 
     c_n, c_e2e_ms = -1, -1.0
     if cnx is not None:
         sync_device(cnx.device)
         t0 = time.perf_counter(); cnx.set_image(rgb_st); c_txt = cnx.predict_text(prompts, threshold=DEFAULT_THRESHOLD); sync_device(cnx.device)
-        c_e2e_ms = 1000.0 * (time.perf_counter() - t0)
-        c_n = sum(len(c_txt[k]["masks"]) for k in prompts[:3])
+        c_e2e_ms, c_n = 1000.0 * (time.perf_counter() - t0), sum(len(c_txt[k]["masks"]) for k in prompts[:3])
 
-    rgb_tab = load_example_rgb("tabletop_exemplar.jpg")
-    box_wg = np.array([0.0, 141.0, 130.0, 473.0], dtype=np.float32)
+    rgb_tab, box_wg = load_example_rgb("tabletop_exemplar.jpg"), np.array([0.0, 141.0, 130.0, 473.0], dtype=np.float32)
     ours.set_image(rgb_tab)
     sync_device(ours.device)
     t0 = time.perf_counter(); m_bx, _ = ours.predict_box(box_wg); sync_device(ours.device)
     bx_ms = 1000.0 * (time.perf_counter() - t0)
-    sync_device(ours.device)
     t0 = time.perf_counter(); o_ex = ours.predict_exemplar(box_wg, threshold=DEFAULT_THRESHOLD); sync_device(ours.device)
     ex_ms = 1000.0 * (time.perf_counter() - t0)
 
     rgb_bk = load_example_rgb("thin_structure.jpg")
-    pts_bk = np.array(SCENES[4]["pts"], dtype=np.float32)
-    lbls_bk = np.array(SCENES[4]["lbls"], dtype=np.int64)
+    pts_bk, lbls_bk = np.array(SCENES[4]["pts"], dtype=np.float32), np.array(SCENES[4]["lbls"], dtype=np.int64)
     ours.set_image(rgb_bk)
     sync_device(ours.device)
-    t0 = time.perf_counter()
-    lr = None
+    t0, lr = time.perf_counter(), None
     for s in range(len(pts_bk)):
         m_bk, _, lr = ours.predict_points(
             pts_bk[: s + 1], lbls_bk[: s + 1], mask_input=lr, multimask_output=(s == 0), return_logits_only=(s < len(pts_bk) - 1)
@@ -473,14 +402,13 @@ def run_self_test(
     sync_device(ours.device)
     bk_dec_ms = 1000.0 * (time.perf_counter() - t0)
 
-    min_ex = 2 if ours.model.num_dec_layers < 4 else 4
     assert m_o.sum() > 20000, f"Ours failed on bed_part_trap: {m_o.sum()} px"
     assert o_n >= 8 and not o_txt["umbrella"]["present"], "Ours failed street text grounding"
-    assert len(o_ex["masks"]) >= min_ex and int(m_bx.sum()) > 10000, "Ours failed wine glass box/exemplar"
+    assert len(o_ex["masks"]) >= 4 and int(m_bx.sum()) > 10000, "Ours failed wine glass box/exemplar"
     assert int(m_bk.sum()) > 20000 and bk_dec_ms < 150.0, f"Ours slow/bad on Bike Frame 3-click: {int(m_bk.sum())}px, {bk_dec_ms:.0f}ms"
     assert bx_ms < 100.0, f"Single box decode too slow: {bx_ms:.0f}ms"
     print(
-        f"=== EfficientViT-SAM3 ({meta['tier']}, {meta['mb']} MB, {meta['res']}^2) Single-Model Demo Self-Test PASSED on `{ours.device}` ===\n"
+        f"=== EfficientViT-SAM3 ({meta['tier']}, {meta['mb']} MB, {meta['res']}^2) Demo Self-Test PASSED on `{ours.device}` ===\n"
         f"  1. Bed Click    : SAM-1 L1 = {l1_px} px vs. Ours = {int(m_o.sum())} px (IoU={iou_o:.2f})\n"
         f"  2. Street Text  : Ours = {o_n} inst ({o_e2e_ms:.0f} ms e2e) vs. ConvNeXt-186M = {c_n} inst ({c_e2e_ms:.0f} ms e2e)\n"
         f"  3. Box / Exemp  : 1-Box = {int(m_bx.sum())} px ({bx_ms:.0f} ms) | Exemplar = {len(o_ex['masks'])} glasses ({ex_ms:.0f} ms)\n"
@@ -558,9 +486,7 @@ def generate_showcase_figure(
         (1, 2, vis_o3, f"EfficientViT-SAM3 (Ours, {tier_tag}): {len(o_ex['masks'])} glasses discovered"),
     ]
     for r, c, im, ttl in grid:
-        axes[r, c].imshow(im)
-        axes[r, c].set_title(ttl, fontsize=10.2, fontweight="bold", color="#111827", pad=5)
-        axes[r, c].axis("off")
+        axes[r, c].imshow(im); axes[r, c].set_title(ttl, fontsize=10.2, fontweight="bold", color="#111827", pad=5); axes[r, c].axis("off")
     fig.suptitle(
         f"EfficientViT-SAM3 ({tier_tag}, {meta['mb']} MB, {meta['res']}\u00d7{meta['res']}) vs. Baselines — Live Outputs on {ours.device.upper()}",
         fontsize=12.5, fontweight="bold", color="#111827", y=0.99,
@@ -570,5 +496,3 @@ def generate_showcase_figure(
     fig.savefig(out_path, dpi=200, bbox_inches="tight", facecolor="#ffffff")
     plt.close(fig)
     print(f"Saved 2x3 comparative showcase card -> {out_path}")
-
-

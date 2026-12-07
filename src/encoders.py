@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import contextlib
-import math
+import copy
 import types
 from typing import Any
 
@@ -17,7 +17,7 @@ BACKBONE_CHANNELS: dict[str, tuple[int, int, int, int, int]] = {
     "efficientvit_l1": (32, 64, 128, 256, 512),
     "convnext_base_w": (0, 128, 256, 512, 1024),
 }
-NECK_VARIANTS: tuple[str, ...] = ("dual", "shared_lite", "shared_global", "dual_global")
+NECK_VARIANTS: tuple[str, ...] = ("dual", "dual_global")
 
 
 class ResConvGN(nn.Module):
@@ -244,23 +244,6 @@ class VisionTrunk(nn.Module):
         return {"s1": f1, "s2": f2, "s3": f3, "s4": f4}
 
 
-class ConvNeXtGNBlock(nn.Module):
-    """Volta/MPS-safe `7x7` depthwise ConvNeXt-GN block (`DW7x7(d) + GN(16) + 1x1 MLP(d -> 3d -> d)`)."""
-
-    def __init__(self, dim: int = 256, mlp_ratio: int = 3, num_groups: int = 16):
-        super().__init__()
-        hidden = dim * mlp_ratio
-        self.dwconv = nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim, bias=False)
-        self.norm = nn.GroupNorm(num_groups, dim)
-        self.pw1 = nn.Conv2d(dim, hidden, kernel_size=1, bias=True)
-        self.act = nn.GELU()
-        self.pw2 = nn.Conv2d(hidden, dim, kernel_size=1, bias=True)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.norm(_conv_dw_forward_volta_safe(self.dwconv, x))
-        return x + self.pw2(self.act(self.pw1(h)))
-
-
 class SpatialReductionAttention(nn.Module):
     """Portable `16x16` spatial-reduction global SDPA block (`q` at `H×W`, pooled `k, v` at `16×16`)."""
 
@@ -308,11 +291,7 @@ class SpatialReductionAttention(nn.Module):
 
 
 class PyramidNeck(nn.Module):
-    """Unified multi-scale `[4, 8, 16]` pyramid neck supporting `"dual"`, `"shared_lite"`, and `"shared_global"`.
-
-    Registers the exact same submodule attribute names for `"dual"` and `"shared_lite"` (`0` `state_dict` key changes),
-    and adds `"shared_global"` (`2x DW7x7 ConvNeXt-GN + 16x16 global SDPA` on `256`-d `p2`, `-9.68M` params).
-    """
+    """Multi-scale `[4, 8, 16]` dual-stream pyramid neck (`"dual"` or `"dual_global"` with 16x16 global SDPA)."""
 
     def __init__(
         self,
@@ -327,33 +306,18 @@ class PyramidNeck(nn.Module):
         c0, c1, c2, c3, c4 = in_channels
         self.variant = variant
         self.has_s0 = c0 > 0
-        self.shares_highres = variant in ("shared_lite", "shared_global")
 
-        if variant == "shared_global":
-            p2_dim = d_model
-            self.lat_s2 = nn.Sequential(nn.Conv2d(c2, d_model, 1, bias=False), nn.GroupNorm(16, d_model))
-            self.lat_s3 = nn.Sequential(nn.Conv2d(c3, d_model, 1, bias=False), nn.GroupNorm(16, d_model))
-            self.lat_s4 = nn.Sequential(nn.Conv2d(c4, d_model, 1, bias=False), nn.GroupNorm(16, d_model))
-            self.fuse_p2 = nn.Sequential(
-                ConvNeXtGNBlock(d_model, mlp_ratio=3, num_groups=16),
-                ConvNeXtGNBlock(d_model, mlp_ratio=3, num_groups=16),
-                SpatialReductionAttention(d_model, num_heads=8, kv_heads=4, pool_size=16, num_groups=16),
-            )
-            self.norm_p2 = nn.GroupNorm(16, d_model)
-            self.out_p2 = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-        else:
-            p2_dim = mid_dim
-            self.lat_s2 = nn.Sequential(nn.Conv2d(c2, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
-            self.lat_s3 = nn.Sequential(nn.Conv2d(c3, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
-            self.lat_s4 = nn.Sequential(nn.Conv2d(c4, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
-            self.fuse_p2 = nn.Sequential(
-                ResConvGN(mid_dim, num_groups=24, dilation=1),
-                ResConvGN(mid_dim, num_groups=24, dilation=1),
-                ResConvGN(mid_dim, num_groups=24, dilation=2),
-                ResConvGN(mid_dim, num_groups=24, dilation=1),
-            )
-            self.norm_p2 = nn.GroupNorm(24, mid_dim)
-            self.out_p2 = nn.Conv2d(mid_dim, d_model, kernel_size=1, bias=True)
+        self.lat_s2 = nn.Sequential(nn.Conv2d(c2, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
+        self.lat_s3 = nn.Sequential(nn.Conv2d(c3, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
+        self.lat_s4 = nn.Sequential(nn.Conv2d(c4, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
+        self.fuse_p2 = nn.Sequential(
+            ResConvGN(mid_dim, num_groups=24, dilation=1),
+            ResConvGN(mid_dim, num_groups=24, dilation=1),
+            ResConvGN(mid_dim, num_groups=24, dilation=2),
+            ResConvGN(mid_dim, num_groups=24, dilation=1),
+        )
+        self.norm_p2 = nn.GroupNorm(24, mid_dim)
+        self.out_p2 = nn.Conv2d(mid_dim, d_model, kernel_size=1, bias=True)
 
         if variant == "dual_global":
             self.p2_global: nn.Module | None = SpatialReductionAttention(
@@ -364,56 +328,40 @@ class PyramidNeck(nn.Module):
         else:
             self.p2_global = None
 
-        if variant in ("dual", "dual_global"):
-            self.cfpn1_lat = nn.Conv2d(c2, d_model, 1, bias=False)
-            self.cfpn1_top = nn.Conv2d(p2_dim, d_model, 1, bias=False)
-            self.cfpn1_norm = nn.GroupNorm(16, d_model)
-            self.cfpn1_out = nn.Sequential(
-                nn.Conv2d(d_model, d_model, 3, padding=1, bias=False), nn.GroupNorm(16, d_model),
-                nn.GELU(), nn.Conv2d(d_model, d_model, 1, bias=True),
-            )
-            self.cfpn0_lat = nn.Conv2d(c1, d_model, 1, bias=False)
-            self.cfpn0_top = nn.Conv2d(d_model, d_model, 1, bias=False)
-            self.cfpn0_norm = nn.GroupNorm(16, d_model)
-            self.cfpn0_out = nn.Sequential(
-                nn.Conv2d(d_model, d_model, 3, padding=1, bias=False), nn.GroupNorm(16, d_model),
-                nn.GELU(), nn.Conv2d(d_model, d_model, 1, bias=True),
-            )
-            self.int_proj = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
+        self.cfpn1_lat = nn.Conv2d(c2, d_model, 1, bias=False)
+        self.cfpn1_top = nn.Conv2d(mid_dim, d_model, 1, bias=False)
+        self.cfpn1_norm = nn.GroupNorm(16, d_model)
+        self.cfpn1_out = nn.Sequential(
+            nn.Conv2d(d_model, d_model, 3, padding=1, bias=False), nn.GroupNorm(16, d_model),
+            nn.GELU(), nn.Conv2d(d_model, d_model, 1, bias=True),
+        )
+        self.cfpn0_lat = nn.Conv2d(c1, d_model, 1, bias=False)
+        self.cfpn0_top = nn.Conv2d(d_model, d_model, 1, bias=False)
+        self.cfpn0_norm = nn.GroupNorm(16, d_model)
+        self.cfpn0_out = nn.Sequential(
+            nn.Conv2d(d_model, d_model, 3, padding=1, bias=False), nn.GroupNorm(16, d_model),
+            nn.GELU(), nn.Conv2d(d_model, d_model, 1, bias=True),
+        )
+        self.int_proj = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
 
         self.lat_s1 = nn.Conv2d(c2, d_model, 1, bias=False)
-        self.top_p1: nn.Module = nn.Identity() if variant == "shared_global" else nn.Conv2d(p2_dim, d_model, 1, bias=False)
+        self.top_p1 = nn.Conv2d(mid_dim, d_model, 1, bias=False)
         self.norm_p1 = nn.GroupNorm(16, d_model)
-        if variant in ("dual", "dual_global"):
-            self.hr1 = nn.Sequential(
-                nn.Conv2d(d_model, 64, 3, padding=1, bias=False), nn.GroupNorm(16, 64),
-                nn.GELU(), nn.Conv2d(64, 64, 1, bias=True),
-            )
+        self.hr1 = nn.Sequential(
+            nn.Conv2d(d_model, 64, 3, padding=1, bias=False), nn.GroupNorm(16, 64),
+            nn.GELU(), nn.Conv2d(64, 64, 1, bias=True),
+        )
         self.lat_s0 = nn.Conv2d(c1, 128, 1, bias=False)
         self.top_p0 = nn.Conv2d(d_model, 128, 1, bias=False)
         self.norm_p0 = nn.GroupNorm(16, 128)
-        if variant in ("dual", "dual_global"):
-            self.hr0 = nn.Sequential(
-                nn.Conv2d(128, 32, 3, padding=1, bias=False), nn.GroupNorm(8, 32),
-                nn.GELU(), nn.Conv2d(32, 32, 1, bias=True),
-            )
+        self.hr0 = nn.Sequential(
+            nn.Conv2d(128, 32, 3, padding=1, bias=False), nn.GroupNorm(8, 32),
+            nn.GELU(), nn.Conv2d(32, 32, 1, bias=True),
+        )
         if self.has_s0:
-            s0_out = 128 if self.shares_highres else 32
-            self.s0_edge = nn.Conv2d(c0, s0_out, kernel_size=3, stride=2, padding=1, bias=True)
+            self.s0_edge = nn.Conv2d(c0, 32, kernel_size=3, stride=2, padding=1, bias=True)
             nn.init.zeros_(self.s0_edge.weight)
             nn.init.zeros_(self.s0_edge.bias)
-        if self.shares_highres:
-            self.cfpn1_proj = nn.Sequential(nn.Conv2d(d_model, d_model, 1, bias=False), nn.GroupNorm(16, d_model))
-            self.cfpn0_proj = nn.Sequential(nn.Conv2d(128, d_model, 1, bias=False), nn.GroupNorm(16, d_model))
-            self.int_proj = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-            self.hr1 = nn.Sequential(
-                nn.Conv2d(d_model, 64, 3, padding=1, bias=False), nn.GroupNorm(16, 64),
-                nn.GELU(), nn.Conv2d(64, 64, 1, bias=True),
-            )
-            self.hr0 = nn.Sequential(
-                nn.Conv2d(128, 32, 3, padding=1, bias=False), nn.GroupNorm(8, 32),
-                nn.GELU(), nn.Conv2d(32, 32, 1, bias=True),
-            )
 
     def encode_p2(self, bb: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         s2, s3, s4 = bb["s2"], bb["s3"], bb["s4"]
@@ -429,53 +377,12 @@ class PyramidNeck(nn.Module):
             fpn2 = self.p2_global(fpn2)
         return p2_mid, fpn2
 
-    def encode_shared_highres(
-        self,
-        bb: dict[str, torch.Tensor],
-        p2_mid: torch.Tensor,
-        need_p0: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        s1, s2 = bb["s1"], bb["s2"]
-        h2, w2 = s2.shape[-2:]
-        p1_mid = F.gelu(
-            self.norm_p1(self.lat_s1(s2) + F.interpolate(self.top_p1(p2_mid), size=(h2, w2), mode="bilinear", align_corners=False))
-        )
-        if not need_p0:
-            return p1_mid, None
-        h1, w1 = s1.shape[-2:]
-        p0_mid = F.gelu(
-            self.norm_p0(self.lat_s0(s1) + F.interpolate(self.top_p0(p1_mid), size=(h1, w1), mode="bilinear", align_corners=False))
-        )
-        if self.shares_highres and self.has_s0 and "s0" in bb:
-            p0_mid = p0_mid + self.s0_edge(bb["s0"])
-        return p1_mid, p0_mid
-
-    def encode_concept(
-        self,
-        bb: dict[str, torch.Tensor],
-        p2_mid: torch.Tensor,
-        fpn2: torch.Tensor,
-        shared_hr: tuple[torch.Tensor, torch.Tensor | None] | None = None,
-        need_p0: bool = True,
-    ) -> list[torch.Tensor]:
-        if self.shares_highres:
-            if shared_hr is None:
-                p1_mid, p0_mid = self.encode_shared_highres(bb, p2_mid, need_p0=need_p0)
-            else:
-                p1_mid, p0_mid = shared_hr
-                if need_p0 and p0_mid is None:
-                    _, p0_mid = self.encode_shared_highres(bb, p2_mid, need_p0=True)
-            if not need_p0:
-                return [self.cfpn1_proj(p1_mid), fpn2]
-            assert p0_mid is not None
-            return [self.cfpn0_proj(p0_mid), self.cfpn1_proj(p1_mid), fpn2]
+    def encode_concept(self, bb: dict[str, torch.Tensor], p2_mid: torch.Tensor, fpn2: torch.Tensor) -> list[torch.Tensor]:
         s1, s2 = bb["s1"], bb["s2"]
         h2, w2 = s2.shape[-2:]
         c1_mid = F.gelu(
             self.cfpn1_norm(self.cfpn1_lat(s2) + F.interpolate(self.cfpn1_top(p2_mid), size=(h2, w2), mode="bilinear", align_corners=False))
         )
-        if not need_p0:
-            return [self.cfpn1_out(c1_mid), fpn2]
         h1, w1 = s1.shape[-2:]
         c0_mid = F.gelu(
             self.cfpn0_norm(self.cfpn0_lat(s1) + F.interpolate(self.cfpn0_top(c1_mid), size=(h1, w1), mode="bilinear", align_corners=False))
@@ -483,62 +390,22 @@ class PyramidNeck(nn.Module):
         return [self.cfpn0_out(c0_mid), self.cfpn1_out(c1_mid), fpn2]
 
     def encode_interactive(
-        self,
-        bb: dict[str, torch.Tensor],
-        p2_mid: torch.Tensor,
-        fpn2: torch.Tensor,
-        shared_hr: tuple[torch.Tensor, torch.Tensor] | None = None,
+        self, bb: dict[str, torch.Tensor], p2_mid: torch.Tensor, fpn2: torch.Tensor
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        p1_mid, p0_mid = self.encode_shared_highres(bb, p2_mid) if shared_hr is None else shared_hr
-        emb2 = self.int_proj(fpn2)
+        s1, s2 = bb["s1"], bb["s2"]
+        h2, w2 = s2.shape[-2:]
+        p1_mid = F.gelu(
+            self.norm_p1(self.lat_s1(s2) + F.interpolate(self.top_p1(p2_mid), size=(h2, w2), mode="bilinear", align_corners=False))
+        )
+        h1, w1 = s1.shape[-2:]
+        p0_mid = F.gelu(
+            self.norm_p0(self.lat_s0(s1) + F.interpolate(self.top_p0(p1_mid), size=(h1, w1), mode="bilinear", align_corners=False))
+        )
         hr0 = self.hr0(p0_mid)
-        if not self.shares_highres and self.has_s0 and "s0" in bb:
+        if self.has_s0 and "s0" in bb:
             hr0 = hr0 + self.s0_edge(bb["s0"])
-        return emb2, [hr0, self.hr1(p1_mid)]
-
-    def concept_proj_modules(self) -> list[nn.Module]:
-        return [self.cfpn1_proj, self.cfpn0_proj] if self.shares_highres else self.concept_highres_modules()
-
-    def concept_highres_modules(self) -> list[nn.Module]:
-        if not self.shares_highres:
-            return [
-                self.cfpn1_lat, self.cfpn1_top, self.cfpn1_norm, self.cfpn1_out,
-                self.cfpn0_lat, self.cfpn0_top, self.cfpn0_norm, self.cfpn0_out,
-            ]
-        mods: list[nn.Module] = [
-            self.lat_s1, self.top_p1, self.norm_p1,
-            self.lat_s0, self.top_p0, self.norm_p0,
-            self.cfpn1_proj, self.cfpn0_proj,
-        ]
-        if self.has_s0:
-            mods.append(self.s0_edge)
-        return mods
-
-    def interactive_modules(self) -> list[nn.Module]:
-        if self.shares_highres:
-            return [self.int_proj, self.hr1, self.hr0]
-        mods: list[nn.Module] = [
-            self.int_proj, self.lat_s1, self.top_p1, self.norm_p1, self.hr1,
-            self.lat_s0, self.top_p0, self.norm_p0, self.hr0,
-        ]
-        if self.has_s0:
-            mods.append(self.s0_edge)
-        return mods
+        return self.int_proj(fpn2), [hr0, self.hr1(p1_mid)]
 
     def forward(self, bb: dict[str, torch.Tensor]) -> tuple[list[torch.Tensor], torch.Tensor, list[torch.Tensor]]:
         p2_mid, fpn2 = self.encode_p2(bb)
-        shared_hr = self.encode_shared_highres(bb, p2_mid) if self.shares_highres else None
-        return (
-            self.encode_concept(bb, p2_mid, fpn2, shared_hr=shared_hr),
-            *self.encode_interactive(bb, p2_mid, fpn2, shared_hr=shared_hr),
-        )
-
-
-class DualPyramidNeck(PyramidNeck):
-    def __init__(self, in_channels: tuple[int, int, int, int, int] = (32, 64, 128, 256, 512), mid_dim: int = 384, d_model: int = 256):
-        super().__init__(in_channels=in_channels, variant="dual", mid_dim=mid_dim, d_model=d_model)
-
-
-class SharedLitePyramidNeck(PyramidNeck):
-    def __init__(self, in_channels: tuple[int, int, int, int, int] = (32, 64, 128, 256, 512), mid_dim: int = 384, d_model: int = 256):
-        super().__init__(in_channels=in_channels, variant="shared_lite", mid_dim=mid_dim, d_model=d_model)
+        return self.encode_concept(bb, p2_mid, fpn2), *self.encode_interactive(bb, p2_mid, fpn2)

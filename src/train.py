@@ -16,7 +16,6 @@ import io
 import math
 import os
 import random
-import time
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -26,7 +25,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from losses import compute_text_align_loss, grounding_kd_loss, logit_kd_bce, valid_feature_kd_loss, valid_mask_loss
+from losses import compute_text_align_loss, grounding_kd_loss, valid_feature_kd_loss, valid_mask_loss
 from torch.utils.data import DataLoader, Dataset
 
 from model import (
@@ -34,14 +33,11 @@ from model import (
     AUTO_REPOS_DIR,
     LazyZipReader,
     SAM3StudentModel,
-    build_sam3_tokenizer,
-    collate_text_cache,
-    cuda_supports_hw_bf16,
     ensure_repo_paths,
-    letterbox_rgb,
     load_student_model,
     preprocess_letterbox,
 )
+from portability import cuda_supports_hw_bf16
 
 Image.MAX_IMAGE_PIXELS = None
 DEFAULT_VOCAB_FILE = Path(__file__).resolve().parent.parent / "data" / "zero_label_vocab_broad.txt"
@@ -53,9 +49,7 @@ COMPOSITIONAL_TEMPLATES = (
 )
 
 
-# ---------------------------------------------------------------------------
-# Utilities, Scheduling, and Losses
-# ---------------------------------------------------------------------------
+# --- Utilities & Scheduling ---
 
 def _amp_ctx(device: str, dtype: torch.dtype):
     return torch.autocast("cuda", dtype=dtype, cache_enabled=False) if str(device).startswith("cuda") else contextlib.nullcontext()
@@ -68,25 +62,7 @@ def build_lr_lambda(warmup_steps: int, total_steps: int):
         prog = min(1.0, max(0.0, float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))))
         return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
     return _fn
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# Unlabeled Multi-Zip Pool, Vocabulary, and Teacher Feature Cache
-# ---------------------------------------------------------------------------
+# --- Unlabeled Multi-Zip Pool & Vocabulary ---
 
 def load_vocab(vocab_file: str | Path = "") -> list[str]:
     p = Path(str(vocab_file).strip()) if str(vocab_file).strip() else DEFAULT_VOCAB_FILE
@@ -154,34 +130,6 @@ class UnlabeledImagePool(Dataset):
         return {"id": f"{Path(zp).stem}:{member}", "rgb": rgb, "x": x, "meta": meta}
 
 
-class TeacherTrunkCache:
-    """Read-only sharded zip cache of precomputed FP16 SAM 3 vision trunk features xs[-1]."""
-
-    def __init__(self, cache_dir: str | Path | None):
-        self.dir = Path(cache_dir) if cache_dir else None
-        self.index: dict[str, Path] = {}
-        self._zips: dict[tuple[int, Path], zipfile.ZipFile] = {}
-        if self.dir and self.dir.exists():
-            for sp in sorted(self.dir.glob("shard_*.zip")):
-                with zipfile.ZipFile(sp, "r") as zf:
-                    for n in zf.namelist():
-                        self.index[n] = sp
-
-    @property
-    def enabled(self) -> bool:
-        return len(self.index) > 0
-
-    def load(self, key: str) -> torch.Tensor | None:
-        sp = self.index.get(key)
-        if sp is None:
-            return None
-        zk = (os.getpid(), sp)
-        if zk not in self._zips:
-            self._zips[zk] = zipfile.ZipFile(sp, "r")
-        arr = np.load(io.BytesIO(self._zips[zk].read(key)))
-        return torch.from_numpy(arr)
-
-
 def resolve_zip_specs(args: argparse.Namespace) -> list[tuple[str, str]]:
     specs: list[tuple[str, str]] = []
     primary = Path(args.data_dir) / "train2017.zip"
@@ -196,9 +144,7 @@ def resolve_zip_specs(args: argparse.Namespace) -> list[tuple[str, str]]:
     return specs
 
 
-# ---------------------------------------------------------------------------
-# SAM 3 Teacher Loading & Feature Reconstruction
-# ---------------------------------------------------------------------------
+# --- SAM 3 Teacher Loading ---
 
 def load_frozen_sam3_teacher(repos_dir: str, device: str):
     ensure_repo_paths(repos_dir)
@@ -220,12 +166,12 @@ def save_student_ckpt(model: SAM3StudentModel, out_path: str | Path, extra: dict
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "model_state_dict": {k: v.detach().to(torch.bfloat16).cpu() for k, v in model.state_dict().items()},
-        "backbone": model.backbone_name,
+        "state_dict": {k: v.detach().to(torch.bfloat16).cpu() for k, v in model.state_dict().items()},
+        "backbone_name": model.backbone_name,
         "neck_variant": model.neck_variant,
         "img_size": model.img_size,
         "text_layers": model.text_layers,
-        "text_svd_rank": model.text_svd_rank,
+        "text_rank": model.text_rank,
     }
     if extra:
         payload.update(extra)
@@ -233,9 +179,7 @@ def save_student_ckpt(model: SAM3StudentModel, out_path: str | Path, extra: dict
     print(f"Saved checkpoint -> {p} ({p.stat().st_size / (1024 * 1024):.1f} MB)")
 
 
-# ---------------------------------------------------------------------------
-# Distillation Stages
-# ---------------------------------------------------------------------------
+# --- Distillation Stages ---
 
 def build_teacher_cache(args: argparse.Namespace, sam3, device: str, amp_dtype: torch.dtype) -> None:
     pool = UnlabeledImagePool(resolve_zip_specs(args), img_size=1008)
@@ -384,16 +328,16 @@ def run_phase_wiseft(args: argparse.Namespace) -> None:
     """Eq. (4): WiSE-FT linear weight interpolation theta_alpha = (1-a)*theta_a + a*theta_b."""
     a = torch.load(args.wiseft_a, map_location="cpu", weights_only=False)
     b = torch.load(args.wiseft_b, map_location="cpu", weights_only=False)
-    sd_a, sd_b = a["model_state_dict"], b["model_state_dict"]
+    key = "state_dict" if "state_dict" in b else "model_state_dict"
+    sd_a, sd_b = a[key], b[key]
     alpha = float(args.alpha)
-    merged = {}
-    for k, vb in sd_b.items():
-        if k in sd_a and sd_a[k].shape == vb.shape and vb.is_floating_point():
-            merged[k] = ((1.0 - alpha) * sd_a[k].float() + alpha * vb.float()).to(vb.dtype)
-        else:
-            merged[k] = vb.clone()
+    merged = {
+        k: (((1.0 - alpha) * sd_a[k].float() + alpha * vb.float()).to(vb.dtype)
+            if (k in sd_a and sd_a[k].shape == vb.shape and vb.is_floating_point()) else vb.clone())
+        for k, vb in sd_b.items()
+    }
     out = dict(b)
-    out["model_state_dict"] = merged
+    out[key] = merged
     Path(args.out_ckpt).parent.mkdir(parents=True, exist_ok=True)
     torch.save(out, args.out_ckpt)
     print(f"Saved WiSE-FT (alpha={alpha:.2f}) -> {args.out_ckpt}")
@@ -488,9 +432,7 @@ def run_phase_interactive(args: argparse.Namespace, model: SAM3StudentModel, sam
     save_student_ckpt(model, args.out_ckpt)
 
 
-# ---------------------------------------------------------------------------
-# CLI Entrypoint
-# ---------------------------------------------------------------------------
+# --- CLI Entrypoint ---
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="EfficientViT-SAM3 Three-Stage Label-Free Distillation")
@@ -498,20 +440,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--backbone", type=str, default="efficientvit_l1", choices=("efficientvit_l1", "convnext_base_w"))
     p.add_argument("--neck_variant", type=str, default="dual_global", choices=("dual", "dual_global"))
     p.add_argument("--img_size", type=int, default=1024)
-    p.add_argument("--data_dir", type=str, default=AUTO_DATA_DIR)
-    p.add_argument("--repos_dir", type=str, default=AUTO_REPOS_DIR)
-    p.add_argument("--extra_unlabeled_zips", type=str, default="")
-    p.add_argument("--vocab_file", type=str, default=str(DEFAULT_VOCAB_FILE))
-    p.add_argument("--init_ckpt", type=str, default="")
-    p.add_argument("--warmstart_student_ckpt", type=str, default="")
+    p.add_argument("--data_dir", type=str, default=AUTO_DATA_DIR); p.add_argument("--repos_dir", type=str, default=AUTO_REPOS_DIR)
+    p.add_argument("--extra_unlabeled_zips", type=str, default=""); p.add_argument("--vocab_file", type=str, default=str(DEFAULT_VOCAB_FILE))
+    p.add_argument("--init_ckpt", type=str, default=""); p.add_argument("--warmstart_student_ckpt", type=str, default="")
     p.add_argument("--out_ckpt", type=str, default="checkpoints/efficientvit_sam3_136m.pt")
-    p.add_argument("--wiseft_a", type=str, default="")
-    p.add_argument("--wiseft_b", type=str, default="")
-    p.add_argument("--alpha", type=float, default=0.50)
-    p.add_argument("--build_teacher_cache", action="store_true")
-    p.add_argument("--teacher_cache_dir", type=str, default="")
-    p.add_argument("--cache_max_images", type=int, default=0)
-    p.add_argument("--cache_shard_size", type=int, default=128)
+    p.add_argument("--wiseft_a", type=str, default=""); p.add_argument("--wiseft_b", type=str, default=""); p.add_argument("--alpha", type=float, default=0.50)
+    p.add_argument("--build_teacher_cache", action="store_true"); p.add_argument("--teacher_cache_dir", type=str, default="")
+    p.add_argument("--cache_max_images", type=int, default=0); p.add_argument("--cache_shard_size", type=int, default=128)
     p.add_argument("--steps", type=int, default=3000)
     p.add_argument("--batch_size", type=int, default=4)
     p.add_argument("--prompts_per_image", type=int, default=4)
@@ -540,10 +475,10 @@ def main() -> None:
 
     ckpt_in = args.init_ckpt or args.warmstart_student_ckpt
     if ckpt_in:
-        model = load_student_model(ckpt_in, repos_dir=args.repos_dir, device=device, img_size=args.img_size)
+        model, _ = load_student_model(ckpt_in, repos_dir=args.repos_dir, device=device, eval_mode=False)
     else:
         model = SAM3StudentModel(
-            backbone=args.backbone, neck_variant=args.neck_variant, img_size=args.img_size, repos_dir=args.repos_dir
+            backbone_name=args.backbone, neck_variant=args.neck_variant, img_size=args.img_size, repos_dir=args.repos_dir
         ).to(device)
 
     dispatch = {
