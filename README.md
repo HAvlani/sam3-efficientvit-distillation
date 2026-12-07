@@ -119,16 +119,26 @@ all_out = pred.predict_click_find_all(single_click_xy, threshold=0.35)   # 1-Cli
 ```
 
 ```bash
+# Push-the-button reproduction script (self-test, live demo, full eval, or full 3-stage training)
+./reproduce.sh --self-test     # Verify all 5 prompt modes + latency on CUDA / MPS / CPU (~30s)
+./reproduce.sh --demo          # Launch live single-model 5-mode studio on http://127.0.0.1:7860
+./reproduce.sh --eval          # Run full protocol-matched raw evaluation (zero post-processing)
+./reproduce.sh --train         # Run full 3-stage zero-label distillation pipeline
+```
+
+Or invoke individual scripts directly:
+
+```bash
 # Cache SAM 3 FP16 trunk features once (2.5 MB/img, zero human labels)
 python src/train.py --build_teacher_cache --teacher_cache_dir data/sam3_tcache
 
 # Stage 1 -> Stage 2 -> Stage 3 zero-label distillation
 python src/train.py --phase pyramid     --img_size 1024 --teacher_cache_dir data/sam3_tcache --out_ckpt checkpoints/p1.pt
-python src/train.py --phase grounding   --init_ckpt checkpoints/p1.pt --tune_readout --teacher_cache_dir data/sam3_tcache --out_ckpt checkpoints/p2.pt
-python src/train.py --phase interactive --init_ckpt checkpoints/p2.pt --max_proposals 3 --teacher_cache_dir data/sam3_tcache --out_ckpt checkpoints/final.pt
+python src/train.py --phase grounding   --warmstart_student_ckpt checkpoints/p1.pt --neck_variant dual_global --vocab_file data/zero_label_vocab_broad.txt --teacher_cache_dir data/sam3_tcache --out_ckpt checkpoints/p2.pt
+python src/train.py --phase interactive --init_ckpt checkpoints/p2.pt --num_rollout_clicks 4 --teacher_cache_dir data/sam3_tcache --out_ckpt checkpoints/final.pt
 
 # Launch live interactive 5-mode demo (CUDA / Apple Silicon MPS / CPU)
-python demo.py                 # 136M flagship @ 896^2 (or --fast for 112M speed tier)
+python demo.py                 # Launch 136.2M EfficientViT-SAM3 interactive studio (1024^2)
 
 # Protocol-matched raw evaluation (zero post-processing heuristics)
 python src/eval.py --mode full --ckpt checkpoints/final.pt --out_json results/eval_full_final.json

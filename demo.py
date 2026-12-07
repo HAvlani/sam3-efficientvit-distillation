@@ -50,7 +50,7 @@ from model import (  # noqa: E402
 )
 
 EVIT_SAM_L1_URL = "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/efficientvit_sam_l1.pt"
-DEFAULT_THRESHOLD = 0.40  # Matches SA-Co/Gold dev-calibrated tau=0.40
+DEFAULT_THRESHOLD = 0.50
 MAX_UPLOAD_SIDE = 1600
 
 BASE_CNX = "ConvNeXt-SAM3 (186M)"
@@ -1242,17 +1242,13 @@ def launch_gradio(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="EfficientViT-SAM3 — Minimal Single-Screen Demo")
-    parser.add_argument("--ckpt", type=str, default=None, help="Explicit checkpoint path for Ours (overrides --fast/--turbo)")
-    parser.add_argument("--fast", action="store_true", help="Select 112M Fast checkpoint (checkpoints/efficientvit_sam3_112m.pt)")
-    parser.add_argument("--turbo", action="store_true", help="Select 104M Turbo checkpoint (checkpoints/efficientvit_sam3_turbo.pt)")
-    parser.add_argument("--fast_ckpt", type=str, default=str(ROOT_DIR / "checkpoints" / "efficientvit_sam3_112m.pt"))
-    parser.add_argument("--turbo_ckpt", type=str, default=str(ROOT_DIR / "checkpoints" / "efficientvit_sam3_turbo.pt"))
+    parser = argparse.ArgumentParser(description="EfficientViT-SAM3 — Interactive 5-Mode Demo")
+    parser.add_argument("--ckpt", type=str, default=None, help="Checkpoint path for EfficientViT-SAM3 (default: 136M)")
     parser.add_argument("--l1_ckpt", type=str, default=str(ROOT_DIR / "checkpoints" / "efficientvit_sam_l1.pt"))
     parser.add_argument("--cnx_ckpt", type=str, default=str(ROOT_DIR / "checkpoints" / "convnext_sam3_186m.pt"))
     parser.add_argument("--repos_dir", type=str, default=str(ROOT_DIR / "repos"))
     parser.add_argument("--device", type=str, default=None, help="cuda, mps, or cpu (auto-detected if omitted)")
-    parser.add_argument("--img_size", type=int, default=896, help="Inference resolution for Ours (896 matched to ConvNeXt, or 1024)")
+    parser.add_argument("--img_size", type=int, default=1024, help="Inference resolution (default: 1024)")
     parser.add_argument("--no-baselines", action="store_true", help="Load only EfficientViT-SAM3")
     parser.add_argument("--self-test", action="store_true", help="Run automated verification & exit")
     parser.add_argument("--showcase", action="store_true", help="Export 2x3 comparative showcase card & exit")
@@ -1261,14 +1257,7 @@ def main() -> None:
     parser.add_argument("--share", action="store_true")
     args = parser.parse_args()
 
-    if args.ckpt is not None:
-        selected_ckpt = Path(args.ckpt)
-    elif args.turbo:
-        selected_ckpt = Path(args.turbo_ckpt)
-    elif args.fast:
-        selected_ckpt = Path(args.fast_ckpt)
-    else:
-        selected_ckpt = ROOT_DIR / "checkpoints" / DEFAULT_RELEASE_CKPT_NAME
+    selected_ckpt = Path(args.ckpt) if args.ckpt is not None else (ROOT_DIR / "checkpoints" / DEFAULT_RELEASE_CKPT_NAME)
 
     target_dev = args.device or (
         "cuda" if torch.cuda.is_available() else ("mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu")

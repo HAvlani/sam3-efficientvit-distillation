@@ -76,3 +76,6 @@ results/*.png
 Thumbs.db
 .vscode/
 .idea/
+
+# Keep private engineering log local only
+docs/PROCESS_AND_DECISIONS.md
