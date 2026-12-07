@@ -88,7 +88,8 @@ def grounding_kd_loss(s_out: dict[str, torch.Tensor], t_out: dict[str, torch.Ten
         sb_np, tb_np = sb_all[b].detach().cpu().numpy(), tb_all[b, keep].cpu().numpy()
         ri, ci = linear_sum_assignment(5.0 * np.abs(sb_np[:, None, :] - tb_np[None, :, :]).sum(-1) - 2.0 * _giou_np(_cxcywh_to_xyxy(sb_all[b]).detach().cpu().numpy(), _cxcywh_to_xyxy(tb_all[b, keep]).cpu().numpy()))
         ti = keep.cpu().numpy()[ci]
-        matches.append((ri, ti)); n_m += 1
+        matches.append((ri, ti))
+        n_m += 1
         sb_m, tb_m = sb_all[b, ri], tb_all[b, ti]
         giou_d = np.diag(_giou_np(_cxcywh_to_xyxy(sb_m).detach().cpu().numpy(), _cxcywh_to_xyxy(tb_m).cpu().numpy()))
         loss_box = loss_box + 5.0 * F.l1_loss(sb_m, tb_m) + 2.0 * (1.0 - torch.as_tensor(giou_d, device=sb_m.device, dtype=torch.float32).mean())

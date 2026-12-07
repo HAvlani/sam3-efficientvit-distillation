@@ -126,7 +126,8 @@ def load_example_rgb(name: str) -> np.ndarray:
     if p.exists():
         return np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
     img = np.full((480, 640, 3), 240, dtype=np.uint8)
-    cv2.circle(img, (200, 240), 70, (215, 65, 55), -1); cv2.circle(img, (440, 240), 70, (215, 65, 55), -1)
+    cv2.circle(img, (200, 240), 70, (215, 65, 55), -1)
+    cv2.circle(img, (440, 240), 70, (215, 65, 55), -1)
     return img
 
 
@@ -160,15 +161,18 @@ class EfficientViTSamL1Baseline:
     def ensure_image(self, rgb: np.ndarray) -> float:
         sig = _img_sig(rgb)
         if self._img_id != sig:
-            sync_device(self.device); t0 = time.perf_counter()
-            self.pred.set_image(rgb); sync_device(self.device)
+            sync_device(self.device)
+            t0 = time.perf_counter()
+            self.pred.set_image(rgb)
+            sync_device(self.device)
             self._img_id, self._pts_key, self._low_res, self._last_enc_ms = sig, (), None, 1000.0 * (time.perf_counter() - t0)
             return self._last_enc_ms
         return 0.0
 
     @torch.inference_mode()
     def predict_points(self, pts: np.ndarray, lbls: np.ndarray) -> tuple[np.ndarray, float]:
-        sync_device(self.device); t0 = time.perf_counter()
+        sync_device(self.device)
+        t0 = time.perf_counter()
         pk = _pts_key(pts, lbls)
         start, lr = (len(pts) - 1, self._low_res) if (len(pts) > 1 and self._low_res is not None and pk[:-1] == self._pts_key) else (0, None)
         for step in range(start, len(pts)):
@@ -181,7 +185,8 @@ class EfficientViTSamL1Baseline:
 
     @torch.inference_mode()
     def predict_box(self, box_xyxy: np.ndarray) -> tuple[np.ndarray, float]:
-        sync_device(self.device); t0 = time.perf_counter()
+        sync_device(self.device)
+        t0 = time.perf_counter()
         ms, _, _ = self.pred.predict(box=box_xyxy, multimask_output=False)
         sync_device(self.device)
         return ms[0].astype(bool), 1000.0 * (time.perf_counter() - t0)
@@ -191,38 +196,59 @@ def _prewarm_models(ours: SAM3StudentPredictor, l1: EfficientViTSamL1Baseline | 
     rgb = load_example_rgb("street_multiconcept.jpg")
     pts3, lbls3, bx = np.array([[200.0, 300.0], [220.0, 310.0], [180.0, 290.0]], np.float32), np.array([1, 0, 1], np.int64), np.array([100.0, 150.0, 260.0, 320.0], np.float32)
     if l1 is not None:
-        l1.ensure_image(rgb); l1.predict_points(pts3[:1], lbls3[:1]); l1.predict_box(bx); l1.pred.reset_image()
+        l1.ensure_image(rgb)
+        l1.predict_points(pts3[:1], lbls3[:1])
+        l1.predict_box(bx)
+        l1.pred.reset_image()
         l1._img_id, l1._pts_key, l1._low_res = None, (), None
         sync_device(l1.device)
     ours.set_image(rgb)
     _, _, lr1 = ours.predict_points(pts3[:1], lbls3[:1], multimask_output=True, return_logits_only=True)
     _, _, lr2 = ours.predict_points(pts3[:2], lbls3[:2], mask_input=lr1, multimask_output=False, return_logits_only=True)
     ours.predict_points(pts3[:3], lbls3[:3], mask_input=lr2, multimask_output=False)
-    ours.predict_box(bx); ours.predict_exemplar(bx, threshold=DEFAULT_THRESHOLD); ours.predict_text(["bicycle", "car", "traffic light", "umbrella"], threshold=DEFAULT_THRESHOLD)
-    ours.clear_text_cache(); sync_device(ours.device)
+    ours.predict_box(bx)
+    ours.predict_exemplar(bx, threshold=DEFAULT_THRESHOLD)
+    ours.predict_text(["bicycle", "car", "traffic light", "umbrella"], threshold=DEFAULT_THRESHOLD)
+    ours.clear_text_cache()
+    sync_device(ours.device)
 
 
 def run_self_test(ours: SAM3StudentPredictor, l1: EfficientViTSamL1Baseline | None, ckpt_path: Path | None = None) -> None:
     meta = _describe_ours(ours, ckpt_path)
     _prewarm_models(ours, l1)
     rgb_bed, pt_bed, lb_bed = load_example_rgb("bed_part_trap.jpg"), np.array([[485.0, 298.0]], np.float32), np.array([1], np.int64)
-    ours.set_image(rgb_bed); m_o, iou_o, _ = ours.predict_points(pt_bed, lb_bed, multimask_output=True)
+    ours.set_image(rgb_bed)
+    m_o, iou_o, _ = ours.predict_points(pt_bed, lb_bed, multimask_output=True)
     l1_px = (l1.ensure_image(rgb_bed), int(l1.predict_points(pt_bed, lb_bed)[0].sum()))[1] if l1 is not None else -1
 
     rgb_st, prompts = load_example_rgb("street_multiconcept.jpg"), ["bicycle", "car", "traffic light", "umbrella"]
-    sync_device(ours.device); t0 = time.perf_counter(); ours.set_image(rgb_st); o_txt = ours.predict_text(prompts, threshold=DEFAULT_THRESHOLD); sync_device(ours.device)
+    sync_device(ours.device)
+    t0 = time.perf_counter()
+    ours.set_image(rgb_st)
+    o_txt = ours.predict_text(prompts, threshold=DEFAULT_THRESHOLD)
+    sync_device(ours.device)
     o_ms, o_n = 1000.0 * (time.perf_counter() - t0), sum(len(o_txt[k]["masks"]) for k in prompts[:3])
 
     rgb_tab, box_wg = load_example_rgb("tabletop_exemplar.jpg"), np.array([0.0, 141.0, 130.0, 473.0], np.float32)
-    ours.set_image(rgb_tab); sync_device(ours.device)
-    t0 = time.perf_counter(); m_bx, _ = ours.predict_box(box_wg); sync_device(ours.device); bx_ms = 1000.0 * (time.perf_counter() - t0)
-    t0 = time.perf_counter(); o_ex = ours.predict_exemplar(box_wg, threshold=DEFAULT_THRESHOLD); sync_device(ours.device); ex_ms = 1000.0 * (time.perf_counter() - t0)
+    ours.set_image(rgb_tab)
+    sync_device(ours.device)
+    t0 = time.perf_counter()
+    m_bx, _ = ours.predict_box(box_wg)
+    sync_device(ours.device)
+    bx_ms = 1000.0 * (time.perf_counter() - t0)
+    t0 = time.perf_counter()
+    o_ex = ours.predict_exemplar(box_wg, threshold=DEFAULT_THRESHOLD)
+    sync_device(ours.device)
+    ex_ms = 1000.0 * (time.perf_counter() - t0)
 
     rgb_bk, pts_bk, lbls_bk = load_example_rgb("thin_structure.jpg"), np.array(SCENES[4]["pts"], np.float32), np.array(SCENES[4]["lbls"], np.int64)
-    ours.set_image(rgb_bk); sync_device(ours.device); t0, lr = time.perf_counter(), None
+    ours.set_image(rgb_bk)
+    sync_device(ours.device)
+    t0, lr = time.perf_counter(), None
     for s in range(len(pts_bk)):
         m_bk, _, lr = ours.predict_points(pts_bk[: s + 1], lbls_bk[: s + 1], mask_input=lr, multimask_output=(s == 0), return_logits_only=(s < len(pts_bk) - 1))
-    sync_device(ours.device); bk_ms = 1000.0 * (time.perf_counter() - t0)
+    sync_device(ours.device)
+    bk_ms = 1000.0 * (time.perf_counter() - t0)
 
     assert m_o.sum() > 20000 and o_n >= 8 and not o_txt["umbrella"]["present"] and len(o_ex["masks"]) >= 4 and m_bx.sum() > 10000 and m_bk.sum() > 20000 and bk_ms < 150.0 and bx_ms < 100.0
     print(

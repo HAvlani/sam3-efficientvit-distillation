@@ -95,8 +95,8 @@ all_out      = pred.predict_click_find_all(pt_xy, threshold=0.50)
 │   ├── losses.py         # Three-stage label-free distillation losses
 │   ├── train.py          # Distillation pipeline (Stages 1–3 + WiSE-FT)
 │   ├── eval.py           # Interactive, open-vocabulary, and latency evaluation
-│   └── demo_helpers.py   # Rendering overlays, baselines, and automated self-test
-├── demo.py               # Interactive 5-mode Gradio studio
+│   └── demo_helpers.py   # Rendering overlays, SAM-1 baseline wrapper, and self-test
+├── demo.py               # Interactive 5-mode Gradio demo
 ├── reproduce.sh          # One-command reproduction script
 ├── data/                 # Standalone open-vocabulary phrase list
 ├── examples/             # Sample images for the interactive demo
@@ -106,6 +106,21 @@ all_out      = pred.predict_click_find_all(pt_xy, threshold=0.50)
 
 ---
 
+## Citation
+
+If you find this work or codebase useful in your research, please cite:
+
+```bibtex
+@misc{lipschitz2026efficientvitsam3,
+  title  = {EfficientViT-SAM3: Label-Free Distillation of SAM 3 into a Portable Multi-Prompt Segmentation Model},
+  author = {Lipschitz, Nicole and Melwani, Arjun and Avlani, Harshil},
+  year   = {2026},
+  url    = {https://github.com/HAvlani/sam3-efficientvit-distillation}
+}
+```
+
+---
+
 ## License
 
-Released under the [MIT License](LICENSE).
+Research release under the [MIT License](LICENSE).

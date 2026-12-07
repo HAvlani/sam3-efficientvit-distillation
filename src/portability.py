@@ -365,10 +365,12 @@ def _patch_sam3_device_portability() -> None:
                 normed = out_norm(output)
                 if li != len(self.layers) - 1:
                     new_ref = (box_head(normed if self.use_normed_output_consistently else output) + inverse_sigmoid(reference_boxes)).sigmoid()
-                    reference_boxes = new_ref.detach(); inter_ref.append(new_ref)
+                    reference_boxes = new_ref.detach()
+                    inter_ref.append(new_ref)
                 inter.append(normed)
                 if has_pres and (torch.is_grad_enabled() or li == len(self.layers) - 1):
-                    inter_pres.append(self.presence_token_head(self.presence_token_out_norm(pres_out)).squeeze(-1)); pres_feats = pres_out.clone()
+                    inter_pres.append(self.presence_token_head(self.presence_token_out_norm(pres_out)).squeeze(-1))
+                    pres_feats = pres_out.clone()
             return torch.stack(inter), torch.stack(inter_ref), (torch.stack(inter_pres) if has_pres else None), pres_feats
 
         TransformerDecoder._get_rpb_matrix, TransformerDecoder.forward, TransformerDecoder._layer0_rpb_patched = _fast_rpb, _fast_dec, True
@@ -417,8 +419,10 @@ def _patch_sam3_device_portability() -> None:
             dev = sf.device
             mc = self.__dict__.setdefault("_enc_meta_cache", {})
             if (h_i, w_i, bs, dev) not in mc:
-                ss = torch.tensor([(h_i, w_i)], dtype=torch.long, device=dev); ss._py_hw = (h_i, w_i)
-                vr = torch.ones((bs, 1, 2), dtype=torch.float32, device=dev); vr._all_ones = True
+                ss = torch.tensor([(h_i, w_i)], dtype=torch.long, device=dev)
+                ss._py_hw = (h_i, w_i)
+                vr = torch.ones((bs, 1, 2), dtype=torch.float32, device=dev)
+                vr._all_ones = True
                 mc[(h_i, w_i, bs, dev)] = (ss, torch.zeros((1,), dtype=torch.long, device=dev), vr)
             ss, lsi, vr = mc[(h_i, w_i, bs, dev)]
             hdt = sf.dtype if sf.dtype in _HALF else None

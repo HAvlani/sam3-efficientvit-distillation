@@ -45,7 +45,8 @@ def _step_opt(loss: torch.Tensor, params: list[torch.nn.Parameter], opt, sched) 
     opt.zero_grad(set_to_none=True)
     loss.backward()
     torch.nn.utils.clip_grad_norm_(params, 1.0)
-    opt.step(); sched.step()
+    opt.step()
+    sched.step()
 
 
 def _cycle(loader):
@@ -64,14 +65,17 @@ def sample_candidates(vocab: list[str], rng: random.Random, k_pool: int, pos_hin
     for p in (pos_hint or [])[:2]:
         s = p.strip().lower()
         if s and s not in seen:
-            seen.add(s); out.append(s)
+            seen.add(s)
+            out.append(s)
     if pos_hint and len(out) < k_pool and rng.random() < 0.5 and len((bn := rng.choice(pos_hint)).split()) <= 2:
         c = rng.choice(TEMPLATES).format(n=bn)
         if c not in seen:
-            seen.add(c); out.append(c)
+            seen.add(c)
+            out.append(c)
     while len(out) < k_pool and len(seen) < len(vocab):
         if (c := rng.choice(vocab)) not in seen:
-            seen.add(c); out.append(c)
+            seen.add(c)
+            out.append(c)
     return out
 
 
@@ -128,7 +132,8 @@ def teacher_vision_forward(sam3, rgbs: list[np.ndarray], device: str, amp_dtype:
 
 
 def save_student_ckpt(model: SAM3StudentModel, out_path: str | Path, extra: dict[str, Any] | None = None) -> None:
-    p = Path(out_path); p.parent.mkdir(parents=True, exist_ok=True)
+    p = Path(out_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
     torch.save({"state_dict": {k: v.detach().to(torch.bfloat16).cpu() for k, v in model.state_dict().items()}, "backbone_name": model.backbone_name, "neck_variant": model.neck_variant, "img_size": model.img_size, "text_layers": model.text_layers, "text_rank": model.text_rank, **(extra or {})}, p)
     print(f"Saved checkpoint -> {p} ({p.stat().st_size / (1024 * 1024):.1f} MB)")
 
@@ -158,7 +163,8 @@ def run_phase_pyramid(args: argparse.Namespace, model: SAM3StudentModel, sam3, d
     for p in model.parameters():
         p.requires_grad_(False)
     params = list(model.trunk.parameters()) + list(model.neck.parameters())
-    model.trunk.train(); model.neck.train()
+    model.trunk.train()
+    model.neck.train()
     opt, sched = _make_opt_sched(params, args.lr, args.steps)
     for step in range(1, args.steps + 1):
         batch = next(it)
@@ -181,7 +187,8 @@ def run_phase_grounding(args: argparse.Namespace, model: SAM3StudentModel, sam3,
         p.requires_grad_(False)
     for m in (model.text_encoder, model.grounding_head, model.prompt_encoder, model.mask_decoder):
         m.eval()
-    model.neck.train(); model.grounding_head.segmentation_head.train()
+    model.neck.train()
+    model.grounding_head.segmentation_head.train()
     params = list(model.neck.parameters()) + list(model.grounding_head.segmentation_head.parameters()) + ([] if args.freeze_trunk else list(model.trunk.parameters()))
     model.trunk.eval() if args.freeze_trunk else model.trunk.train()
     opt, sched = _make_opt_sched(params, args.lr, args.steps)
@@ -228,7 +235,8 @@ def run_phase_interactive(args: argparse.Namespace, model: SAM3StudentModel, sam
         p.requires_grad_(False)
     model.eval()
     params = list(model.prompt_encoder.parameters()) + list(model.mask_decoder.parameters())
-    model.prompt_encoder.train(); model.mask_decoder.train()
+    model.prompt_encoder.train()
+    model.mask_decoder.train()
     opt, sched = _make_opt_sched(params, args.lr, args.steps)
     rng = random.Random(42)
     for step in range(1, args.steps + 1):
@@ -253,7 +261,8 @@ def run_phase_interactive(args: argparse.Namespace, model: SAM3StudentModel, sam
                     total_loss, cur_lg = total_loss + valid_mask_loss(s_lg, tgt_lg, tgt_bin, nh224, nw224), s_lg
             low_in = cur_lg.detach().clamp(-32.0, 32.0)
             nx, ny, nl = _sample_error_click((tgt_bin[0, 0, :nh224, :nw224] > 0.5).cpu().numpy(), (cur_lg[0, 0, :nh224, :nw224] > 0.0).detach().cpu().numpy(), rng)
-            pts.append([nx, ny]); lbls.append(nl)
+            pts.append([nx, ny])
+            lbls.append(nl)
         _step_opt(total_loss, params, opt, sched)
         if step % 100 == 0 or step == args.steps:
             print(f"[interactive] step {step}/{args.steps} loss={total_loss.item():.4f}")
@@ -265,13 +274,26 @@ def main() -> None:
     p.add_argument("--phase", default="", choices=("", "text_align", "pyramid", "grounding", "wiseft", "interactive"))
     p.add_argument("--backbone", default="efficientvit_l1", choices=("efficientvit_l1", "convnext_base_w"))
     p.add_argument("--neck_variant", default="dual_global", choices=("dual", "dual_global"))
-    p.add_argument("--img_size", type=int, default=1024); p.add_argument("--data_dir", default=AUTO_DATA_DIR); p.add_argument("--repos_dir", default=AUTO_REPOS_DIR)
-    p.add_argument("--extra_unlabeled_zips", default=""); p.add_argument("--vocab_file", default=str(DEFAULT_VOCAB_FILE))
-    p.add_argument("--init_ckpt", default=""); p.add_argument("--warmstart_student_ckpt", default=""); p.add_argument("--out_ckpt", default="checkpoints/efficientvit_sam3_136m.pt")
-    p.add_argument("--wiseft_a", default=""); p.add_argument("--wiseft_b", default=""); p.add_argument("--alpha", type=float, default=0.50)
-    p.add_argument("--steps", type=int, default=3000); p.add_argument("--batch_size", type=int, default=4); p.add_argument("--prompts_per_image", type=int, default=4)
-    p.add_argument("--lr", type=float, default=1.0e-4); p.add_argument("--aux_dec_weight", type=float, default=0.4); p.add_argument("--multiscale_crop_prob", type=float, default=0.25)
-    p.add_argument("--num_rollout_clicks", type=int, default=4); p.add_argument("--freeze_trunk", action="store_true"); p.add_argument("--num_workers", type=int, default=4)
+    p.add_argument("--img_size", type=int, default=1024)
+    p.add_argument("--data_dir", default=AUTO_DATA_DIR)
+    p.add_argument("--repos_dir", default=AUTO_REPOS_DIR)
+    p.add_argument("--extra_unlabeled_zips", default="")
+    p.add_argument("--vocab_file", default=str(DEFAULT_VOCAB_FILE))
+    p.add_argument("--init_ckpt", default="")
+    p.add_argument("--warmstart_student_ckpt", default="")
+    p.add_argument("--out_ckpt", default="checkpoints/efficientvit_sam3_136m.pt")
+    p.add_argument("--wiseft_a", default="")
+    p.add_argument("--wiseft_b", default="")
+    p.add_argument("--alpha", type=float, default=0.50)
+    p.add_argument("--steps", type=int, default=3000)
+    p.add_argument("--batch_size", type=int, default=4)
+    p.add_argument("--prompts_per_image", type=int, default=4)
+    p.add_argument("--lr", type=float, default=1.0e-4)
+    p.add_argument("--aux_dec_weight", type=float, default=0.4)
+    p.add_argument("--multiscale_crop_prob", type=float, default=0.25)
+    p.add_argument("--num_rollout_clicks", type=int, default=4)
+    p.add_argument("--freeze_trunk", action="store_true")
+    p.add_argument("--num_workers", type=int, default=4)
     args = p.parse_args()
     if args.phase == "wiseft":
         return run_phase_wiseft(args)

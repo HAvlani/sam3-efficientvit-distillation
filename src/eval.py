@@ -65,7 +65,8 @@ def eval_interactive_items(pred_api: SAM3StudentPredictor, items: list[tuple[np.
             pts, lbls, cur, lr = [], [], None, None
             for step in range(3):
                 pt, lb = next_error_click(gt, cur)
-                pts.append(pt); lbls.append(lb)
+                pts.append(pt)
+                lbls.append(lb)
                 if step == 0:
                     all_m, _, best, lr = pred_api.predict_points(np.array(pts, np.float32), np.array(lbls, np.int64), multimask_output=True, return_all_masks=True)
                     cur = all_m[best]
@@ -92,7 +93,8 @@ def load_coco_interactive_items(data_dir: Path, max_imgs: int = 1000, seed: int 
     if not ann.exists() or not zp.exists():
         return []
     coco, reader = COCO(str(ann)), LazyZipReader(zp)
-    img_ids = sorted(coco.getImgIds()); random.Random(seed).shuffle(img_ids)
+    img_ids = sorted(coco.getImgIds())
+    random.Random(seed).shuffle(img_ids)
     items = []
     for iid in img_ids[:max_imgs]:
         anns = [a for a in coco.loadAnns(coco.getAnnIds(imgIds=iid)) if not a.get("iscrowd", 0)]
@@ -123,7 +125,8 @@ def eval_coco_concept(pred_api: SAM3StudentPredictor, data_dir: Path, max_imgs: 
     coco, reader = COCO(str(ann)), LazyZipReader(zp)
     cats = coco.loadCats(coco.getCatIds())
     cat_names, cat_ids = [c["name"] for c in cats], [c["id"] for c in cats]
-    img_ids = sorted(coco.getImgIds()); random.Random(42).shuffle(img_ids)
+    img_ids = sorted(coco.getImgIds())
+    random.Random(42).shuffle(img_ids)
     eval_ids, det_res, seg_res = img_ids[:max_imgs], [], []
     for iid in eval_ids:
         pred_api.set_image(reader.read_rgb(f"val2017/{coco.loadImgs(iid)[0]['file_name']}"))
@@ -142,7 +145,9 @@ def eval_coco_concept(pred_api: SAM3StudentPredictor, data_dir: Path, max_imgs: 
             continue
         ev = COCOeval(coco, coco.loadRes(res), "bbox" if kind == "det" else "segm")
         ev.params.imgIds = eval_ids
-        ev.evaluate(); ev.accumulate(); ev.summarize()
+        ev.evaluate()
+        ev.accumulate()
+        ev.summarize()
         metrics[f"{kind}_ap"] = round(100.0 * float(ev.stats[0]), 2)
     return metrics
 
@@ -172,10 +177,15 @@ def bench_latency(pred_api: SAM3StudentPredictor, n_warm: int = 10, n_run: int =
 
 def main() -> None:
     p = argparse.ArgumentParser(description="EfficientViT-SAM3 Evaluation Suite")
-    p.add_argument("--mode", default="full", choices=("dev", "full")); p.add_argument("--ckpt", required=True)
-    p.add_argument("--tag", default="efficientvit_sam3_136m"); p.add_argument("--data_dir", default=AUTO_DATA_DIR)
-    p.add_argument("--repos_dir", default=AUTO_REPOS_DIR); p.add_argument("--out_json", required=True)
-    p.add_argument("--saco_out_json", default=""); p.add_argument("--num_coco_imgs", type=int, default=500); p.add_argument("--num_interactive_imgs", type=int, default=1000)
+    p.add_argument("--mode", default="full", choices=("dev", "full"))
+    p.add_argument("--ckpt", required=True)
+    p.add_argument("--tag", default="efficientvit_sam3_136m")
+    p.add_argument("--data_dir", default=AUTO_DATA_DIR)
+    p.add_argument("--repos_dir", default=AUTO_REPOS_DIR)
+    p.add_argument("--out_json", required=True)
+    p.add_argument("--saco_out_json", default="")
+    p.add_argument("--num_coco_imgs", type=int, default=500)
+    p.add_argument("--num_interactive_imgs", type=int, default=1000)
     args = p.parse_args()
     pred_api = SAM3StudentPredictor.from_pretrained(args.ckpt, repos_dir=args.repos_dir)
     data_dir = Path(args.data_dir)
@@ -186,7 +196,9 @@ def main() -> None:
     if hq := load_hqseg_items(data_dir):
         results["hqseg"] = {k: eval_interactive_items(pred_api, v, compute_biou=True) for k, v in hq.items()}
     results["coco_concept"] = eval_coco_concept(pred_api, data_dir, max_imgs=n_con)
-    out_p = Path(args.out_json); out_p.parent.mkdir(parents=True, exist_ok=True); out_p.write_text(json.dumps(results, indent=2))
+    out_p = Path(args.out_json)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps(results, indent=2))
     print(json.dumps(results, indent=2))
 
 
