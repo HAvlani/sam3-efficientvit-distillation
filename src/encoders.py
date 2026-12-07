@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import types
 
 import torch
@@ -44,13 +43,13 @@ class ResConvGN(nn.Module):
 class StandaloneCompactTextEncoder(nn.Module):
     """Rank-`r` SVD + `num_layers` OpenCLIP ViT-B-32 text tower."""
 
-    def __init__(self, rank: int = 192, num_layers: int = 6, num_loops: int = 1):
+    def __init__(self, rank: int = 192, num_layers: int = 12):
         super().__init__()
         from open_clip.layers import LayerNorm
         from open_clip.transformer import Transformer
 
         width = 512
-        self.rank, self.num_layers, self.num_loops = int(rank), int(num_layers), int(num_loops)
+        self.rank, self.num_layers = int(rank), int(num_layers)
         self.emb_u = nn.Embedding(49408, self.rank)
         self.emb_u.weight.requires_grad_(False)
         self.emb_v = nn.Linear(self.rank, width, bias=False)
@@ -58,35 +57,10 @@ class StandaloneCompactTextEncoder(nn.Module):
         self.transformer = Transformer(width=width, layers=self.num_layers, heads=8, act_layer=nn.GELU, norm_layer=LayerNorm)
         self.ln_final = LayerNorm(width)
         self.register_buffer("attn_mask", torch.triu(torch.full((32, 32), float("-inf")), diagonal=1), persistent=False)
-        if self.num_loops > 1:
-            self.loop_embed = nn.Parameter(torch.zeros(self.num_loops, 1, width))
-        else:
-            self.register_parameter("loop_embed", None)
         self.skip_proj = nn.Linear(width, 256)
         self.mlp_adapter = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, 256))
         nn.init.zeros_(self.mlp_adapter[-1].weight)
         nn.init.zeros_(self.mlp_adapter[-1].bias)
-
-    @classmethod
-    def from_openclip_svd(cls, cache_dir: str, rank: int = 192, layer_indices: tuple[int, ...] = (0, 2, 4, 6, 9, 11), num_loops: int = 1):
-        import open_clip
-
-        inst = cls(rank=rank, num_layers=len(layer_indices), num_loops=num_loops)
-        clip_m, _, _ = open_clip.create_model_and_transforms("ViT-B-32", pretrained="laion2b_s34b_b79k", cache_dir=cache_dir)
-        del clip_m.visual
-        w64 = clip_m.token_embedding.weight.detach().to(torch.float64).cpu()
-        evals, evecs = torch.linalg.eigh(w64.T @ w64)
-        idx = torch.argsort(evals, descending=True)[:rank]
-        v_r, s_r = evecs[:, idx], torch.sqrt(torch.clamp(evals[idx], min=1e-12))
-        inst.emb_u.weight.data.copy_(((w64 @ v_r) / s_r.unsqueeze(0)).float().contiguous())
-        inst.emb_u.weight.requires_grad_(False)
-        inst.emb_v.weight.data.copy_((v_r * s_r.unsqueeze(0)).float().contiguous())
-        inst.positional_embedding.data.copy_(clip_m.positional_embedding[:32].detach().clone())
-        inst.transformer.resblocks = nn.ModuleList([copy.deepcopy(clip_m.transformer.resblocks[i]) for i in layer_indices])
-        inst.transformer.layers = len(layer_indices)
-        inst.ln_final.load_state_dict(clip_m.ln_final.state_dict())
-        inst.attn_mask.copy_(clip_m.attn_mask[:32, :32].detach())
-        return inst
 
     def forward_tokens(self, tok_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if not self.training and tok_ids.shape[1] > 2:
@@ -95,15 +69,7 @@ class StandaloneCompactTextEncoder(nn.Module):
                 tok_ids = tok_ids[:, : min(int(tok_ids.shape[1]), max(2, int(nz[-1].item()) + 1))]
         seq_len = tok_ids.shape[1]
         x = self.emb_v(self.emb_u(tok_ids)) + self.positional_embedding[:seq_len]
-        cmask = self.attn_mask[:seq_len, :seq_len].to(x.dtype)
-        if self.num_loops == 1:
-            x = self.transformer(x, attn_mask=cmask)
-        else:
-            for lp in range(self.num_loops):
-                x = x + self.loop_embed[lp].to(x.dtype)
-                for blk in self.transformer.resblocks:
-                    x = blk(x, attn_mask=cmask)
-        x = self.ln_final(x)
+        x = self.ln_final(self.transformer(x, attn_mask=self.attn_mask[:seq_len, :seq_len].to(x.dtype)))
         return (self.skip_proj(x) + self.mlp_adapter(x)).transpose(0, 1), (tok_ids == 0)
 
 
@@ -124,7 +90,7 @@ class VisionTrunk(nn.Module):
         super().__init__()
         if backbone_name not in BACKBONE_CHANNELS:
             raise ValueError(f"Unsupported backbone_name={backbone_name!r}")
-        self.backbone_name, self.in_channels, self._freeze_bn = backbone_name, BACKBONE_CHANNELS[backbone_name], False
+        self.backbone_name, self.in_channels = backbone_name, BACKBONE_CHANNELS[backbone_name]
         if backbone_name == "efficientvit_l1":
             ensure_repo_paths(repos_dir)
             _patch_sam3_device_portability()
@@ -147,18 +113,6 @@ class VisionTrunk(nn.Module):
                     mod.forward = types.MethodType(_conv_dw_forward_volta_safe, mod)
             self.register_buffer("_in_scale", torch.tensor([a / b for a, b in zip(IMAGENET_STD, CLIP_STD)]).view(1, 3, 1, 1), persistent=False)
             self.register_buffer("_in_shift", torch.tensor([(a - b) / c for a, b, c in zip(IMAGENET_MEAN, CLIP_MEAN, CLIP_STD)]).view(1, 3, 1, 1), persistent=False)
-
-    def set_freeze_bn(self, freeze: bool = True) -> None:
-        self._freeze_bn = bool(freeze)
-        for m in self.body.modules():
-            if isinstance(m, nn.modules.batchnorm._BatchNorm):
-                m.eval() if self._freeze_bn else m.train(self.training)
-
-    def train(self, mode: bool = True):
-        super().train(mode)
-        if mode and self._freeze_bn:
-            self.set_freeze_bn(True)
-        return self
 
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
         if x.is_cuda and x.ndim == 4:

@@ -1,4 +1,4 @@
-"""Rendering, baseline wrapper, prewarming, self-test, and showcase helpers for demo.py."""
+"""Rendering, SAM-1 baseline wrapper, prewarming, and self-test helpers for demo.py."""
 from __future__ import annotations
 
 import os
@@ -10,9 +10,6 @@ from pathlib import Path
 from typing import Any
 
 import cv2
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -27,7 +24,6 @@ from model import SAM3StudentPredictor, _patch_sam3_device_portability, ensure_r
 
 EVIT_SAM_L1_URL = "https://huggingface.co/mit-han-lab/efficientvit-sam/resolve/main/efficientvit_sam_l1.pt"
 DEFAULT_THRESHOLD, MAX_UPLOAD_SIDE = 0.50, 1600
-BASE_CNX, BASE_L1 = "ConvNeXt-SAM3 (186M)", "EfficientViT-SAM (SAM-1, 48M)"
 PALETTE_RGB = [(34, 118, 224), (234, 114, 34), (36, 174, 104), (216, 56, 62), (138, 74, 210), (16, 166, 176), (224, 172, 24), (204, 62, 148)]
 SCENES = [
     {"file": "bed_part_trap.jpg", "caption": "Bed · 1-Click Ambiguity", "kind": "point", "pts": [[485.0, 298.0]], "lbls": [1]},
@@ -191,30 +187,24 @@ class EfficientViTSamL1Baseline:
         return ms[0].astype(bool), 1000.0 * (time.perf_counter() - t0)
 
 
-def _prewarm_models(ours: SAM3StudentPredictor, l1: EfficientViTSamL1Baseline | None, cnx: SAM3StudentPredictor | None) -> None:
+def _prewarm_models(ours: SAM3StudentPredictor, l1: EfficientViTSamL1Baseline | None) -> None:
     rgb = load_example_rgb("street_multiconcept.jpg")
     pts3, lbls3, bx = np.array([[200.0, 300.0], [220.0, 310.0], [180.0, 290.0]], np.float32), np.array([1, 0, 1], np.int64), np.array([100.0, 150.0, 260.0, 320.0], np.float32)
     if l1 is not None:
         l1.ensure_image(rgb); l1.predict_points(pts3[:1], lbls3[:1]); l1.predict_box(bx); l1.pred.reset_image()
         l1._img_id, l1._pts_key, l1._low_res = None, (), None
         sync_device(l1.device)
-    for pred in (cnx, ours):
-        if pred is None:
-            continue
-        pred.set_image(rgb)
-        _, _, lr1 = pred.predict_points(pts3[:1], lbls3[:1], multimask_output=True, return_logits_only=True)
-        _, _, lr2 = pred.predict_points(pts3[:2], lbls3[:2], mask_input=lr1, multimask_output=False, return_logits_only=True)
-        pred.predict_points(pts3[:3], lbls3[:3], mask_input=lr2, multimask_output=False)
-        pred.predict_box(bx); pred.predict_exemplar(bx, threshold=DEFAULT_THRESHOLD); pred.predict_text(["bicycle", "car", "traffic light", "umbrella"], threshold=DEFAULT_THRESHOLD)
-        pred.clear_text_cache()
-        if pred is not ours:
-            pred._state.clear()
-        sync_device(pred.device)
+    ours.set_image(rgb)
+    _, _, lr1 = ours.predict_points(pts3[:1], lbls3[:1], multimask_output=True, return_logits_only=True)
+    _, _, lr2 = ours.predict_points(pts3[:2], lbls3[:2], mask_input=lr1, multimask_output=False, return_logits_only=True)
+    ours.predict_points(pts3[:3], lbls3[:3], mask_input=lr2, multimask_output=False)
+    ours.predict_box(bx); ours.predict_exemplar(bx, threshold=DEFAULT_THRESHOLD); ours.predict_text(["bicycle", "car", "traffic light", "umbrella"], threshold=DEFAULT_THRESHOLD)
+    ours.clear_text_cache(); sync_device(ours.device)
 
 
-def run_self_test(ours: SAM3StudentPredictor, l1: EfficientViTSamL1Baseline | None, cnx: SAM3StudentPredictor | None, ckpt_path: Path | None = None) -> None:
+def run_self_test(ours: SAM3StudentPredictor, l1: EfficientViTSamL1Baseline | None, ckpt_path: Path | None = None) -> None:
     meta = _describe_ours(ours, ckpt_path)
-    _prewarm_models(ours, l1, cnx)
+    _prewarm_models(ours, l1)
     rgb_bed, pt_bed, lb_bed = load_example_rgb("bed_part_trap.jpg"), np.array([[485.0, 298.0]], np.float32), np.array([1], np.int64)
     ours.set_image(rgb_bed); m_o, iou_o, _ = ours.predict_points(pt_bed, lb_bed, multimask_output=True)
     l1_px = (l1.ensure_image(rgb_bed), int(l1.predict_points(pt_bed, lb_bed)[0].sum()))[1] if l1 is not None else -1
@@ -222,10 +212,6 @@ def run_self_test(ours: SAM3StudentPredictor, l1: EfficientViTSamL1Baseline | No
     rgb_st, prompts = load_example_rgb("street_multiconcept.jpg"), ["bicycle", "car", "traffic light", "umbrella"]
     sync_device(ours.device); t0 = time.perf_counter(); ours.set_image(rgb_st); o_txt = ours.predict_text(prompts, threshold=DEFAULT_THRESHOLD); sync_device(ours.device)
     o_ms, o_n = 1000.0 * (time.perf_counter() - t0), sum(len(o_txt[k]["masks"]) for k in prompts[:3])
-    c_n, c_ms = -1, -1.0
-    if cnx is not None:
-        sync_device(cnx.device); t0 = time.perf_counter(); cnx.set_image(rgb_st); c_txt = cnx.predict_text(prompts, threshold=DEFAULT_THRESHOLD); sync_device(cnx.device)
-        c_ms, c_n = 1000.0 * (time.perf_counter() - t0), sum(len(c_txt[k]["masks"]) for k in prompts[:3])
 
     rgb_tab, box_wg = load_example_rgb("tabletop_exemplar.jpg"), np.array([0.0, 141.0, 130.0, 473.0], np.float32)
     ours.set_image(rgb_tab); sync_device(ours.device)
@@ -242,45 +228,7 @@ def run_self_test(ours: SAM3StudentPredictor, l1: EfficientViTSamL1Baseline | No
     print(
         f"=== EfficientViT-SAM3 ({meta['tier']}, {meta['mb']} MB, {meta['res']}^2) Demo Self-Test PASSED on `{ours.device}` ===\n"
         f"  1. Bed Click    : SAM-1 L1 = {l1_px} px vs. Ours = {int(m_o.sum())} px (IoU={iou_o:.2f})\n"
-        f"  2. Street Text  : Ours = {o_n} inst ({o_ms:.0f} ms e2e) vs. ConvNeXt-186M = {c_n} inst ({c_ms:.0f} ms e2e)\n"
+        f"  2. Street Text  : Ours = {o_n} inst ({o_ms:.0f} ms e2e, 'umbrella' rejected)\n"
         f"  3. Box / Exemp  : 1-Box = {int(m_bx.sum())} px ({bx_ms:.0f} ms) | Exemplar = {len(o_ex['masks'])} glasses ({ex_ms:.0f} ms)\n"
         f"  4. Bike 3-Click : {int(m_bk.sum())} px ({bk_ms:.0f} ms dec — prewarmed)"
     )
-
-
-def generate_showcase_figure(ours: SAM3StudentPredictor, l1: EfficientViTSamL1Baseline | None, cnx: SAM3StudentPredictor | None, out_path: Path, ckpt_path: Path | None = None) -> None:
-    meta, tier = _describe_ours(ours, ckpt_path), _describe_ours(ours, ckpt_path)["tier"]
-    rgb_bed, pt_bed, lb_bed = load_example_rgb("bed_part_trap.jpg"), np.array([[485.0, 298.0]], np.float32), np.array([1], np.int64)
-    ours.set_image(rgb_bed); m_o_bed, _, _ = ours.predict_points(pt_bed, lb_bed, multimask_output=True)
-    vis_o1 = draw_click_markers(overlay_mask(rgb_bed, m_o_bed, PALETTE_RGB[0]), pt_bed.tolist(), [1])
-    vis_b1, b1_sub = (draw_click_markers(overlay_mask(rgb_bed, (l1.ensure_image(rgb_bed), l1.predict_points(pt_bed, lb_bed)[0])[1], PALETTE_RGB[1]), pt_bed.tolist(), [1]), "EfficientViT-SAM-L1 (SAM-1): Part Trap") if l1 else (draw_click_markers(rgb_bed, pt_bed.tolist(), [1]), "Input Click")
-
-    rgb_st, prompts = load_example_rgb("street_multiconcept.jpg"), ["bicycle", "car", "traffic light", "umbrella"]
-    def _render_txt(im, d):
-        ms, bs, ss, ls = [], [], [], []
-        for k in prompts[:3]:
-            for m, b, s in zip(d[k]["masks"], d[k]["boxes"], d[k]["scores"]):
-                ms.append(m); bs.append(b); ss.append(s); ls.append(k)
-        return (overlay_instances(im, np.stack(ms), np.stack(bs), np.array(ss), labels=ls) if ms else im.copy()), len(ms)
-    ours.set_image(rgb_st); o_txt = ours.predict_text(prompts, threshold=DEFAULT_THRESHOLD); vis_o2, n_o2 = _render_txt(rgb_st, o_txt)
-    if cnx:
-        cnx.set_image(rgb_st); c_txt = cnx.predict_text(prompts, threshold=DEFAULT_THRESHOLD); vis_b2, n_b2 = _render_txt(rgb_st, c_txt)
-        b2_sub = f"ConvNeXt-SAM3 (186M): {n_b2} inst ('umbrella' {c_txt['umbrella']['presence_score']:.2f})"
-    else:
-        vis_b2, b2_sub = rgb_st, "Input Street"
-
-    rgb_tab, box_wg = load_example_rgb("tabletop_exemplar.jpg"), np.array([0.0, 141.0, 130.0, 473.0], np.float32)
-    ours.set_image(rgb_tab); o_ex = ours.predict_exemplar(box_wg, threshold=DEFAULT_THRESHOLD)
-    vis_o3 = draw_box_outline(overlay_instances(rgb_tab, o_ex["masks"], o_ex["boxes"], o_ex["scores"], draw_boxes=True), box_wg.tolist())
-    vis_b3, b3_sub = (draw_box_outline(overlay_mask(rgb_tab, (l1.ensure_image(rgb_tab), l1.predict_box(box_wg)[0])[1], PALETTE_RGB[1]), box_wg.tolist()), "EfficientViT-SAM-L1 (SAM-1): 1 glass only") if l1 else (rgb_tab, "Input Box")
-
-    fig, axes = plt.subplots(2, 3, figsize=(14.0, 7.6), dpi=200); fig.patch.set_facecolor("#ffffff")
-    for r, c, im, ttl in [
-        (0, 0, vis_b1, f"1. 1-Click Ambiguity\n{b1_sub}"), (0, 1, vis_b2, f"2. Open-Vocab Text\n{b2_sub}"), (0, 2, vis_b3, f"3. 1-Box Visual Exemplar\n{b3_sub}"),
-        (1, 0, vis_o1, f"EfficientViT-SAM3 (Ours, {tier}): {int(m_o_bed.sum()):,} px"), (1, 1, vis_o2, f"EfficientViT-SAM3 (Ours, {tier}): {n_o2} inst ('umbrella' {o_txt['umbrella']['presence_score']:.2f})"), (1, 2, vis_o3, f"EfficientViT-SAM3 (Ours, {tier}): {len(o_ex['masks'])} glasses"),
-    ]:
-        axes[r, c].imshow(im); axes[r, c].set_title(ttl, fontsize=10.2, fontweight="bold", color="#111827", pad=5); axes[r, c].axis("off")
-    fig.suptitle(f"EfficientViT-SAM3 ({tier}, {meta['mb']} MB, {meta['res']}\u00d7{meta['res']}) vs. Baselines — Live Outputs on {ours.device.upper()}", fontsize=12.5, fontweight="bold", y=0.99)
-    plt.tight_layout(pad=0.6); out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, dpi=200, bbox_inches="tight", facecolor="#ffffff"); plt.close(fig)
-    print(f"Saved 2x3 comparative showcase card -> {out_path}")

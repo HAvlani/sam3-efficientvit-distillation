@@ -55,15 +55,6 @@ def build_sam3_tokenizer(repos_dir: str | Path = AUTO_REPOS_DIR) -> Any:
     return SimpleTokenizer(bpe_path=str(Path(_sam3_pkg.__file__).resolve().parent / "assets" / "bpe_simple_vocab_16e6.txt.gz"))
 
 
-def letterbox_rgb(rgb: np.ndarray, img_size: int = 896) -> tuple[np.ndarray, tuple[int, int], tuple[int, int]]:
-    h, w = rgb.shape[:2]
-    sc = float(img_size) / float(max(h, w))
-    nh, nw = min(img_size, max(1, int(round(h * sc)))), min(img_size, max(1, int(round(w * sc))))
-    canvas = np.zeros((img_size, img_size, 3), dtype=np.uint8)
-    canvas[:nh, :nw] = np.asarray(Image.fromarray(rgb).resize((nw, nh), Image.BILINEAR), dtype=np.uint8)
-    return canvas, (nh, nw), (h, w)
-
-
 def preprocess_letterbox(rgb: np.ndarray, img_size: int = 896) -> tuple[torch.Tensor, tuple[int, int], tuple[int, int]]:
     h, w = rgb.shape[:2]
     sc = float(img_size) / float(max(h, w))

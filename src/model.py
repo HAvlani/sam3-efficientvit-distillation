@@ -15,7 +15,7 @@ from encoders import (  # noqa: F401
 from io_utils import (  # noqa: F401
     CLIP_MEAN, CLIP_STD, IMAGENET_MEAN, IMAGENET_STD, LazyZipReader,
     boxes_lb_to_orig_xyxy, build_sam3_tokenizer, collate_text_cache,
-    letterbox_rgb, preprocess_letterbox, unpack_grounding_outputs, unpad_mask_logits,
+    preprocess_letterbox, unpack_grounding_outputs, unpad_mask_logits,
 )
 from portability import (  # noqa: F401
     AUTO_DATA_DIR, AUTO_REPOS_DIR, _patch_decoder_layers_on_module,
@@ -81,8 +81,7 @@ class SAM3StudentModel(nn.Module):
     def __init__(
         self, backbone_name: str = "efficientvit_l1", img_size: int = 896, neck_variant: str = "dual",
         num_enc_layers: int = 6, num_dec_layers: int = 6, text_rank: int = 192, text_layers: int = 12,
-        text_loops: int = 1, use_padding_mask: bool = False, dynamic_multimask_stability: bool = False,
-        repos_dir: str = AUTO_REPOS_DIR,
+        dynamic_multimask_stability: bool = False, repos_dir: str = AUTO_REPOS_DIR,
     ):
         super().__init__()
         if neck_variant not in NECK_VARIANTS:
@@ -91,15 +90,14 @@ class SAM3StudentModel(nn.Module):
         _patch_sam3_device_portability()
         self.backbone_name, self.img_size, self.grid_size = backbone_name, int(img_size), int(img_size) // 16
         self.neck_variant, self.num_enc_layers, self.num_dec_layers = neck_variant, int(num_enc_layers), int(num_dec_layers)
-        self.text_rank, self.text_layers, self.text_loops = int(text_rank), int(text_layers), int(text_loops)
-        self.use_padding_mask, self.dynamic_multimask_stability = bool(use_padding_mask), bool(dynamic_multimask_stability)
+        self.text_rank, self.text_layers, self.dynamic_multimask_stability = int(text_rank), int(text_layers), bool(dynamic_multimask_stability)
         self._visual_text_cache: tuple[torch.Tensor, torch.Tensor] | None = None
         self._pos_enc_cache: dict[tuple[Any, ...], torch.Tensor] = {}
 
         self.trunk = VisionTrunk(backbone_name=backbone_name, repos_dir=str(repos_dir))
         self.neck = PyramidNeck(in_channels=self.trunk.in_channels, variant=neck_variant)
         self.grounding_head = build_sam3_grounding_with_seg_head(self.num_enc_layers, self.num_dec_layers, str(repos_dir))
-        self.text_encoder = StandaloneCompactTextEncoder(self.text_rank, self.text_layers, self.text_loops)
+        self.text_encoder = StandaloneCompactTextEncoder(self.text_rank, self.text_layers)
         from sam3.sam.mask_decoder import MaskDecoder
         from sam3.sam.prompt_encoder import PromptEncoder
         from sam3.sam.transformer import TwoWayTransformer
@@ -150,14 +148,6 @@ class SAM3StudentModel(nn.Module):
     def encode_vision(self, x: torch.Tensor):
         return self.neck(self.trunk(x))
 
-    @staticmethod
-    def build_seq_padding_mask(valid_hw56: list[tuple[int, int]], grid_h: int, grid_w: int, img_ids: torch.Tensor, device: torch.device) -> list[torch.Tensor]:
-        pad = torch.zeros((len(valid_hw56), grid_h, grid_w), dtype=torch.bool, device=device)
-        for bi, (vh, vw) in enumerate(valid_hw56):
-            pad[bi, max(1, min(grid_h, int(vh))) :, :] = True
-            pad[bi, :, max(1, min(grid_w, int(vw))) :] = True
-        return [pad[img_ids].permute(1, 2, 0).reshape(grid_h * grid_w, img_ids.numel())]
-
     def forward_grounding(
         self, concept_fpn: list[torch.Tensor] | torch.Tensor, lf: torch.Tensor, lm: torch.Tensor,
         valid_hw56: list[tuple[int, int]] | None = None, img_ids: torch.Tensor | None = None,
@@ -186,7 +176,6 @@ class SAM3StudentModel(nn.Module):
         has_boxes = boxes_cxcywh is not None and boxes_cxcywh.numel() > 0
         single_img = (not has_boxes) and n >= 1 and (img_ids_default or fpn2.shape[0] == 1 or int(img_ids.min().item()) == int(img_ids.max().item()))
         h56, w56 = pos2[0].shape[-2:]
-        src_kpm = self.build_seq_padding_mask(valid_hw56, h56, w56, img_ids, dev) if (self.use_padding_mask and valid_hw56 is not None) else None
         dummy_geo_out = None
 
         if single_img:
@@ -195,8 +184,8 @@ class SAM3StudentModel(nn.Module):
             geo_1, geo_m1 = cached_dummy_geo if cached_dummy_geo is not None else gh.geometry_encoder(geo_prompt=gh._get_dummy_prompt(1), img_feats=[f1], img_sizes=vis_sz, img_pos_embeds=[p1])
             dummy_geo_out = (geo_1, geo_m1)
             prompt, prompt_mask = torch.cat([lf, geo_1.expand(-1, n, -1)], dim=0), torch.cat([lm, geo_m1.expand(n, -1)], dim=1)
-            img_feats = [f1.expand(-1, n, -1)] if (not enc.training and src_kpm is None) else [fpn2[img_ids].flatten(2).permute(2, 0, 1)]
-            img_pos = [p1.expand(-1, n, -1)] if (not enc.training and src_kpm is None) else [pos2[0][img_ids].flatten(2).permute(2, 0, 1)]
+            img_feats = [f1.expand(-1, n, -1)] if not enc.training else [fpn2[img_ids].flatten(2).permute(2, 0, 1)]
+            img_pos = [p1.expand(-1, n, -1)] if not enc.training else [pos2[0][img_ids].flatten(2).permute(2, 0, 1)]
         else:
             bb_in = {"vision_features": fpn2, "vision_pos_enc": pos2, "backbone_fpn": fpns, "language_features": lf, "language_mask": lm}
             find_in = FindStage(img_ids=img_ids, text_ids=torch.arange(n, dtype=torch.long, device=dev), input_boxes=None, input_boxes_mask=None, input_boxes_label=None, input_points=None, input_points_mask=None)
@@ -208,10 +197,9 @@ class SAM3StudentModel(nn.Module):
 
         if fpn2.dtype in (torch.float16, torch.bfloat16) and prompt.dtype != fpn2.dtype:
             prompt = prompt.to(dtype=fpn2.dtype)
-        mem = enc(src=img_feats.copy(), src_key_padding_mask=src_kpm, src_pos=img_pos.copy(), prompt=prompt, prompt_pos=None, prompt_key_padding_mask=prompt_mask, feat_sizes=vis_sz)
+        mem = enc(src=img_feats.copy(), src_key_padding_mask=None, src_pos=img_pos.copy(), prompt=prompt, prompt_pos=None, prompt_key_padding_mask=prompt_mask, feat_sizes=vis_sz)
         mem["spatial_shapes"]._py_hw = (int(h56), int(w56))
-        if src_kpm is None:
-            mem["valid_ratios"]._all_ones = True
+        mem["valid_ratios"]._all_ones = True
         enc_out = {
             "encoder_hidden_states": mem["memory"], "pos_embed": mem["pos_embed"], "padding_mask": mem["padding_mask"],
             "level_start_index": mem["level_start_index"], "spatial_shapes": mem["spatial_shapes"], "valid_ratios": mem["valid_ratios"],
@@ -288,8 +276,6 @@ def load_student_model(ckpt_path: str | Path, repos_dir: str | Path = AUTO_REPOS
         num_dec_layers=n_idx("grounding_head.transformer.decoder.layers.", 4) or int(ck.get("num_dec_layers", 6)),
         text_rank=int(sd["text_encoder.emb_u.weight"].shape[1]) if "text_encoder.emb_u.weight" in sd else int(ck.get("text_rank", 192)),
         text_layers=n_idx("text_encoder.transformer.resblocks.", 3) or int(ck.get("text_layers", 12)),
-        text_loops=int(sd["text_encoder.loop_embed"].shape[0]) if sd.get("text_encoder.loop_embed") is not None else int(ck.get("text_loops", 1)),
-        use_padding_mask=bool(ck.get("use_padding_mask", False)),
         dynamic_multimask_stability=bool(ck.get("dynamic_multimask_stability", False)), repos_dir=str(repos_dir),
     )
     model.load_state_dict(ck["state_dict"], strict=True)
