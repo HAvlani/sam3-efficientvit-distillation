@@ -4,7 +4,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import types
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -20,16 +19,20 @@ BACKBONE_CHANNELS: dict[str, tuple[int, int, int, int, int]] = {
 NECK_VARIANTS: tuple[str, ...] = ("dual", "dual_global")
 
 
-class ResConvGN(nn.Module):
-    """Batch-size-independent residual block (`3x3 Conv + GroupNorm + GELU + 3x3 Conv + GroupNorm`)."""
+def _conv_gn_gelu_conv(c_in: int, c_out: int, groups: int) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Conv2d(c_in, c_out, 3, padding=1, bias=False), nn.GroupNorm(groups, c_out),
+        nn.GELU(), nn.Conv2d(c_out, c_out, 1, bias=True),
+    )
 
+
+class ResConvGN(nn.Module):
     def __init__(self, channels: int, num_groups: int = 16, dilation: int = 1):
         super().__init__()
         self.block = nn.Sequential(
-            nn.Conv2d(channels, channels, kernel_size=3, padding=dilation, dilation=dilation, bias=False),
-            nn.GroupNorm(num_groups, channels),
-            nn.GELU(),
-            nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False),
+            nn.Conv2d(channels, channels, 3, padding=dilation, dilation=dilation, bias=False),
+            nn.GroupNorm(num_groups, channels), nn.GELU(),
+            nn.Conv2d(channels, channels, 3, padding=1, bias=False),
             nn.GroupNorm(num_groups, channels),
         )
         self.act = nn.GELU()
@@ -39,80 +42,45 @@ class ResConvGN(nn.Module):
 
 
 class StandaloneCompactTextEncoder(nn.Module):
-    """Rank-`r` SVD + `num_layers` OpenCLIP ViT-B-32 text tower (`num_loops=1` standard, `num_loops=2` recursive)."""
+    """Rank-`r` SVD + `num_layers` OpenCLIP ViT-B-32 text tower."""
 
     def __init__(self, rank: int = 192, num_layers: int = 6, num_loops: int = 1):
         super().__init__()
         from open_clip.layers import LayerNorm
         from open_clip.transformer import Transformer
 
-        vocab_size = 49408
         width = 512
-        self.rank = int(rank)
-        self.num_layers = int(num_layers)
-        self.num_loops = int(num_loops)
-
-        self.emb_u = nn.Embedding(vocab_size, self.rank)
+        self.rank, self.num_layers, self.num_loops = int(rank), int(num_layers), int(num_loops)
+        self.emb_u = nn.Embedding(49408, self.rank)
         self.emb_u.weight.requires_grad_(False)
         self.emb_v = nn.Linear(self.rank, width, bias=False)
-
         self.positional_embedding = nn.Parameter(torch.zeros(32, width))
         self.transformer = Transformer(width=width, layers=self.num_layers, heads=8, act_layer=nn.GELU, norm_layer=LayerNorm)
         self.ln_final = LayerNorm(width)
-        self.register_buffer(
-            "attn_mask",
-            torch.triu(torch.full((32, 32), float("-inf"), dtype=torch.float32), diagonal=1),
-            persistent=False,
-        )
-
+        self.register_buffer("attn_mask", torch.triu(torch.full((32, 32), float("-inf")), diagonal=1), persistent=False)
         if self.num_loops > 1:
             self.loop_embed = nn.Parameter(torch.zeros(self.num_loops, 1, width))
         else:
             self.register_parameter("loop_embed", None)
-
         self.skip_proj = nn.Linear(width, 256)
-        self.mlp_adapter = nn.Sequential(
-            nn.Linear(width, width),
-            nn.GELU(),
-            nn.Linear(width, 256),
-        )
+        self.mlp_adapter = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, 256))
         nn.init.zeros_(self.mlp_adapter[-1].weight)
         nn.init.zeros_(self.mlp_adapter[-1].bias)
 
-    @staticmethod
-    def _fast_svd_factors(w_emb: torch.Tensor, rank: int) -> tuple[torch.Tensor, torch.Tensor]:
-        w64 = w_emb.detach().to(torch.float64).cpu()
-        gram = w64.T @ w64
-        evals, evecs = torch.linalg.eigh(gram)
-        idx = torch.argsort(evals, descending=True)[:rank]
-        v_r = evecs[:, idx]
-        s_r = torch.sqrt(torch.clamp(evals[idx], min=1e-12))
-        u_r = (w64 @ v_r) / s_r.unsqueeze(0)
-        sv_t = (v_r * s_r.unsqueeze(0)).to(torch.float32).contiguous()
-        return u_r.to(torch.float32).contiguous(), sv_t
-
     @classmethod
-    def from_openclip_svd(
-        cls,
-        cache_dir: str,
-        rank: int = 192,
-        layer_indices: tuple[int, ...] | list[int] = (0, 2, 4, 6, 9, 11),
-        num_loops: int = 1,
-    ) -> "StandaloneCompactTextEncoder":
-        """Construct and warm-initialize from OpenCLIP ViT-B-32 weights + exact rank-`r` SVD."""
+    def from_openclip_svd(cls, cache_dir: str, rank: int = 192, layer_indices: tuple[int, ...] = (0, 2, 4, 6, 9, 11), num_loops: int = 1):
         import open_clip
 
         inst = cls(rank=rank, num_layers=len(layer_indices), num_loops=num_loops)
-        clip_m, _, _ = open_clip.create_model_and_transforms(
-            "ViT-B-32", pretrained="laion2b_s34b_b79k", cache_dir=cache_dir
-        )
+        clip_m, _, _ = open_clip.create_model_and_transforms("ViT-B-32", pretrained="laion2b_s34b_b79k", cache_dir=cache_dir)
         del clip_m.visual
-
-        u_r, sv_t = cls._fast_svd_factors(clip_m.token_embedding.weight, rank=rank)
-        inst.emb_u.weight.data.copy_(u_r)
+        w64 = clip_m.token_embedding.weight.detach().to(torch.float64).cpu()
+        evals, evecs = torch.linalg.eigh(w64.T @ w64)
+        idx = torch.argsort(evals, descending=True)[:rank]
+        v_r, s_r = evecs[:, idx], torch.sqrt(torch.clamp(evals[idx], min=1e-12))
+        inst.emb_u.weight.data.copy_(((w64 @ v_r) / s_r.unsqueeze(0)).float().contiguous())
         inst.emb_u.weight.requires_grad_(False)
-        inst.emb_v.weight.data.copy_(sv_t)
-
+        inst.emb_v.weight.data.copy_((v_r * s_r.unsqueeze(0)).float().contiguous())
         inst.positional_embedding.data.copy_(clip_m.positional_embedding[:32].detach().clone())
         inst.transformer.resblocks = nn.ModuleList([copy.deepcopy(clip_m.transformer.resblocks[i]) for i in layer_indices])
         inst.transformer.layers = len(layer_indices)
@@ -124,11 +92,8 @@ class StandaloneCompactTextEncoder(nn.Module):
         if not self.training and tok_ids.shape[1] > 2:
             nz = (tok_ids != 0).any(dim=0).nonzero(as_tuple=False)
             if nz.numel() > 0:
-                active_len = min(int(tok_ids.shape[1]), max(2, int(nz[-1].item()) + 1))
-                if active_len < tok_ids.shape[1]:
-                    tok_ids = tok_ids[:, :active_len]
+                tok_ids = tok_ids[:, : min(int(tok_ids.shape[1]), max(2, int(nz[-1].item()) + 1))]
         seq_len = tok_ids.shape[1]
-        attn_mask_pad = tok_ids == 0
         x = self.emb_v(self.emb_u(tok_ids)) + self.positional_embedding[:seq_len]
         cmask = self.attn_mask[:seq_len, :seq_len].to(x.dtype)
         if self.num_loops == 1:
@@ -139,38 +104,27 @@ class StandaloneCompactTextEncoder(nn.Module):
                 for blk in self.transformer.resblocks:
                     x = blk(x, attn_mask=cmask)
         x = self.ln_final(x)
-        h = self.skip_proj(x) + self.mlp_adapter(x)
-        return h.transpose(0, 1), attn_mask_pad
+        return (self.skip_proj(x) + self.mlp_adapter(x)).transpose(0, 1), (tok_ids == 0)
 
 
 def _conv_dw_forward_volta_safe(self: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
-    """Run ConvNeXt 7x7 depthwise conv in FP32 on `<sm_80` CUDA (or FP16 autocast) while keeping MLP in FP16."""
-    if not cuda_supports_hw_bf16():
-        dev_type = x.device.type
-        if (
-            x.is_cuda
-            or x.dtype == torch.float16
-            or (torch.is_autocast_enabled(dev_type) and torch.get_autocast_dtype(dev_type) == torch.float16)
-        ):
-            with torch.autocast(device_type=dev_type, enabled=False):
-                w = self.weight if self.weight.dtype == torch.float32 else self.weight.float()
-                b = None if self.bias is None else (self.bias if self.bias.dtype == torch.float32 else self.bias.float())
-                out = F.conv2d(x.to(dtype=torch.float32), w, b, self.stride, self.padding, self.dilation, self.groups)
-            return out.to(dtype=x.dtype)
+    if not cuda_supports_hw_bf16() and (
+        x.is_cuda or x.dtype == torch.float16 or (torch.is_autocast_enabled(x.device.type) and torch.get_autocast_dtype(x.device.type) == torch.float16)
+    ):
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            out = F.conv2d(x.float(), self.weight.float(), None if self.bias is None else self.bias.float(), self.stride, self.padding, self.dilation, self.groups)
+        return out.to(dtype=x.dtype)
     return F.conv2d(x, self.weight, self.bias, self.stride, self.padding, self.dilation, self.groups)
 
 
 class VisionTrunk(nn.Module):
-    """Unified hierarchical `[4, 8, 16, 32]` stride wrapper for `EfficientViT-L1` or `OpenCLIP ConvNeXt-Base`."""
+    """Unified hierarchical `[4, 8, 16, 32]` stride wrapper for `EfficientViT-L1` or `ConvNeXt-Base`."""
 
     def __init__(self, backbone_name: str = "efficientvit_l1", repos_dir: str = AUTO_REPOS_DIR):
         super().__init__()
         if backbone_name not in BACKBONE_CHANNELS:
-            raise ValueError(f"Unsupported backbone_name={backbone_name!r}; expected {list(BACKBONE_CHANNELS)}")
-        self.backbone_name = backbone_name
-        self.in_channels = BACKBONE_CHANNELS[backbone_name]
-        self._freeze_bn = False
-
+            raise ValueError(f"Unsupported backbone_name={backbone_name!r}")
+        self.backbone_name, self.in_channels, self._freeze_bn = backbone_name, BACKBONE_CHANNELS[backbone_name], False
         if backbone_name == "efficientvit_l1":
             ensure_repo_paths(repos_dir)
             _patch_sam3_device_portability()
@@ -187,18 +141,12 @@ class VisionTrunk(nn.Module):
         else:
             import open_clip
 
-            oc = open_clip.create_model("convnext_base_w", pretrained=None)
-            self.body = oc.visual.trunk
-            # Wrap spatial `Conv2d`s (`conv_dw` 7x7 depthwise + stem/downsample, ~6% FLOPs) for `<sm_80` FP32 safety
-            # while keeping all 72 `mlp` `1x1` pointwise `Linear`s (~94% FLOPs) on Volta FP16 Tensor Cores.
+            self.body = open_clip.create_model("convnext_base_w", pretrained=None).visual.trunk
             for mod in self.body.modules():
                 if isinstance(mod, nn.Conv2d):
                     mod.forward = types.MethodType(_conv_dw_forward_volta_safe, mod)
-            # Exact affine map from ImageNet-normalized `preprocess_letterbox` inputs to OpenCLIP normalization
-            scale = torch.tensor([s_im / s_cl for s_im, s_cl in zip(IMAGENET_STD, CLIP_STD)], dtype=torch.float32).view(1, 3, 1, 1)
-            shift = torch.tensor([(m_im - m_cl) / s_cl for m_im, m_cl, s_cl in zip(IMAGENET_MEAN, CLIP_MEAN, CLIP_STD)], dtype=torch.float32).view(1, 3, 1, 1)
-            self.register_buffer("_in_scale", scale, persistent=False)
-            self.register_buffer("_in_shift", shift, persistent=False)
+            self.register_buffer("_in_scale", torch.tensor([a / b for a, b in zip(IMAGENET_STD, CLIP_STD)]).view(1, 3, 1, 1), persistent=False)
+            self.register_buffer("_in_shift", torch.tensor([(a - b) / c for a, b, c in zip(IMAGENET_MEAN, CLIP_MEAN, CLIP_STD)]).view(1, 3, 1, 1), persistent=False)
 
     def set_freeze_bn(self, freeze: bool = True) -> None:
         self._freeze_bn = bool(freeze)
@@ -209,9 +157,7 @@ class VisionTrunk(nn.Module):
     def train(self, mode: bool = True):
         super().train(mode)
         if mode and self._freeze_bn:
-            for m in self.body.modules():
-                if isinstance(m, nn.modules.batchnorm._BatchNorm):
-                    m.eval()
+            self.set_freeze_bn(True)
         return self
 
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -219,52 +165,26 @@ class VisionTrunk(nn.Module):
             x = x.contiguous(memory_format=torch.channels_last)
         if self.backbone_name == "efficientvit_l1":
             bb = self.body(x)
-            return {
-                "s0": bb["stage0"],
-                "s1": bb["stage1"],
-                "s2": bb["stage2"],
-                "s3": bb["stage3"],
-                "s4": bb["stage4"],
-            }
+            return {f"s{i}": bb[f"stage{i}"] for i in range(5)}
         x_cl = x * self._in_scale.to(device=x.device, dtype=x.dtype) + self._in_shift.to(device=x.device, dtype=x.dtype)
         if x_cl.is_cuda and x_cl.ndim == 4:
             x_cl = x_cl.contiguous(memory_format=torch.channels_last)
-        ac_ctx = (
-            torch.autocast(device_type="cuda", dtype=torch.float16, enabled=True)
-            if (
-                x_cl.is_cuda
-                and not cuda_supports_hw_bf16()
-                and torch.is_autocast_enabled("cuda")
-                and torch.get_autocast_dtype("cuda") == torch.bfloat16
-            )
-            else contextlib.nullcontext()
-        )
-        with ac_ctx:
+        use_fp16 = x_cl.is_cuda and not cuda_supports_hw_bf16() and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        with (torch.autocast("cuda", dtype=torch.float16) if use_fp16 else contextlib.nullcontext()):
             f1, f2, f3, f4 = self.body.forward_intermediates(x_cl, indices=(0, 1, 2, 3), intermediates_only=True)
         return {"s1": f1, "s2": f2, "s3": f3, "s4": f4}
 
 
 class SpatialReductionAttention(nn.Module):
-    """Portable `16x16` spatial-reduction global SDPA block (`q` at `H×W`, pooled `k, v` at `16×16`)."""
+    """Portable `16x16` spatial-reduction global SDPA block."""
 
-    def __init__(
-        self,
-        dim: int = 256,
-        num_heads: int = 8,
-        kv_heads: int = 4,
-        pool_size: int = 16,
-        num_groups: int = 16,
-    ):
+    def __init__(self, dim: int = 256, num_heads: int = 8, kv_heads: int = 4, pool_size: int = 16, num_groups: int = 16):
         super().__init__()
-        self.num_heads = num_heads
-        self.kv_heads = kv_heads
-        self.head_dim = dim // num_heads
-        self.pool_size = pool_size
-        self.norm_q = nn.GroupNorm(num_groups, dim)
-        self.norm_kv = nn.GroupNorm(num_groups, dim)
-        self.q_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
-        self.kv_proj = nn.Conv2d(dim, 2 * kv_heads * self.head_dim, kernel_size=1, bias=False)
-        self.out_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=True)
+        self.num_heads, self.kv_heads, self.head_dim, self.pool_size = num_heads, kv_heads, dim // num_heads, pool_size
+        self.norm_q, self.norm_kv = nn.GroupNorm(num_groups, dim), nn.GroupNorm(num_groups, dim)
+        self.q_proj = nn.Conv2d(dim, dim, 1, bias=False)
+        self.kv_proj = nn.Conv2d(dim, 2 * kv_heads * self.head_dim, 1, bias=False)
+        self.out_proj = nn.Conv2d(dim, dim, 1, bias=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, c, h, w = x.shape
@@ -282,129 +202,66 @@ class SpatialReductionAttention(nn.Module):
         v = v.flatten(2).view(b, self.kv_heads, self.head_dim, kh * kw).transpose(2, 3)
         if self.kv_heads != self.num_heads:
             rep = self.num_heads // self.kv_heads
-            k = k.repeat_interleave(rep, dim=1)
-            v = v.repeat_interleave(rep, dim=1)
+            k, v = k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1)
         if k.dtype != q.dtype:
             k, v = k.to(dtype=q.dtype), v.to(dtype=q.dtype)
-        attn = F.scaled_dot_product_attention(q, k, v).transpose(2, 3).reshape(b, c, h, w)
-        return x + self.out_proj(attn)
+        return x + self.out_proj(F.scaled_dot_product_attention(q, k, v).transpose(2, 3).reshape(b, c, h, w))
 
 
 class PyramidNeck(nn.Module):
-    """Multi-scale `[4, 8, 16]` dual-stream pyramid neck (`"dual"` or `"dual_global"` with 16x16 global SDPA)."""
+    """Multi-scale `[4, 8, 16]` dual-stream pyramid neck (`"dual"` or `"dual_global"`)."""
 
-    def __init__(
-        self,
-        in_channels: tuple[int, int, int, int, int] = (32, 64, 128, 256, 512),
-        variant: str = "dual",
-        mid_dim: int = 384,
-        d_model: int = 256,
-    ):
+    def __init__(self, in_channels: tuple[int, int, int, int, int] = (32, 64, 128, 256, 512), variant: str = "dual", mid_dim: int = 384, d_model: int = 256):
         super().__init__()
         if variant not in NECK_VARIANTS:
-            raise ValueError(f"Unsupported neck variant={variant!r}; expected {NECK_VARIANTS}")
+            raise ValueError(f"Unsupported neck variant={variant!r}")
         c0, c1, c2, c3, c4 = in_channels
-        self.variant = variant
-        self.has_s0 = c0 > 0
-
+        self.variant, self.has_s0 = variant, c0 > 0
         self.lat_s2 = nn.Sequential(nn.Conv2d(c2, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
         self.lat_s3 = nn.Sequential(nn.Conv2d(c3, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
         self.lat_s4 = nn.Sequential(nn.Conv2d(c4, mid_dim, 1, bias=False), nn.GroupNorm(24, mid_dim))
-        self.fuse_p2 = nn.Sequential(
-            ResConvGN(mid_dim, num_groups=24, dilation=1),
-            ResConvGN(mid_dim, num_groups=24, dilation=1),
-            ResConvGN(mid_dim, num_groups=24, dilation=2),
-            ResConvGN(mid_dim, num_groups=24, dilation=1),
-        )
-        self.norm_p2 = nn.GroupNorm(24, mid_dim)
-        self.out_p2 = nn.Conv2d(mid_dim, d_model, kernel_size=1, bias=True)
-
-        if variant == "dual_global":
-            self.p2_global: nn.Module | None = SpatialReductionAttention(
-                d_model, num_heads=8, kv_heads=4, pool_size=16, num_groups=16
-            )
+        self.fuse_p2 = nn.Sequential(*[ResConvGN(mid_dim, 24, d) for d in (1, 1, 2, 1)])
+        self.norm_p2, self.out_p2 = nn.GroupNorm(24, mid_dim), nn.Conv2d(mid_dim, d_model, 1, bias=True)
+        self.p2_global: nn.Module | None = SpatialReductionAttention(d_model) if variant == "dual_global" else None
+        if self.p2_global is not None:
             nn.init.zeros_(self.p2_global.out_proj.weight)
             nn.init.zeros_(self.p2_global.out_proj.bias)
-        else:
-            self.p2_global = None
 
-        self.cfpn1_lat = nn.Conv2d(c2, d_model, 1, bias=False)
-        self.cfpn1_top = nn.Conv2d(mid_dim, d_model, 1, bias=False)
-        self.cfpn1_norm = nn.GroupNorm(16, d_model)
-        self.cfpn1_out = nn.Sequential(
-            nn.Conv2d(d_model, d_model, 3, padding=1, bias=False), nn.GroupNorm(16, d_model),
-            nn.GELU(), nn.Conv2d(d_model, d_model, 1, bias=True),
-        )
-        self.cfpn0_lat = nn.Conv2d(c1, d_model, 1, bias=False)
-        self.cfpn0_top = nn.Conv2d(d_model, d_model, 1, bias=False)
-        self.cfpn0_norm = nn.GroupNorm(16, d_model)
-        self.cfpn0_out = nn.Sequential(
-            nn.Conv2d(d_model, d_model, 3, padding=1, bias=False), nn.GroupNorm(16, d_model),
-            nn.GELU(), nn.Conv2d(d_model, d_model, 1, bias=True),
-        )
-        self.int_proj = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-
-        self.lat_s1 = nn.Conv2d(c2, d_model, 1, bias=False)
-        self.top_p1 = nn.Conv2d(mid_dim, d_model, 1, bias=False)
-        self.norm_p1 = nn.GroupNorm(16, d_model)
-        self.hr1 = nn.Sequential(
-            nn.Conv2d(d_model, 64, 3, padding=1, bias=False), nn.GroupNorm(16, 64),
-            nn.GELU(), nn.Conv2d(64, 64, 1, bias=True),
-        )
-        self.lat_s0 = nn.Conv2d(c1, 128, 1, bias=False)
-        self.top_p0 = nn.Conv2d(d_model, 128, 1, bias=False)
-        self.norm_p0 = nn.GroupNorm(16, 128)
-        self.hr0 = nn.Sequential(
-            nn.Conv2d(128, 32, 3, padding=1, bias=False), nn.GroupNorm(8, 32),
-            nn.GELU(), nn.Conv2d(32, 32, 1, bias=True),
-        )
+        self.cfpn1_lat, self.cfpn1_top, self.cfpn1_norm, self.cfpn1_out = nn.Conv2d(c2, d_model, 1, bias=False), nn.Conv2d(mid_dim, d_model, 1, bias=False), nn.GroupNorm(16, d_model), _conv_gn_gelu_conv(d_model, d_model, 16)
+        self.cfpn0_lat, self.cfpn0_top, self.cfpn0_norm, self.cfpn0_out = nn.Conv2d(c1, d_model, 1, bias=False), nn.Conv2d(d_model, d_model, 1, bias=False), nn.GroupNorm(16, d_model), _conv_gn_gelu_conv(d_model, d_model, 16)
+        self.int_proj = nn.Conv2d(d_model, d_model, 1, bias=True)
+        self.lat_s1, self.top_p1, self.norm_p1, self.hr1 = nn.Conv2d(c2, d_model, 1, bias=False), nn.Conv2d(mid_dim, d_model, 1, bias=False), nn.GroupNorm(16, d_model), _conv_gn_gelu_conv(d_model, 64, 16)
+        self.lat_s0, self.top_p0, self.norm_p0, self.hr0 = nn.Conv2d(c1, 128, 1, bias=False), nn.Conv2d(d_model, 128, 1, bias=False), nn.GroupNorm(16, 128), _conv_gn_gelu_conv(128, 32, 8)
         if self.has_s0:
-            self.s0_edge = nn.Conv2d(c0, 32, kernel_size=3, stride=2, padding=1, bias=True)
+            self.s0_edge = nn.Conv2d(c0, 32, 3, stride=2, padding=1, bias=True)
             nn.init.zeros_(self.s0_edge.weight)
             nn.init.zeros_(self.s0_edge.bias)
 
+    @staticmethod
+    def _up_fuse(lat: nn.Module, top: nn.Module, norm: nn.Module, x_lat: torch.Tensor, x_top: torch.Tensor) -> torch.Tensor:
+        return F.gelu(norm(lat(x_lat) + F.interpolate(top(x_top), size=x_lat.shape[-2:], mode="bilinear", align_corners=False)))
+
     def encode_p2(self, bb: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         s2, s3, s4 = bb["s2"], bb["s3"], bb["s4"]
-        h3, w3 = s3.shape[-2:]
-        p2_in = (
-            F.interpolate(self.lat_s2(s2), size=(h3, w3), mode="bilinear", align_corners=False)
+        sz = s3.shape[-2:]
+        p2_mid = self.fuse_p2(
+            F.interpolate(self.lat_s2(s2), size=sz, mode="bilinear", align_corners=False)
             + self.lat_s3(s3)
-            + F.interpolate(self.lat_s4(s4), size=(h3, w3), mode="bilinear", align_corners=False)
+            + F.interpolate(self.lat_s4(s4), size=sz, mode="bilinear", align_corners=False)
         )
-        p2_mid = self.fuse_p2(p2_in)
         fpn2 = self.out_p2(self.norm_p2(p2_mid))
-        if self.p2_global is not None:
-            fpn2 = self.p2_global(fpn2)
-        return p2_mid, fpn2
+        return p2_mid, (self.p2_global(fpn2) if self.p2_global is not None else fpn2)
 
     def encode_concept(self, bb: dict[str, torch.Tensor], p2_mid: torch.Tensor, fpn2: torch.Tensor) -> list[torch.Tensor]:
-        s1, s2 = bb["s1"], bb["s2"]
-        h2, w2 = s2.shape[-2:]
-        c1_mid = F.gelu(
-            self.cfpn1_norm(self.cfpn1_lat(s2) + F.interpolate(self.cfpn1_top(p2_mid), size=(h2, w2), mode="bilinear", align_corners=False))
-        )
-        h1, w1 = s1.shape[-2:]
-        c0_mid = F.gelu(
-            self.cfpn0_norm(self.cfpn0_lat(s1) + F.interpolate(self.cfpn0_top(c1_mid), size=(h1, w1), mode="bilinear", align_corners=False))
-        )
-        return [self.cfpn0_out(c0_mid), self.cfpn1_out(c1_mid), fpn2]
+        c1 = self._up_fuse(self.cfpn1_lat, self.cfpn1_top, self.cfpn1_norm, bb["s2"], p2_mid)
+        c0 = self._up_fuse(self.cfpn0_lat, self.cfpn0_top, self.cfpn0_norm, bb["s1"], c1)
+        return [self.cfpn0_out(c0), self.cfpn1_out(c1), fpn2]
 
-    def encode_interactive(
-        self, bb: dict[str, torch.Tensor], p2_mid: torch.Tensor, fpn2: torch.Tensor
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        s1, s2 = bb["s1"], bb["s2"]
-        h2, w2 = s2.shape[-2:]
-        p1_mid = F.gelu(
-            self.norm_p1(self.lat_s1(s2) + F.interpolate(self.top_p1(p2_mid), size=(h2, w2), mode="bilinear", align_corners=False))
-        )
-        h1, w1 = s1.shape[-2:]
-        p0_mid = F.gelu(
-            self.norm_p0(self.lat_s0(s1) + F.interpolate(self.top_p0(p1_mid), size=(h1, w1), mode="bilinear", align_corners=False))
-        )
-        hr0 = self.hr0(p0_mid)
-        if self.has_s0 and "s0" in bb:
-            hr0 = hr0 + self.s0_edge(bb["s0"])
-        return self.int_proj(fpn2), [hr0, self.hr1(p1_mid)]
+    def encode_interactive(self, bb: dict[str, torch.Tensor], p2_mid: torch.Tensor, fpn2: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        p1 = self._up_fuse(self.lat_s1, self.top_p1, self.norm_p1, bb["s2"], p2_mid)
+        p0 = self._up_fuse(self.lat_s0, self.top_p0, self.norm_p0, bb["s1"], p1)
+        hr0 = self.hr0(p0) + (self.s0_edge(bb["s0"]) if (self.has_s0 and "s0" in bb) else 0)
+        return self.int_proj(fpn2), [hr0, self.hr1(p1)]
 
     def forward(self, bb: dict[str, torch.Tensor]) -> tuple[list[torch.Tensor], torch.Tensor, list[torch.Tensor]]:
         p2_mid, fpn2 = self.encode_p2(bb)
