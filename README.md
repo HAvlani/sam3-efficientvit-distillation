@@ -14,9 +14,9 @@ This project distills [SAM 3](https://arxiv.org/abs/2511.16719) (860.1M paramete
 
 ## Architecture
 
-We compress the two heavy encoders in SAM 3: the 461.8M quadratic ViT-H vision backbone becomes a 51.1M `EfficientViT-L1` plus multi-scale FPN (9.0x smaller), and the 354.0M 24-layer OpenCLIP text encoder becomes a 37.8M 12-layer SVD-192 BPE encoder (9.4x smaller). SAM 3's downstream 6E/6D Vision-Language DETR, O(1) `UniversalSegmentationHead`, and 4-slot `MaskDecoder` remain intact. Vector PDF versions of all figures are stored alongside the PNGs in `docs/figs/` for poster use.
+We compress the two heavy encoders in SAM 3: the 461.8M quadratic ViT-H vision backbone becomes a 51.2M `EfficientViT-L1` plus global-context multi-scale FPN (9.0x smaller), and the 354.0M 24-layer OpenCLIP text encoder becomes a 37.8M 12-layer SVD-192 BPE encoder (9.4x smaller). SAM 3's downstream 6E/6D Vision-Language DETR, O(1) `UniversalSegmentationHead`, and `MaskDecoder` remain intact.
 
-![EfficientViT-SAM3 Architecture](docs/figs/fig_architecture.png)
+![Accuracy Retention and End-to-End Latency](docs/figs/fig_retention_and_speed.png)
 
 | Component | SAM 3 Teacher (860.1M) | **EfficientViT-SAM3 (136.2M)** | Size Ratio |
 | :--- | :---: | :---: | :---: |
@@ -30,8 +30,6 @@ We compress the two heavy encoders in SAM 3: the 461.8M quadratic ViT-H vision b
 ## Three-Stage Label-Free Distillation
 
 All training targets come from unlabeled RGB images and a frozen SAM 3 teacher (using a 2.5 MB/image cached FP16 trunk feature `xs[-1]` to avoid re-running ViT-H).
-
-![Zero-Label Distillation Pipeline](docs/figs/fig_distillation.png)
 
 1. **Stage 1 (Separate Encoder Compression):** We first compress the text and vision encoders independently. The 12-layer SVD text encoder is distilled image-free on open-vocabulary phrases plus `"visual"`. In parallel, `EfficientViT-L1 + FPN` is aligned to SAM 3's 256x256, 128x128, and 64x64 pyramid features using LayerNorm MSE and spatial-gradient losses so thin edges survive compression.
 2. **Stage 2 (Functional Concept & Exemplar Distillation):** Feature MSE alone leaves DETR miscalibrated. We freeze both the 6E/6D DETR and the 12-layer SVD text tower, then pass unlabeled images with sampled concepts, cosine hard negatives, and 1-box exemplars through the student. Gradients flow backward through frozen DETR into `EfficientViT + FPN` and the trainable O(1) `Mask Head` to match SAM 3's presence scores, 200 O2O boxes, and instance masks.
@@ -84,18 +82,13 @@ Every model below is timed on the exact same `Tesla V100-PCIE-32GB` GPU (`FP16`,
 
 To understand where the remaining accuracy gap to the 860M SAM 3 teacher comes from, we ran oracle query-selection and per-scale diagnostics. Four clear bottlenecks stand out:
 
-![Error and Failure-Mode Analysis](docs/figs/fig_error_analysis.png)
-
 1. **Long-tail recognition rather than spatial localization:** When we take the best-matching box among the student's 200 DETR queries (oracle box selection), mIoU reaches 85.8% on COCO and 80.6% (92.6% R@50) on LVIS Rare. Replacing only the student's image-level presence score with the teacher's lifts LVIS Rare mIoU from 20.5% to 41.1%. In other words, the student usually locates rare objects cleanly, but its classification and presence confidence drop on long-tail nouns that rarely appear in unlabeled COCO images.
 2. **Small-object resolution on a stride-16 grid:** On large objects, `EfficientViT-SAM3` reaches 43.0 det AP and 41.2 seg AP, but accuracy falls to 19.8 det AP and 14.3 seg AP on small (<32x32) objects. Because DETR operates on a single 64x64 map, tiny objects span only 1 to 4 tokens, where `EfficientViT`'s linear ReLU attention smooths localized spikes more than ViT-H's quadratic softmax attention.
 3. **Interactive refinement and fine boundaries:** Under matched stateful 3-click evaluation, `EfficientViT-SAM3` retains 95.9% of SAM 3's `HQSeg-44K` accuracy (81.2% vs. 84.7% mIoU; 71.4 vs. 77.2 BIoU) and outperforms SAM-1 `EfficientViT-SAM-L1` (79.5% mIoU, 70.8 BIoU). Remaining interactive errors concentrate on tiny crowded instances (below 32x32 pixels) where coarse stride-16 features lose fine separation.
 4. **Fine attribute contrasts and occluded secondary instances:** On positive `SA-Co` phrases, mask quality when triggered is reasonably strong (57% to 69% `pos_macro_F1`), but subtle state or attribute contrasts (such as distinguishing open vs. closed objects) reduce image-level `IL_MCC` (40 to 53). Similarly, on 1-box exemplars, seed-inclusive union mIoU is 61.8%, while non-seed discovery is 41.2% (vs. 54.0% for SAM 3), mostly due to missed heavily occluded secondary instances.
 
-![Part-vs.-whole single-click resolution](docs/figs/fig_s_mot_partwhole.png)
-*Single-click ambiguity: SAM-1 `EfficientViT-SAM` segments a local patch, while `EfficientViT-SAM3` resolves the whole object.*
-
-![1-Box Exemplar and 1-Click Find-All](docs/figs/fig_s_exemplar_find_all.png)
-*Multi-instance 1-Box Exemplar and 1-Click Find-All decoded in parallel from a single vision pass.*
+![Qualitative Comparisons](docs/figs/fig_qualitative_clean.jpg)
+*Qualitative comparisons (1024×1024): 1-Click Ambiguity (SAM-1 vs. Ours), 1-Click Find-All (ConvNeXt-SAM3 vs. Ours), and 1-Box Visual Exemplar (SAM-1 vs. Ours). See [`docs/demo_video.mp4`](docs/demo_video.mp4) for a live 5-mode walkthrough.*
 
 ---
 
