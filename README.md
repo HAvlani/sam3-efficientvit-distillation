@@ -46,11 +46,11 @@ All latencies are measured on a single Tesla V100-PCIE-32GB (FP16, batch size 1)
 | COCO Interactive (1c / 3c / Box) | 59.1 / 78.2 / 78.3 | 67.1 / 80.8 / 79.9 | 56.8 / 74.1 / 78.9 | — | 52.6 / 71.0 / 71.5 | **60.4 / 74.7 / 73.9** |
 | HQSeg-44K (1c / 3c / Box) | 53.5 / 83.2 / 73.8 | 56.5 / 84.7 / 79.6 | 58.0 / 79.6 / 79.0 | — | 51.8 / 74.0 / 64.7 | **58.1 / 82.0 / 78.9** |
 | LVIS Interactive (1c / 3c / Box) | 62.5 / 78.3 / 79.7 | 65.3 / 78.4 / 79.7 | 54.0 / 72.7 / 79.6 | — | 42.8 / 63.1 / 67.7 | **48.9 / 67.6 / 69.0** |
-| COCO Concept (det / seg AP)\* | — | 59.0 / 50.5 | — | 12.7 / 10.7 | 20.0 / 18.2 | **32.3 / 28.2** |
+| COCO Concept (det / seg AP)\* | — | 59.4 / 51.2 | — | 12.7 / 10.7 | 20.0 / 18.2 | **32.3 / 28.2** |
 | SA-Co/Gold (Calibrated cgF1) | — | 52.7 | — | 15.9 | 15.6 | **18.2** |
 | LVIS-300 Pos-Prompt (All / Rare) | — | 63.2 / 47.0 | — | 22.7 / 15.1 | 32.1 / 18.7 | **36.0 / 13.8** |
-| 1-Box Exemplar (All / Non-Seed) | — | 74.7 / 54.0 | — | 61.1 / 12.4 | 65.2 / 32.1 | **64.0 / 41.5** |
-| 1-Click Find-All (All / Non-Seed) | — | 69.5 / 47.5 | — | — | 54.1 / 29.3 | **57.5 / 37.9** |
+| 1-Box Exemplar (All / Non-Seed) | — | 75.3 / 54.5 | — | 61.1 / 12.4 | 65.2 / 32.1 | **64.0 / 41.5** |
+| 1-Click Find-All (All / Non-Seed) | — | 65.4 / 47.5 | — | — | 54.1 / 29.3 | **57.5 / 37.9** |
 
 *\*COCO Concept AP uses standard ranked top-100 detections per image (`det_ranked_top100` / `seg_ranked_top100`) across all student models (`31.7 / 27.7` for Ours at fixed threshold `0.40`). LVIS-300 queries present categories only (positive-prompt union mIoU). Batched parallel mask decoding measures `6.37–6.47 ms` for `K=1..100` objects on V100 (vs. `4.15–65.93 ms` for serial decoding). See [`results/README.md`](results/README.md) for raw JSON logs and checkpoint SHA-256 (`fd9dc382...`).*
 

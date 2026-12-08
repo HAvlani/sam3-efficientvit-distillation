@@ -16,6 +16,7 @@ All numbers in the paper and root `README.md` are sourced directly from the raw 
 | `eval_saco_gold_136m_1024.json` | EfficientViT-SAM3 (`136.2M`, `1024×1024`) | Official SA-Co/Gold (`CGF1Evaluator`, `sa1b_dev` calibration + `sa1b_test`, `attributes_test`, `metaclip_test`) |
 | `eval_teacher_native_1008.json` | SAM 3 Teacher (`860.1M`, native `1008×1008`) | Teacher interactive accuracy logs (COCO Interactive, HQSeg-44K, LVIS Interactive) |
 | `eval_sam3_teacher_saco_lvis.json` | SAM 3 Teacher (`860.1M`, native `1008×1008`) | Teacher official SA-Co/Gold (`cgF1 = 52.7`) and LVIS-300 positive-prompt union mIoU (`63.2 / 47.0` All/Rare) |
+| `eval_sam3_teacher_coco_concept.json` | SAM 3 Teacher (`860.1M`, native `1008×1008`) | Teacher COCO Concept (500 imgs, `59.4 / 51.2` ranked top-100 det/seg AP), 1-Box Exemplar (`75.3 / 54.5`), and 1-Click Find-All (`65.4 / 47.5`) over the exact 1,476 prompts |
 | `eval_external_efficientsam3.json` | EfficientSAM3 EV-M (`97.4M`) | External supervised concept-only baseline |
 | `eval_full_sam3student_cnx_b3.json` | ConvNeXt-SAM3 (`186.0M`, `896×896`) | Controlled pure-CNN label-free ablation |
 | `bench_equal_v100_final.json` | All models (Tesla V100-PCIE-32GB, FP16, `B=1`) | Synchronized end-to-end latency, multi-object mask scaling (`K=1..100`), peak VRAM, checkpoint size |

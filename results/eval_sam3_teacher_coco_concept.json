@@ -1,0 +1,76 @@
+{
+  "model": "SAM 3 Teacher (Official Native 1008x1008)",
+  "ckpt": "checkpoints/sam3.pt",
+  "img_size": 1008,
+  "preprocessing": "native_stretched_1008x1008",
+  "device": "Tesla V100-PCIE-32GB",
+  "amp_dtype": "torch.float16",
+  "num_coco_imgs": 500,
+  "coco_concept": {
+    "det": {
+      "AP": 57.97,
+      "AP50": 74.65,
+      "AP75": 64.59,
+      "AP_S": 40.41,
+      "AP_M": 62.77,
+      "AP_L": 71.57
+    },
+    "seg": {
+      "AP": 50.11,
+      "AP50": 72.05,
+      "AP75": 55.47,
+      "AP_S": 31.91,
+      "AP_M": 55.73,
+      "AP_L": 65.56
+    },
+    "det_ranked_top100": {
+      "AP": 59.41,
+      "AP50": 76.59,
+      "AP75": 66.24,
+      "AP_S": 43.23,
+      "AP_M": 64.54,
+      "AP_L": 73.8
+    },
+    "seg_ranked_top100": {
+      "AP": 51.18,
+      "AP50": 73.87,
+      "AP75": 56.53,
+      "AP_S": 33.56,
+      "AP_M": 56.92,
+      "AP_L": 67.39
+    },
+    "exemplar_500": {
+      "t0.50": {
+        "num_prompts": 1476,
+        "all_union_mIoU": 75.28,
+        "multi_union_mIoU": 70.73,
+        "non_seed_discovery_mIoU": 54.52,
+        "non_seed_R50": 63.48
+      },
+      "t0.35": {
+        "num_prompts": 1476,
+        "all_union_mIoU": 72.17,
+        "multi_union_mIoU": 68.38,
+        "non_seed_discovery_mIoU": 54.18,
+        "non_seed_R50": 61.09
+      }
+    },
+    "one_click_findall_500": {
+      "t0.50": {
+        "num_prompts": 1476,
+        "all_union_mIoU": 65.41,
+        "multi_union_mIoU": 62.34,
+        "non_seed_discovery_mIoU": 47.5,
+        "non_seed_R50": 54.27
+      },
+      "t0.35": {
+        "num_prompts": 1476,
+        "all_union_mIoU": 63.11,
+        "multi_union_mIoU": 60.59,
+        "non_seed_discovery_mIoU": 47.62,
+        "non_seed_R50": 53.75
+      }
+    }
+  },
+  "eval_seconds": 1504.1
+}
