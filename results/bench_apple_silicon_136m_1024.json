@@ -1,0 +1,87 @@
+{
+  "model": "SAM3StudentPredictor (Final 136.2M, 1024^2 letterbox)",
+  "ckpt": "checkpoints/efficientvit_sam3_136m.pt",
+  "sha256": "fd9dc38267e60b7514f151cf4808444305125e12f7f6a9f8de8ed5b9a2b7c4e1",
+  "checkpoint_MB": 260.8,
+  "chip": "Apple M3",
+  "os": "macOS-27.2.1-arm64-arm-64bit",
+  "pytorch_version": "2.15.0",
+  "image_shape": [
+    480,
+    640,
+    3
+  ],
+  "devices": {
+    "mps": {
+      "mps_allocated_MB": 379.7,
+      "mps_driver_MB": 1240.8,
+      "encode_vision_ms": {
+        "median": 157.44,
+        "mean": 154.5
+      },
+      "prompt_1click_ms": {
+        "median": 13.67,
+        "mean": 14.11
+      },
+      "prompt_1box_ms": {
+        "median": 13.54,
+        "mean": 13.91
+      },
+      "prompt_text_ms": {
+        "median": 133.42,
+        "mean": 134.23
+      },
+      "prompt_exemplar_ms": {
+        "median": 193.21,
+        "mean": 193.48
+      },
+      "prompt_findall_ms": {
+        "median": 208.13,
+        "mean": 204.81
+      },
+      "e2e_1click_ms": 171.11,
+      "e2e_text_ms": 290.86,
+      "e2e_exemplar_ms": 350.65,
+      "e2e_findall_ms": 365.57
+    },
+    "cpu": {
+      "mps_allocated_MB": null,
+      "mps_driver_MB": null,
+      "encode_vision_ms": {
+        "median": 1354.86,
+        "mean": 1397.92
+      },
+      "prompt_1click_ms": {
+        "median": 22.02,
+        "mean": 22.0
+      },
+      "prompt_1box_ms": {
+        "median": 21.84,
+        "mean": 21.79
+      },
+      "prompt_text_ms": {
+        "median": 584.45,
+        "mean": 581.62
+      },
+      "prompt_exemplar_ms": {
+        "median": 830.77,
+        "mean": 843.85
+      },
+      "prompt_findall_ms": {
+        "median": 889.17,
+        "mean": 886.02
+      },
+      "e2e_1click_ms": 1376.88,
+      "e2e_text_ms": 1939.31,
+      "e2e_exemplar_ms": 2185.63,
+      "e2e_findall_ms": 2244.03
+    }
+  },
+  "mps_vs_cpu_parity": {
+    "1click_mask_iou": 0.99988,
+    "box_mask_iou": 0.97651,
+    "text_presence_abs_diff": 0.00027,
+    "exemplar_presence_abs_diff": 0.0,
+    "findall_presence_abs_diff": 0.0
+  }
+}

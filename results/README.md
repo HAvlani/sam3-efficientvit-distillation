@@ -18,6 +18,9 @@ All numbers in the paper and root `README.md` are sourced directly from the raw 
 | `eval_external_efficientsam3.json` | EfficientSAM3 EV-M (`97.4M`) | External supervised concept-only baseline |
 | `eval_full_sam3student_cnx_b3.json` | ConvNeXt-SAM3 (`186.0M`, `896×896`) | Controlled pure-CNN label-free ablation |
 | `bench_equal_v100_final.json` | All models (Tesla V100-PCIE-32GB, FP16, `B=1`) | Synchronized end-to-end latency, multi-object mask scaling (`K=1..100`), peak VRAM, checkpoint size |
+| `diag_final_1024_complete.json` | EfficientViT-SAM3 (`136.2M`, `1024×1024`, SHA-256 `fd9dc382...`) | Controlled encoder swaps (100 COCO `val2017` imgs & 81 LVIS-Rare queries, $64^2$ grid), rare-category oracle error analysis, and ConvNeXt-SAM3 LVIS Interactive (`4,398` inst) |
+| `eval_lvis_interactive_all4.json` | SAM 1, SAM 3 Teacher, EViT-SAM-L1 | Equal-split LVIS Interactive (`4,398` inst across 300 `val2017` images) |
+| `bench_apple_silicon_136m_1024.json` | EfficientViT-SAM3 (`136.2M`, `1024×1024`, Apple M3 MPS & CPU) | Laptop edge latency across all 5 prompt modes, MPS memory footprint, and MPS-vs.-CPU numerical parity |
 
 ## Metric Variant Notes
 

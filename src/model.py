@@ -285,6 +285,13 @@ def load_student_model(ckpt_path: str | Path, repos_dir: str | Path = AUTO_REPOS
     return (model.eval() if eval_mode else model), ck
 
 
-from predictor import (  # noqa: E402, F401
-    DEFAULT_HF_REPO, DEFAULT_RELEASE_CKPT_NAME, SAM3StudentPredictor, _to_mps_optimal_dtypes, fuse_eval_conv_bn,
+_PREDICTOR_EXPORTS = (
+    "DEFAULT_HF_REPO", "DEFAULT_RELEASE_CKPT_NAME", "SAM3StudentPredictor", "_to_mps_optimal_dtypes", "fuse_eval_conv_bn",
 )
+
+
+def __getattr__(name: str):
+    if name in _PREDICTOR_EXPORTS:
+        import predictor
+        return getattr(predictor, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

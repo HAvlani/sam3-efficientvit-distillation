@@ -32,7 +32,7 @@ Image (1024×1024) ──▶ EfficientViT-L1 + Global-Context FPN (51.3M: 38.1M 
 
 ## Results
 
-All latencies are measured on a single Tesla V100-PCIE-32GB (FP16, batch size 1); cross-platform portability is demonstrated separately via the live demo and self-test on CUDA, Apple Silicon (MPS), and CPU. SAM 3 Teacher is evaluated with its native stretched $1008\times 1008$ input; EfficientViT-SAM3 is evaluated at $1024\times 1024$. While single-purpose baselines are slightly faster on their individual modes (EfficientViT-SAM at 22.5 ms for clicks; the evaluated EfficientSAM3 EV-M checkpoint at 70.8 ms for 1-prompt text), EfficientViT-SAM3 unifies all five prompt modes in one 136M model with $+19.6$ higher COCO det AP than that EV-M checkpoint and $+3.6$ higher COCO 1-click mIoU than EfficientViT-SAM (while open-vocabulary grounding remains below the 860M teacher: 18.2 vs. 52.7 SA-Co/Gold `cgF1`). All benchmarks below are strictly image-disjoint from unlabeled distillation data (RefCOCO is excluded because its validation images are drawn from COCO `train2017`). Raw logs, checkpoint SHA-256, and metric definitions are in [`results/README.md`](results/README.md).
+All latencies are measured on a single Tesla V100-PCIE-32GB (FP16, batch size 1); on an Apple M3 laptop (MPS, FP16), the same $1024\times 1024$ model runs 1-click segmentation in `171.1 ms` and single-prompt text in `290.9 ms` with `380 MB` of allocated GPU memory (`results/bench_apple_silicon_136m_1024.json`). SAM 3 Teacher is evaluated with its native stretched $1008\times 1008$ input; EfficientViT-SAM3 is evaluated at $1024\times 1024$. While single-purpose baselines are slightly faster on their individual modes (EfficientViT-SAM at 22.5 ms for clicks; the evaluated EfficientSAM3 EV-M checkpoint at 70.8 ms for 1-prompt text), EfficientViT-SAM3 unifies all five prompt modes in one 136M model with $+19.6$ higher COCO det AP than that EV-M checkpoint and $+3.6$ higher COCO 1-click mIoU than EfficientViT-SAM (while open-vocabulary grounding remains below the 860M teacher: 18.2 vs. 52.7 SA-Co/Gold `cgF1`). All benchmarks below are strictly image-disjoint from unlabeled distillation data (RefCOCO is excluded because its validation images are drawn from COCO `train2017`). Raw logs, checkpoint SHA-256, and metric definitions are in [`results/README.md`](results/README.md).
 
 ![Held-Out Accuracy and End-to-End Latency](docs/figs/fig_retention_and_speed.png)
 
@@ -45,7 +45,7 @@ All latencies are measured on a single Tesla V100-PCIE-32GB (FP16, batch size 1)
 | 4-Prompt Text / Mask ($K{=}100$) | — / — | 448.8 / 11.8 ms | — / — | 157.1 / 8.4 ms | 96.9 / 5.1 ms | **119.8 / 6.5 ms** |
 | COCO Interactive (1c / 3c / Box) | 59.1 / 78.2 / 78.3 | 67.1 / 80.8 / 79.9 | 56.8 / 74.1 / 78.9 | — | 52.6 / 71.0 / 71.5 | **60.4 / 74.7 / 73.9** |
 | HQSeg-44K (1c / 3c / Box) | 53.5 / 83.2 / 73.8 | 56.5 / 84.7 / 79.6 | 58.0 / 79.6 / 79.0 | — | 51.8 / 74.0 / 64.7 | **58.1 / 82.0 / 78.9** |
-| LVIS Interactive (1c / 3c / Box) | — | 65.3 / 78.4 / 79.7 | — | — | — | **48.9 / 67.6 / 69.0** |
+| LVIS Interactive (1c / 3c / Box) | 62.5 / 78.3 / 79.7 | 65.3 / 78.4 / 79.7 | 54.0 / 72.7 / 79.6 | — | 42.8 / 63.1 / 67.7 | **48.9 / 67.6 / 69.0** |
 | COCO Concept (det / seg AP)\* | — | 59.0 / 50.5 | — | 12.7 / 10.7 | 20.0 / 18.2 | **32.3 / 28.2** |
 | SA-Co/Gold (Calibrated cgF1) | — | 52.7 | — | 15.9 | 15.6 | **18.2** |
 | LVIS-300 Pos-Prompt (All / Rare) | — | 63.2 / 53.5 | — | 22.7 / 15.1 | 32.1 / 18.7 | **36.0 / 13.8** |
