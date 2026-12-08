@@ -222,7 +222,7 @@ class SAM3StudentModel(nn.Module):
             idx = torch.as_tensor(prompt_indices, dtype=torch.long, device=ehs.device)
             hs_all, ehs, pa, pm, im_ids = hs_all[:, idx], ehs[:, idx], pa[:, idx], pm[idx], im_ids[idx]
         sh = self.grounding_head.segmentation_head
-        if self.training:
+        if sh.training:
             return sh(backbone_feats=concept_fpn, obj_queries=hs_all, image_ids=im_ids, encoder_hidden_states=ehs, prompt=pa, prompt_mask=pm)
         if sh.cross_attend_prompt is not None:
             ehs = ehs + sh.cross_attend_prompt(query=sh.cross_attn_norm(ehs), key=pa, value=pa, key_padding_mask=pm)[0]

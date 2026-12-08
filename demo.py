@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import sys
 import threading
 import time
@@ -190,6 +191,8 @@ def launch_gradio(ours: SAM3StudentPredictor, l1: EfficientViTSamL1Baseline | No
         return rgb, *_run_prompt(rgb, "text", query), [], [], [], ("text", query)
 
     gal = [(str(EXAMPLES_DIR / sc["file"]), sc["caption"]) for sc in SCENES if (EXAMPLES_DIR / sc["file"]).exists()]
+    img_kw = {"buttons": []} if "buttons" in inspect.signature(gr.Image.__init__).parameters else {}
+    gal_kw = {"buttons": []} if "buttons" in inspect.signature(gr.Gallery.__init__).parameters else {}
     with gr.Blocks(title="EfficientViT-SAM3") as app:
         raw_st, pts_st, lbl_st, box_st, last_st = gr.State(init_raw), gr.State(init_pts), gr.State(init_lbls), gr.State([]), gr.State(init_last)
         gr.Markdown(f"## EfficientViT-SAM3\nZero-label unified SAM 3 student (`{meta['tier']}` &middot; `{meta['mb']} MB` &middot; `{meta['res']}\u00d7{meta['res']}`) &middot; Click, box, exemplar, find-all, or type concepts")
@@ -197,10 +200,10 @@ def launch_gradio(ours: SAM3StudentPredictor, l1: EfficientViTSamL1Baseline | No
             with gr.Column(scale=1):
                 in_img = gr.Image(value=init_in, type="numpy", sources=["upload", "clipboard"], height=345, label="Click, Box, or Upload")
             with gr.Column(scale=1):
-                out_ours = gr.Image(value=init_o, type="numpy", interactive=False, buttons=[], height=345, label=meta["col_label"])
+                out_ours = gr.Image(value=init_o, type="numpy", interactive=False, height=345, label=meta["col_label"], **img_kw)
                 cap_ours = gr.Markdown(init_co)
             with gr.Column(scale=1):
-                out_base = gr.Image(value=init_b, type="numpy", interactive=False, buttons=[], height=345, label="EfficientViT-SAM (SAM-1, 48M)")
+                out_base = gr.Image(value=init_b, type="numpy", interactive=False, height=345, label="EfficientViT-SAM (SAM-1, 48M)", **img_kw)
                 cap_base = gr.Markdown(init_cb)
         with gr.Row():
             tool_radio = gr.Radio(["Point (+)", "Subtract (-)", "Box", "Box Exemplar", "Find All"], value="Point (+)", show_label=False, container=False, scale=4)
@@ -209,7 +212,7 @@ def launch_gradio(ours: SAM3StudentPredictor, l1: EfficientViTSamL1Baseline | No
             find_btn = gr.Button("Find", variant="primary", size="sm", scale=0)
         out_full = [raw_st, in_img, out_ours, out_base, cap_ours, cap_base, pts_st, lbl_st, box_st, last_st]
         if gal:
-            gr.Gallery(value=gal, columns=len(gal), rows=1, height=165, object_fit="cover", allow_preview=False, show_label=False, buttons=[]).select(on_pick, [], [raw_st, in_img, out_ours, out_base, cap_ours, cap_base, tool_radio, txt_in, pts_st, lbl_st, box_st, last_st])
+            gr.Gallery(value=gal, columns=len(gal), rows=1, height=165, object_fit="cover", allow_preview=False, show_label=False, **gal_kw).select(on_pick, [], [raw_st, in_img, out_ours, out_base, cap_ours, cap_base, tool_radio, txt_in, pts_st, lbl_st, box_st, last_st])
         in_img.upload(on_upload, [in_img], [raw_st, in_img, out_ours, out_base, cap_ours, cap_base, pts_st, lbl_st, box_st, txt_in, last_st])
         in_img.clear(lambda: (None, None, None, "", "", [], [], [], "", None), [], [raw_st, out_ours, out_base, cap_ours, cap_base, pts_st, lbl_st, box_st, txt_in, last_st])
         in_img.select(on_click, [raw_st, in_img, tool_radio, pts_st, lbl_st, box_st], out_full)

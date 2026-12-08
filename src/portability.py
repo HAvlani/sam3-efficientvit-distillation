@@ -25,9 +25,16 @@ def ensure_repo_paths(repos_dir: str | Path = AUTO_REPOS_DIR) -> None:
         import triton  # noqa: F401
     except ImportError:
         if "triton" not in sys.modules:
+            # Import torchvision before shimming triton so torch._inductor detects triton as absent cleanly.
+            try:
+                import torchvision.ops  # noqa: F401
+            except Exception:
+                pass
             tl = types.ModuleType("triton.language")
             tl.constexpr = int  # type: ignore[attr-defined]
+            tl.dtype = type("dtype", (), {})  # type: ignore[attr-defined]
             tr = types.ModuleType("triton")
+            tr.__path__ = []  # type: ignore[attr-defined]
             tr.jit = lambda fn=None, **_kw: (fn if fn is not None else (lambda f: f))  # type: ignore[attr-defined]
             tr.autotune = tr.heuristics = lambda *_a, **_kw: (lambda f: f)  # type: ignore[attr-defined]
             tr.Config = lambda *_a, **_kw: None  # type: ignore[attr-defined]
