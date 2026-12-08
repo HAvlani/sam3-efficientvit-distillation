@@ -18,7 +18,7 @@ EfficientViT-SAM3 distills [SAM 3](https://arxiv.org/abs/2511.16719) (860M param
 SAM 3 encodes an image once into a multi-scale feature pyramid and feeds two downstream branches: an **interactive branch** (clicks/box → single target mask) and a **concept branch** (text or visual exemplar → 6E/6D DETR + batched parallel mask head → all matching instances). Because 95% of SAM 3's 860M parameters sit in its ViT-H vision encoder (461.8M) and 24-layer text encoder (354.0M), EfficientViT-SAM3 replaces those two encoders, retains SAM 3's downstream architecture with a frozen detector (`30.4M`), and distills the interactive and concept mask heads (`6.5M`), totaling **136.2M** non-overlapping parameters:
 
 ```text
-Image (1024×1024) ──▶ EfficientViT-L1 + Global-Context FPN (51.3M: 38.1M trunk + 13.2M neck)
+Image (1024×1024) ──▶ EfficientViT-L1 + Global-Context FPN (51.3M: 38.0M trunk + 13.2M neck)
                           ├──▶ [Interactive] Clicks/Box ──▶ PromptEnc ──▶ Distilled MaskDecoder (4.2M) ──▶ Mask
                           └──▶ [Concept]     12L SVD-192 Text (48.0M) / Frozen GeometryEnc (8.2M)
                                              ──▶ Frozen SAM 3 DETR + Score (22.2M) ──▶ Distilled Parallel SegHead (2.3M)
@@ -48,8 +48,8 @@ All latencies are measured on a single Tesla V100-PCIE-32GB (FP16, batch size 1)
 | LVIS Interactive (1c / 3c / Box) | 62.5 / 78.3 / 79.7 | 65.3 / 78.4 / 79.7 | 54.0 / 72.7 / 79.6 | — | 42.8 / 63.1 / 67.7 | **48.9 / 67.6 / 69.0** |
 | COCO Concept (det / seg AP)\* | — | 59.0 / 50.5 | — | 12.7 / 10.7 | 20.0 / 18.2 | **32.3 / 28.2** |
 | SA-Co/Gold (Calibrated cgF1) | — | 52.7 | — | 15.9 | 15.6 | **18.2** |
-| LVIS-300 Pos-Prompt (All / Rare) | — | 63.2 / 53.5 | — | 22.7 / 15.1 | 32.1 / 18.7 | **36.0 / 13.8** |
-| 1-Box Exemplar (All / Non-Seed) | — | 74.8 / 54.0 | — | 61.1 / 12.4 | 65.2 / 32.1 | **64.0 / 41.5** |
+| LVIS-300 Pos-Prompt (All / Rare) | — | 63.2 / 47.0 | — | 22.7 / 15.1 | 32.1 / 18.7 | **36.0 / 13.8** |
+| 1-Box Exemplar (All / Non-Seed) | — | 74.7 / 54.0 | — | 61.1 / 12.4 | 65.2 / 32.1 | **64.0 / 41.5** |
 | 1-Click Find-All (All / Non-Seed) | — | 69.5 / 47.5 | — | — | 54.1 / 29.3 | **57.5 / 37.9** |
 
 *\*COCO Concept AP uses standard ranked top-100 detections per image (`det_ranked_top100` / `seg_ranked_top100`) across all student models (`31.7 / 27.7` for Ours at fixed threshold `0.40`). LVIS-300 queries present categories only (positive-prompt union mIoU). Batched parallel mask decoding measures `6.37–6.47 ms` for `K=1..100` objects on V100 (vs. `4.15–65.93 ms` for serial decoding). See [`results/README.md`](results/README.md) for raw JSON logs and checkpoint SHA-256 (`fd9dc382...`).*
