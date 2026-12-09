@@ -8,8 +8,8 @@
 
 EfficientViT-SAM3 distills [SAM 3](https://arxiv.org/abs/2511.16719) (860M parameters, 3.29 GB) into a single **136.2M-parameter (261 MB)** model trained strictly from unlabeled images and frozen SAM 3 predictions, without human masks, boxes, or captions. It preserves all five SAM 3 prompt modes—clicks, bounding boxes, open-vocabulary text, 1-box visual exemplars, and 1-Click Find-All—in one compact checkpoint, running interactive clicks **10.5× faster** (27.7 ms vs. 289.2 ms) and single-prompt text **4.8× faster** (73.2 ms vs. 348.0 ms) than SAM 3 on a Tesla V100.
 
-![Qualitative Comparisons](docs/figs/fig_qualitative_clean.jpg)
-*Qualitative comparisons (1024×1024): 1-Click Ambiguity (SAM-1 vs. Ours), 1-Click Find-All (ConvNeXt-SAM3 vs. Ours), and 1-Box Visual Exemplar (SAM-1 vs. Ours). See [`docs/demo_video.mp4`](docs/demo_video.mp4) for a live 5-mode walkthrough.*
+![Interactive 5-Mode Demo Walkthrough](docs/demo_preview.gif)
+*Animated preview of all five prompt modes (1-Click Interactive, Multi-Click Refinement, Open-Vocabulary Text, 1-Box Visual Exemplar, and 1-Click Find-All) at 1024×1024. Download the full 1080p walkthrough in [`docs/demo_video.mp4`](docs/demo_video.mp4).*
 
 ---
 
@@ -36,23 +36,23 @@ All latencies are measured on a single Tesla V100-PCIE-32GB (FP16, batch size 1)
 
 ![Held-Out Accuracy and End-to-End Latency](docs/figs/fig_retention_and_speed.png)
 
-| Benchmark / Metric | SAM 1 (641M) | SAM 3 Teacher (860M) | EViT-SAM (48M) | EfficientSAM3 EV-M (97M) | ConvNeXt-SAM3 (186M, CNN) | **EfficientViT-SAM3 (136M, Ours)** |
+| Benchmark / Metric | SAM 1 (641M) | SAM 3 Teacher (860M) | EfficientViT-SAM (48M) | EfficientSAM3 EV-M (97M) | ConvNeXt-SAM3 (186M, CNN) | **EfficientViT-SAM3 (136M, Ours)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Prompt Modes | Click / Box | All 5 | Click / Box | Concept Only | All 5 | **All 5** |
-| Human Labels | SA-1B | SA-Co+ | SA-1B | SA-1B + Cap | None | **None** |
-| Checkpoint / Peak VRAM | 2,446 / 5,374 MB | 3,290 / 5,405 MB | 182 / 476 MB | 447 / 1,113 MB | 356 / 1,341 MB | **261 / 1,129 MB** |
+| Human Labels | SA-1B | SA-Co | SA-1B | SA-1B + Captions | None | **None** |
+| Model Size / Peak GPU Memory | 2,446 / 5,374 MB | 3,290 / 5,405 MB | 182 / 476 MB | 447 / 1,113 MB | 356 / 1,341 MB | **261 / 1,129 MB** |
 | 1-Click / 1-Prompt Text | 191.2 ms / — | 289.2 / 348.0 ms | 22.5 ms / — | — / 70.8 ms | 29.3 / 63.9 ms | **27.7 / 73.2 ms** |
 | 4-Prompt Text / Mask ($K{=}100$) | — / — | 448.8 / 11.8 ms | — / — | 157.1 / 8.4 ms | 96.9 / 5.1 ms | **119.8 / 6.5 ms** |
-| COCO Interactive (1c / 3c / Box) | 59.1 / 78.2 / 78.3 | 67.1 / 80.8 / 79.9 | 56.8 / 74.1 / 78.9 | — | 52.6 / 71.0 / 71.5 | **60.4 / 74.7 / 73.9** |
-| HQSeg-44K (1c / 3c / Box) | 53.5 / 83.2 / 73.8 | 56.5 / 84.7 / 79.6 | 58.0 / 79.6 / 79.0 | — | 51.8 / 74.0 / 64.7 | **58.1 / 82.0 / 78.9** |
-| LVIS Interactive (1c / 3c / Box) | 62.5 / 78.3 / 79.7 | 65.4 / 78.3 / 79.8 | 54.0 / 72.7 / 79.6 | — | 42.8 / 63.1 / 67.7 | **49.0 / 67.7 / 69.1** |
-| COCO Concept (det / seg AP)\* | — | 59.4 / 51.2 | — | 12.7 / 10.7 | 20.0 / 18.2 | **32.3 / 28.2** |
+| COCO Interactive (1-Click / 3-Click / Box) | 59.1 / 78.2 / 78.3 | 67.1 / 80.8 / 79.9 | 56.8 / 74.1 / 78.9 | — | 52.6 / 71.0 / 71.5 | **60.4 / 74.7 / 73.9** |
+| HQSeg-44K (1-Click / 3-Click / Box) | 53.5 / 83.2 / 73.8 | 56.5 / 84.7 / 79.6 | 58.0 / 79.6 / 79.0 | — | 51.8 / 74.0 / 64.7 | **58.1 / 82.0 / 78.9** |
+| LVIS Interactive (1-Click / 3-Click / Box) | 62.5 / 78.3 / 79.7 | 65.4 / 78.3 / 79.8 | 54.0 / 72.7 / 79.6 | — | 42.8 / 63.1 / 67.7 | **49.0 / 67.7 / 69.1** |
+| COCO Concept (Box / Mask AP)\* | — | 59.4 / 51.2 | — | 12.7 / 10.7 | 20.0 / 18.2 | **32.3 / 28.2** |
 | SA-Co/Gold (Calibrated cgF1) | — | 52.7 | — | 15.9 | 15.6 | **18.2** |
-| LVIS-300 Pos-Prompt (All / Rare) | — | 63.2 / 47.0 | — | 22.7 / 15.1 | 32.1 / 18.7 | **36.0 / 13.8** |
+| LVIS-300 Positive Prompt (All / Rare) | — | 63.2 / 47.0 | — | 22.7 / 15.1 | 32.1 / 18.7 | **36.0 / 13.8** |
 | 1-Box Exemplar (All / Non-Seed) | — | 75.3 / 54.5 | — | 61.1 / 12.4 | 65.2 / 32.1 | **64.0 / 41.5** |
 | 1-Click Find-All (All / Non-Seed) | — | 65.4 / 47.5 | — | — | 54.1 / 29.3 | **57.5 / 37.9** |
 
-*\*COCO Concept AP uses standard ranked top-100 detections per image (`det_ranked_top100` / `seg_ranked_top100`) across all student models (`31.7 / 27.7` for Ours at fixed threshold `0.40`). LVIS-300 queries present categories only (positive-prompt union mIoU). Batched parallel mask decoding measures `6.37–6.47 ms` for `K=1..100` objects on V100 (vs. `4.15–65.93 ms` for serial decoding). See [`results/README.md`](results/README.md) for raw JSON logs and checkpoint SHA-256 (`fd9dc382...`).*
+*\*COCO Concept AP uses standard ranked top-100 detections per image (`det_ranked_top100` / `seg_ranked_top100`) across SAM 3 Teacher and all student models (`31.7 / 27.7` for Ours at fixed threshold `0.40`). LVIS-300 queries present categories only (positive-prompt union mIoU). Batched parallel mask decoding measures `6.37–6.47 ms` for `K=1..100` objects on V100 (vs. `4.15–65.93 ms` for serial decoding). See [`results/README.md`](results/README.md) for raw JSON logs and checkpoint SHA-256 (`fd9dc382...`).*
 
 ---
 
@@ -104,12 +104,12 @@ all_out      = pred.predict_click_find_all(pt_xy, threshold=0.50)
 │   ├── losses.py         # Three-stage label-free distillation losses
 │   ├── train.py          # Distillation pipeline (Stages 1–3 + WiSE-FT)
 │   ├── eval.py           # Interactive, open-vocabulary, and latency evaluation
-│   └── demo_helpers.py   # Rendering overlays, SAM-1 baseline wrapper, and self-test
+│   └── demo_helpers.py   # Rendering overlays, SAM 1 baseline wrapper, and self-test
 ├── demo.py               # Interactive 5-mode Gradio demo
 ├── reproduce.sh          # One-command reproduction script
 ├── data/                 # Standalone open-vocabulary phrase list
 ├── examples/             # Sample images for the interactive demo
-├── docs/                 # Demo video and paper figures
+├── docs/                 # Demo preview GIF, full walkthrough MP4, and paper figures
 └── results/              # Audited benchmark and latency JSON logs
 ```
 
