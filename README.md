@@ -4,7 +4,7 @@
 
 *Nicole Lipschitz, Arjun Melwani, Harshil Avlani — Massachusetts Institute of Technology*
 
-[![Weights on Hugging Face](https://img.shields.io/badge/🤗%20Hugging%20Face-havlani%2Fefficientvit--sam3-yellow)](https://huggingface.co/havlani/efficientvit-sam3) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Weights on Hugging Face](https://img.shields.io/badge/🤗%20Hugging%20Face-havlani%2Fefficientvit--sam3-yellow)](https://huggingface.co/havlani/efficientvit-sam3)
 
 EfficientViT-SAM3 distills [SAM 3](https://arxiv.org/abs/2511.16719) (860M parameters, 3.29 GB) into a single **136.2M-parameter (261 MB)** model trained strictly from unlabeled images and frozen SAM 3 predictions, without human masks, boxes, or captions. It preserves all five SAM 3 prompt modes—clicks, bounding boxes, open-vocabulary text, 1-box visual exemplars, and 1-Click Find-All—in one compact checkpoint, running interactive clicks **10.5× faster** (27.7 ms vs. 289.2 ms) and single-prompt text **4.8× faster** (73.2 ms vs. 348.0 ms) than SAM 3 on a Tesla V100.
 
@@ -107,9 +107,3 @@ all_out      = pred.predict_click_find_all(pt_xy, threshold=0.50)
 ├── docs/                 # Demo preview GIF, full walkthrough MP4, and paper figures
 └── results/              # Audited benchmark and latency JSON logs
 ```
-
----
-
-## License
-
-Research release under the [MIT License](LICENSE).
