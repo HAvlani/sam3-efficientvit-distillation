@@ -17,12 +17,7 @@ EfficientViT-SAM3 distills [SAM 3](https://arxiv.org/abs/2511.16719) (860M param
 
 SAM 3 encodes an image once into a multi-scale feature pyramid and feeds two downstream branches: an **interactive branch** (clicks/box → single target mask) and a **concept branch** (text or visual exemplar → 6E/6D DETR + batched parallel mask head → all matching instances). Because 95% of SAM 3's 860M parameters sit in its ViT-H vision encoder (461.8M) and 24-layer text encoder (354.0M), EfficientViT-SAM3 replaces those two encoders, retains SAM 3's downstream architecture with a frozen detector (`30.4M`), and distills the interactive and concept mask heads (`6.5M`), totaling **136.2M** non-overlapping parameters:
 
-```text
-Image (1024×1024) ──▶ EfficientViT-L1 + Global-Context FPN (51.3M: 38.0M trunk + 13.2M neck)
-                          ├──▶ [Interactive] Clicks/Box ──▶ PromptEnc ──▶ Distilled MaskDecoder (4.2M) ──▶ Mask
-                          └──▶ [Concept]     12L SVD-192 Text (48.0M) / Frozen GeometryEnc (8.2M)
-                                             ──▶ Frozen SAM 3 DETR + Score (22.2M) ──▶ Distilled Parallel SegHead (2.3M)
-```
+![EfficientViT-SAM3 Architecture](docs/figs/fig_architecture.png)
 
 - **Vision Encoder (`51.3M`, `9.0×` smaller):** Linear-attention EfficientViT-L1 + multi-scale ($256^2, 128^2, 64^2$) feature pyramid + lightweight $16\times 16$ spatial-reduction global attention block (`+0.20M`).
 - **Text Encoder (`48.0M`, `7.4×` smaller):** 12-layer rank-192 SVD compression of SAM 3's 49K BPE encoder with a frozen orthogonal vocabulary basis (`9.5M`) and native `"visual"` exemplar token.
